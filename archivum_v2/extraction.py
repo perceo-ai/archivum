@@ -1,4 +1,5 @@
 import json
+from datetime import datetime
 
 import httpx
 
@@ -67,7 +68,19 @@ class Extractor:
             if not isinstance(supersedes, str) or supersedes not in candidate_ids:
                 fact["supersedes"] = None
             fact["topic"] = normalize_topic(fact.get("topic"))
+            fact["occurred_at"] = valid_date(fact.get("occurred_at"))
         return facts
+
+
+def valid_date(value):
+    """Keep an ISO date or timestamp; drop partial or malformed ones (such as "2026-09") rather than failing the source."""
+    if not isinstance(value, str):
+        return None
+    try:
+        datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return value
 
 
 def parse_extra_body(value):

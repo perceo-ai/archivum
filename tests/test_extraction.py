@@ -125,3 +125,17 @@ def test_fake_extractor_topics_are_normalized_when_stored(tmp_path):
         "Something general.": None,
         "A fact with a bad topic type.": None,
     }
+
+
+def test_partial_or_malformed_dates_become_null_instead_of_failing_the_source(monkeypatch):
+    content = {"facts": [
+        {"text": "a", "topic": None, "occurred_at": "2026-09", "supersedes": None},
+        {"text": "b", "topic": None, "occurred_at": "last week", "supersedes": None},
+        {"text": "c", "topic": None, "occurred_at": "2026-09-14", "supersedes": None},
+        {"text": "d", "topic": None, "occurred_at": 2026, "supersedes": None},
+    ]}
+    def post(url, **kwargs):
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(content)}}]}, request=httpx.Request("POST", url))
+    monkeypatch.setattr(httpx, "post", post)
+    facts = Extractor("https://provider.example/v1", "test", "model")("text", [])
+    assert [fact["occurred_at"] for fact in facts] == [None, None, "2026-09-14", None]
