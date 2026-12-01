@@ -1,0 +1,85 @@
+import sqlite3
+
+import pytest
+
+from archivum_v2.memory import Memory, SourceConflict
+
+
+@pytest.fixture
+def memory(tmp_path):
+    return Memory(tmp_path / "memory.sqlite")
+
+
+def test_capture_idempotence_and_conflict(memory):
+    source = memory.capture("claude", "machine/session/0", "First conversation")
+    assert memory.capture("claude", "machine/session/0", "First conversation") == source
+    with pytest.raises(SourceConflict):
+        memory.capture("claude", "machine/session/0", "Different conversation")
+    assert len(memory.pending()) == 1
+    assert memory.capture("claude", "machine/session/1", "Next conversation") != source
+
+
+def test_facts_persist_with_provenance_and_current_recall(memory, tmp_path):
+    source = memory.capture("codex", "s/0", "I moved to Seattle.")
+    memory.apply(source, [{"text": "The owner moved to Seattle", "occurred_at": "2026-01-01"}])
+    restarted = Memory(tmp_path / "memory.sqlite")
+    fact = restarted.recall("Seattle")[0]
+    assert fact["source_id"] == source
+    assert fact["occurred_at"] == "2026-01-01"
+    assert fact["recorded_at"]
+    assert restarted.recall("unrelated") == []
+    assert restarted.pending() == []
+
+
+def test_supersession_requires_newer_event_and_keeps_history(memory):
+    old_source = memory.capture("claude", "s/0", "Moved to Seattle")
+    memory.apply(old_source, [{"text": "Lives in Seattle", "occurred_at": "2025-01-01"}])
+    old = memory.recall("Seattle")[0]
+    new_source = memory.capture("claude", "s/1", "Moved to Portland")
+    memory.apply(new_source, [{"text": "Lives in Portland", "occurred_at": "2026-01-01", "supersedes": old["id"]}])
+    assert memory.recall("Seattle") == []
+    assert memory.recall("Portland")[0]["supersedes"] == old["id"]
+    assert len(memory.history()) == 2
+    stale_source = memory.capture("claude", "s/2", "Previously lived in Boston")
+    current = memory.recall("Portland")[0]
+    memory.apply(stale_source, [{"text": "Lived in Boston", "occurred_at": "2024-01-01", "supersedes": current["id"]}])
+    assert memory.recall("Portland")
+    assert memory.recall("Boston")[0]["supersedes"] is None
+
+
+def test_invalid_batch_is_atomic_and_retryable(memory):
+    source = memory.capture("codex", "s/0", "Some text")
+    with pytest.raises(ValueError):
+        memory.apply(source, [{"text": "Valid fact"}, {"text": "", "occurred_at": "bad"}])
+    assert memory.history() == []
+    assert memory.pending()[0]["id"] == source
+
+
+def test_owner_correction_preserves_history(memory):
+    source = memory.capture("manual", "s/0", "The owner likes tea")
+    memory.apply(source, [{"text": "The owner likes tea"}])
+    original = memory.recall("tea")[0]
+    replacement = memory.correct(original["id"], "The owner likes coffee")
+    assert memory.recall("tea") == []
+    assert memory.recall("coffee")[0]["id"] == replacement
+    assert len(memory.history()) == 2
+
+
+def test_delete_source_removes_derived_facts_and_reactivates_predecessor(memory):
+    source = memory.capture("claude", "s/0", "I live in Seattle")
+    memory.apply(source, [{"text": "Lives in Seattle", "occurred_at": "2025-01-01"}])
+    original = memory.recall("Seattle")[0]
+    later = memory.capture("claude", "s/1", "I live in Portland")
+    memory.apply(later, [{"text": "Lives in Portland", "occurred_at": "2026-01-01", "supersedes": original["id"]}])
+    memory.delete_source(later)
+    assert memory.recall("Seattle")
+    assert memory.recall("Portland") == []
+
+
+def test_backup_can_be_opened(memory, tmp_path):
+    source = memory.capture("claude", "s/0", "A memory")
+    memory.apply(source, [{"text": "A memory"}])
+    backup = tmp_path / "backup.sqlite"
+    memory.backup(backup)
+    with sqlite3.connect(backup) as database:
+        assert database.execute("select count(*) from facts").fetchone()[0] == 1
