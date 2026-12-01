@@ -72,9 +72,9 @@
       for (const source of sources) {
         const article = element("article");
         article.append(element("strong", `${source.agent} · ${source.status}`), element("p", source.text), element("small", `${source.recorded_at} · ${source.id}${source.error ? ` · ${source.error}` : ""}`));
-        const remove = element("button", "Delete source and derived facts");
+        const remove = element("button", "Delete source");
         remove.addEventListener("click", async () => {
-          if (!confirm("Delete this source and its derived facts?")) return;
+          if (!confirm("Delete this source? Facts supported by other sources will remain.")) return;
           try { await request(`/v1/sources/${encodeURIComponent(source.id)}`, { method: "DELETE" }); await load(); status.textContent = "Source deleted."; }
           catch (error) { status.textContent = error.message; }
         });
