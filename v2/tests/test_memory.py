@@ -19,6 +19,13 @@ def test_capture_idempotence_and_conflict(memory):
     assert memory.capture("claude", "machine/session/1", "Next conversation") != source
 
 
+def test_api_sources_redact_known_secret_shapes_before_storage(memory):
+    secret = "ghp_" + "a" * 30
+    memory.capture("manual", "secret-test", f"Here is my token: {secret}")
+    assert secret not in memory.sources()[0]["text"]
+    assert "REDACTED" in memory.sources()[0]["text"]
+
+
 def test_facts_persist_with_provenance_and_current_recall(memory, tmp_path):
     source = memory.capture("codex", "s/0", "I moved to Seattle.")
     memory.apply(source, [{"text": "The owner moved to Seattle", "occurred_at": "2026-01-01"}])
@@ -33,18 +40,28 @@ def test_facts_persist_with_provenance_and_current_recall(memory, tmp_path):
 
 def test_supersession_requires_newer_event_and_keeps_history(memory):
     old_source = memory.capture("claude", "s/0", "Moved to Seattle")
-    memory.apply(old_source, [{"text": "Lives in Seattle", "occurred_at": "2025-01-01"}])
+    memory.apply(old_source, [{"text": "Lives in Seattle", "topic": "owner:residence", "occurred_at": "2025-01-01"}])
     old = memory.recall("Seattle")[0]
     new_source = memory.capture("claude", "s/1", "Moved to Portland")
-    memory.apply(new_source, [{"text": "Lives in Portland", "occurred_at": "2026-01-01", "supersedes": old["id"]}])
+    memory.apply(new_source, [{"text": "Lives in Portland", "topic": "owner:residence", "occurred_at": "2026-01-01", "supersedes": old["id"]}])
     assert memory.recall("Seattle") == []
     assert memory.recall("Portland")[0]["supersedes"] == old["id"]
     assert len(memory.history()) == 2
     stale_source = memory.capture("claude", "s/2", "Previously lived in Boston")
     current = memory.recall("Portland")[0]
-    memory.apply(stale_source, [{"text": "Lived in Boston", "occurred_at": "2024-01-01", "supersedes": current["id"]}])
+    memory.apply(stale_source, [{"text": "Lived in Boston", "topic": "owner:residence", "occurred_at": "2024-01-01", "supersedes": current["id"]}])
     assert memory.recall("Portland")
     assert memory.recall("Boston")[0]["supersedes"] is None
+
+
+def test_unrelated_topic_cannot_supersede_current_fact(memory):
+    source = memory.capture("claude", "a", "I live in Seattle")
+    memory.apply(source, [{"text": "Lives in Seattle", "topic": "owner:residence", "occurred_at": "2025-01-01"}])
+    current = memory.recall("Seattle")[0]
+    other = memory.capture("claude", "b", "I like coffee")
+    memory.apply(other, [{"text": "Likes coffee", "topic": "owner:drink", "occurred_at": "2026-01-01", "supersedes": current["id"]}])
+    assert memory.recall("Seattle")
+    assert memory.recall("coffee")[0]["supersedes"] is None
 
 
 def test_invalid_batch_is_atomic_and_retryable(memory):
@@ -67,10 +84,10 @@ def test_owner_correction_preserves_history(memory):
 
 def test_delete_source_removes_derived_facts_and_reactivates_predecessor(memory):
     source = memory.capture("claude", "s/0", "I live in Seattle")
-    memory.apply(source, [{"text": "Lives in Seattle", "occurred_at": "2025-01-01"}])
+    memory.apply(source, [{"text": "Lives in Seattle", "topic": "owner:residence", "occurred_at": "2025-01-01"}])
     original = memory.recall("Seattle")[0]
     later = memory.capture("claude", "s/1", "I live in Portland")
-    memory.apply(later, [{"text": "Lives in Portland", "occurred_at": "2026-01-01", "supersedes": original["id"]}])
+    memory.apply(later, [{"text": "Lives in Portland", "topic": "owner:residence", "occurred_at": "2026-01-01", "supersedes": original["id"]}])
     memory.delete_source(later)
     assert memory.recall("Seattle")
     assert memory.recall("Portland") == []
@@ -83,3 +100,11 @@ def test_backup_can_be_opened(memory, tmp_path):
     memory.backup(backup)
     with sqlite3.connect(backup) as database:
         assert database.execute("select count(*) from facts").fetchone()[0] == 1
+
+
+def test_backup_refuses_to_overwrite_existing_file(memory, tmp_path):
+    target = tmp_path / "existing.sqlite"
+    target.write_text("keep")
+    with pytest.raises(FileExistsError):
+        memory.backup(target)
+    assert target.read_text() == "keep"

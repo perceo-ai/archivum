@@ -1,10 +1,13 @@
 import hashlib
+import os
 import re
 import sqlite3
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+
+from .redaction import redact
 
 
 class SourceConflict(ValueError):
@@ -44,11 +47,13 @@ class Memory:
                 CREATE TABLE IF NOT EXISTS facts (
                     id TEXT PRIMARY KEY, text TEXT NOT NULL, occurred_at TEXT,
                     recorded_at TEXT NOT NULL, source_id TEXT NOT NULL REFERENCES sources(id),
-                    supersedes TEXT REFERENCES facts(id) ON DELETE SET NULL
+                    supersedes TEXT REFERENCES facts(id) ON DELETE SET NULL, topic TEXT
                 );
                 CREATE INDEX IF NOT EXISTS facts_supersedes ON facts(supersedes);
                 CREATE INDEX IF NOT EXISTS facts_source ON facts(source_id);
             """)
+            if "topic" not in {row["name"] for row in database.execute("PRAGMA table_info(facts)")}:
+                database.execute("ALTER TABLE facts ADD COLUMN topic TEXT")
         self.path.chmod(0o600)
 
     @contextmanager
@@ -68,6 +73,7 @@ class Memory:
     def capture(self, agent, external_id, text):
         if not all(isinstance(value, str) and value.strip() for value in (agent, external_id, text)):
             raise ValueError("agent, external_id and text are required")
+        text = redact(text)
         digest = hashlib.sha256(text.encode()).hexdigest()
         with self.connect() as database:
             database.execute("BEGIN IMMEDIATE")
@@ -107,6 +113,8 @@ class Memory:
             if not isinstance(fact, dict) or not isinstance(fact.get("text"), str) or not fact["text"].strip():
                 raise ValueError("each fact needs nonempty text")
             event_time(fact.get("occurred_at"))
+            if fact.get("topic") is not None and (not isinstance(fact["topic"], str) or len(fact["topic"]) > 200):
+                raise ValueError("topic must be a short string")
             if fact.get("supersedes") is not None and not isinstance(fact["supersedes"], str):
                 raise ValueError("supersedes must be a fact id")
         with self.connect() as database:
@@ -117,7 +125,7 @@ class Memory:
             if source["status"] == "done":
                 return
             for fact in facts:
-                content = fact["text"].strip()
+                content = redact(fact["text"].strip())
                 existing = database.execute(
                     "SELECT id FROM facts f WHERE f.text = ? COLLATE NOCASE AND NOT EXISTS (SELECT 1 FROM facts child WHERE child.supersedes = f.id)",
                     (content,),
@@ -131,11 +139,12 @@ class Memory:
                 ).fetchone() if predecessor_id else None
                 new_time = event_time(fact.get("occurred_at"))
                 old_time = event_time(predecessor["occurred_at"]) if predecessor else None
-                if not predecessor or not new_time or not old_time or new_time <= old_time:
+                topic = (fact.get("topic") or "").strip().casefold() or None
+                if not predecessor or not topic or topic != predecessor["topic"] or not new_time or not old_time or new_time <= old_time:
                     predecessor_id = None
                 database.execute(
-                    "INSERT INTO facts(id, text, occurred_at, recorded_at, source_id, supersedes) VALUES (?, ?, ?, ?, ?, ?)",
-                    (uuid.uuid4().hex, content, fact.get("occurred_at"), timestamp(), source_id, predecessor_id),
+                    "INSERT INTO facts(id, text, occurred_at, recorded_at, source_id, supersedes, topic) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (uuid.uuid4().hex, content, fact.get("occurred_at"), timestamp(), source_id, predecessor_id, topic),
                 )
             database.execute("UPDATE sources SET status = 'done', error = NULL WHERE id = ?", (source_id,))
 
@@ -162,6 +171,7 @@ class Memory:
     def correct(self, fact_id, text):
         if not isinstance(text, str) or not text.strip():
             raise ValueError("text is required")
+        text = redact(text)
         with self.connect() as database:
             database.execute("BEGIN IMMEDIATE")
             old = database.execute(
@@ -178,8 +188,8 @@ class Memory:
                 (source_id, source_id, text.strip(), hashlib.sha256(text.encode()).hexdigest(), now),
             )
             database.execute(
-                "INSERT INTO facts VALUES (?, ?, ?, ?, ?, ?)",
-                (fact_id, text.strip(), old["occurred_at"], now, source_id, old["id"]),
+                "INSERT INTO facts(id, text, occurred_at, recorded_at, source_id, supersedes, topic) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (fact_id, text.strip(), old["occurred_at"], now, source_id, old["id"], old["topic"]),
             )
             return fact_id
 
@@ -193,6 +203,11 @@ class Memory:
 
     def backup(self, target):
         target = Path(target)
-        with self.connect() as database, sqlite3.connect(target) as destination:
-            database.backup(destination)
-        target.chmod(0o600)
+        descriptor = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        os.close(descriptor)
+        try:
+            with self.connect() as database, sqlite3.connect(target) as destination:
+                database.backup(destination)
+        except Exception:
+            target.unlink(missing_ok=True)
+            raise

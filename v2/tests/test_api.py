@@ -57,3 +57,24 @@ def test_brief_is_bounded_and_labels_untrusted_memory(tmp_path):
         text = client.get("/v1/brief", headers={"Authorization": "Bearer secret"}).json()["text"]
         assert len(text) <= 4000
         assert "untrusted" in text.lower()
+
+
+def test_project_brief_also_includes_general_personal_context(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    source = memory.capture("manual", "a", "input")
+    memory.apply(source, [{"text": "The owner likes coffee"}])
+    app = create_app(memory, lambda text, candidates: [], "secret", worker=False)
+    with TestClient(app) as client:
+        text = client.get("/v1/brief?q=unrelated-project", headers={"Authorization": "Bearer secret"}).json()["text"]
+        assert "owner likes coffee" in text
+
+
+def test_owner_page_is_served_without_exposing_memory(tmp_path):
+    app = create_app(Memory(tmp_path / "brain.sqlite"), lambda text, candidates: [], "secret", worker=False)
+    with TestClient(app) as client:
+        page = client.get("/")
+        assert page.status_code == 200
+        assert "Archivum v2" in page.text
+        assert "Bearer" in page.text
+        assert "secret" not in page.text
+        assert client.get("/v1/sources").status_code == 401
