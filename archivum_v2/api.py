@@ -36,7 +36,7 @@ class Ingest(BaseModel):
 def process_pending(memory, extractor):
     for source in memory.pending():
         try:
-            candidates = memory.recall(limit=100)
+            candidates = memory.candidates(source["text"], limit=100)
             facts = extractor(source["text"], candidates)
             memory.apply(source["id"], facts)
         except Exception as error:
@@ -100,8 +100,7 @@ def create_app(memory, extractor, worker=True):
             raise HTTPException(status_code=409, detail=str(error)) from error
         except ValueError as error:
             raise HTTPException(status_code=422, detail=str(error)) from error
-        source = next(item for item in memory.sources() if item["id"] == source_id)
-        return {"id": source_id, "status": source["status"]}
+        return {"id": source_id, "status": memory.source_status(source_id)}
 
     @app.post("/v1/ingest", status_code=202)
     def ingest(payload: Ingest, principal=Depends(authenticate)):
@@ -113,7 +112,7 @@ def create_app(memory, extractor, worker=True):
 
     @app.delete("/v1/sources/{source_id}", status_code=204, dependencies=[Depends(owner)])
     def delete_source(source_id: str):
-        if not any(item["id"] == source_id for item in memory.sources()):
+        if memory.source_status(source_id) is None:
             raise HTTPException(status_code=404, detail="Source not found")
         memory.delete_source(source_id)
         return Response(status_code=204)

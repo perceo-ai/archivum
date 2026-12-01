@@ -43,13 +43,14 @@ class Spool:
                 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS cursors (key TEXT PRIMARY KEY, offset INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS queue (external_id TEXT PRIMARY KEY, agent TEXT NOT NULL, text TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS queue_destinations (external_id TEXT PRIMARY KEY, destination TEXT NOT NULL);
             """)
             if "private_key_open" not in {row[1] for row in database.execute("PRAGMA table_info(cursors)")}:
                 database.execute("ALTER TABLE cursors ADD COLUMN private_key_open INTEGER NOT NULL DEFAULT 0")
             database.execute("INSERT OR IGNORE INTO settings VALUES ('machine', ?)", (uuid.uuid4().hex,))
         self.path.chmod(0o600)
 
-    def capture(self, agent, session_id, path):
+    def capture(self, agent, session_id, path, destination=None):
         path = Path(path)
         stat = path.stat()
         key = hashlib.sha256(f"{agent}:{session_id}:{path.resolve()}:{stat.st_dev}:{stat.st_ino}".encode()).hexdigest()
@@ -94,29 +95,37 @@ class Spool:
                     raise ValueError("capture chunk too large; cursor not advanced")
                 external_id = f"{machine}/{key}/{offset}-{end}"
                 database.execute("INSERT OR IGNORE INTO queue VALUES (?, ?, ?)", (external_id, agent, content))
+                if destination:
+                    database.execute("INSERT OR IGNORE INTO queue_destinations VALUES (?, ?)", (external_id, destination))
             database.execute("INSERT INTO cursors(key, offset, private_key_open) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET offset = excluded.offset, private_key_open = excluded.private_key_open", (key, end, int(private_key_open)))
             return limited and end < stat.st_size
 
-    def pending(self):
+    def pending(self, destination=None, limit=-1):
+        """Queued chunks bound to this destination, plus legacy chunks queued without one."""
         with sqlite3.connect(self.path) as database:
             database.row_factory = sqlite3.Row
-            return [dict(row) for row in database.execute("SELECT * FROM queue ORDER BY rowid")]
+            return [dict(row) for row in database.execute(
+                "SELECT q.external_id, q.agent, q.text FROM queue q LEFT JOIN queue_destinations d ON d.external_id = q.external_id "
+                "WHERE d.destination IS NULL OR d.destination = ? ORDER BY q.rowid LIMIT ?",
+                (destination, limit),
+            )]
 
     def ack(self, external_id):
         with sqlite3.connect(self.path) as database:
             database.execute("DELETE FROM queue WHERE external_id = ?", (external_id,))
+            database.execute("DELETE FROM queue_destinations WHERE external_id = ?", (external_id,))
 
 
 def send_pending(spool, base_url, token):
     with httpx.Client(timeout=2) as client:
-        for item in spool.pending()[:5]:
+        for item in spool.pending(base_url, limit=5):
             response = client.post(f"{base_url}/v1/sources", headers={"Authorization": f"Bearer {token}"}, json=item)
             response.raise_for_status()
             spool.ack(item["external_id"])
 
 
-def capture_all(spool, agent, session_id, path):
-    while spool.capture(agent, session_id, path):
+def capture_all(spool, agent, session_id, path, destination=None):
+    while spool.capture(agent, session_id, path, destination):
         pass
 
 
@@ -130,7 +139,7 @@ def main():
         if operation == "stop":
             if not event.get("transcript_path") or not event.get("session_id"):
                 raise ValueError("missing transcript path or session id")
-            capture_all(spool, agent, event["session_id"], event["transcript_path"])
+            capture_all(spool, agent, event["session_id"], event["transcript_path"], base_url or None)
         if not base_url or not token:
             raise ValueError("ARCHIVUM_URL and ARCHIVUM_TOKEN are required")
         send_pending(spool, base_url, token)

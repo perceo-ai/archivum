@@ -81,3 +81,30 @@ def test_owner_page_is_served_without_exposing_memory(tmp_path):
         assert "Bearer" in page.text
         assert "secret" not in page.text
         assert client.get("/v1/sources").status_code == 401
+
+
+def test_capture_does_not_load_all_sources(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    app, headers = setup_app(memory, lambda text, candidates: [])
+    memory.sources = lambda: (_ for _ in ()).throw(AssertionError("loaded every source"))
+    with TestClient(app) as client:
+        response = client.post("/v1/sources", headers=headers, json={"agent": "codex", "external_id": "x/1", "text": "Hello"})
+        assert response.status_code == 202 and response.json()["status"] == "pending"
+        assert client.delete(f"/v1/sources/{response.json()['id']}", headers=headers).status_code == 204
+        assert client.delete("/v1/sources/missing", headers=headers).status_code == 404
+
+
+def test_process_pending_offers_related_older_fact(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    seen = []
+    def extractor(text, candidates):
+        seen.append({fact["text"] for fact in candidates})
+        return []
+    old = memory.capture("claude", "old", "Seattle")
+    memory.apply(old, [{"text": "Lives in Seattle"}])
+    for index in range(120):
+        source = memory.capture("claude", f"n/{index}", f"note {index}")
+        memory.apply(source, [{"text": f"Unrelated note number {index}"}])
+    memory.capture("claude", "new", "I moved away from Seattle")
+    process_pending(memory, extractor)
+    assert "Lives in Seattle" in seen[0]

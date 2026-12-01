@@ -25,7 +25,13 @@ def configure(path, agent, python, install):
         command = f"{shlex.quote(python)} -m archivum_v2.hooks {operation} {agent}"
         handler = {"type": "command", "command": command, "timeout": 15}
         group = {"hooks": [handler]}
-        groups = [item for item in groups if item != group]
+        suffix = f" -m archivum_v2.hooks {operation} {agent}"
+        # Replace our entries from any Python path, e.g. an old v2/.venv install.
+        groups = [item for item in groups if not (
+            isinstance(item, dict) and isinstance(item.get("hooks"), list) and len(item["hooks"]) == 1
+            and isinstance(item["hooks"][0], dict) and isinstance(item["hooks"][0].get("command"), str)
+            and item["hooks"][0]["command"].endswith(suffix)
+        )]
         if install:
             groups.append(group)
         if groups:

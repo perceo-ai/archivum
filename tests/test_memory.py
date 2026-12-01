@@ -122,3 +122,43 @@ def test_backup_refuses_to_overwrite_existing_file(memory, tmp_path):
     with pytest.raises(FileExistsError):
         memory.backup(target)
     assert target.read_text() == "keep"
+
+
+def test_restated_fact_keeps_newer_date_against_late_contradiction(memory):
+    first = memory.capture("claude", "a", "Seattle 2024")
+    memory.apply(first, [{"text": "Lives in Seattle", "topic": "owner:residence", "occurred_at": "2024-01-01"}])
+    again = memory.capture("claude", "b", "Seattle 2026")
+    memory.apply(again, [{"text": "Lives in Seattle", "topic": "owner:residence", "occurred_at": "2026-01-01"}])
+    current = memory.recall("Seattle")
+    assert len(current) == 1 and current[0]["occurred_at"] == "2026-01-01"
+    late = memory.capture("claude", "c", "Portland 2025")
+    memory.apply(late, [{"text": "Lives in Portland", "topic": "owner:residence", "occurred_at": "2025-01-01", "supersedes": current[0]["id"]}])
+    assert memory.recall("Seattle")[0]["occurred_at"] == "2026-01-01"
+
+
+def test_delete_source_owning_linked_facts_succeeds(memory):
+    first = memory.capture("claude", "a", "Seattle")
+    memory.apply(first, [{"text": "Lives in Seattle", "topic": "owner:residence", "occurred_at": "2024-01-01"}])
+    seattle = memory.recall("Seattle")[0]["id"]
+    second = memory.capture("claude", "b", "Portland")
+    memory.apply(second, [{"text": "Lives in Portland", "topic": "owner:residence", "occurred_at": "2025-01-01", "supersedes": seattle}])
+    portland = memory.recall("Portland")[0]["id"]
+    third = memory.capture("claude", "c", "Denver")
+    memory.apply(third, [{"text": "Lives in Denver", "topic": "owner:residence", "occurred_at": "2026-01-01", "supersedes": portland}])
+    with sqlite3.connect(memory.path) as database:
+        database.execute("UPDATE facts SET source_id = ? WHERE id = ?", (first, portland))
+        database.execute("UPDATE fact_sources SET source_id = ? WHERE fact_id = ?", (first, portland))
+    memory.delete_source(first)
+    assert memory.recall("Denver")[0]["supersedes"] is None
+    assert len(memory.history()) == 1
+
+
+def test_extraction_candidates_include_related_older_facts(memory):
+    old = memory.capture("claude", "old", "Seattle")
+    memory.apply(old, [{"text": "Lives in Seattle", "topic": "owner:residence"}])
+    for index in range(120):
+        source = memory.capture("claude", f"n/{index}", f"note {index}")
+        memory.apply(source, [{"text": f"Unrelated note number {index}"}])
+    candidates = memory.candidates("I no longer live in Seattle; I moved to Portland.", limit=100)
+    assert len(candidates) == 100
+    assert candidates[0]["text"] == "Lives in Seattle"

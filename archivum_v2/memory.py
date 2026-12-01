@@ -136,6 +136,11 @@ class Memory:
                 "SELECT * FROM sources WHERE status != 'done' ORDER BY recorded_at"
             )]
 
+    def source_status(self, source_id):
+        with self.connect() as database:
+            row = database.execute("SELECT status FROM sources WHERE id = ?", (source_id,)).fetchone()
+            return row["status"] if row else None
+
     def sources(self):
         with self.connect() as database:
             return [dict(row) for row in database.execute("SELECT * FROM sources ORDER BY recorded_at DESC")]
@@ -165,22 +170,28 @@ class Memory:
             for fact in facts:
                 content = redact(fact["text"].strip())
                 existing = database.execute(
-                    "SELECT id FROM facts f WHERE f.text = ? COLLATE NOCASE AND NOT EXISTS (SELECT 1 FROM facts child WHERE child.supersedes = f.id)",
+                    "SELECT id, occurred_at, topic FROM facts f WHERE f.text = ? COLLATE NOCASE AND NOT EXISTS (SELECT 1 FROM facts child WHERE child.supersedes = f.id)",
                     (content,),
                 ).fetchone()
+                new_time = event_time(fact.get("occurred_at"))
                 if existing:
-                    database.execute("INSERT OR IGNORE INTO fact_sources VALUES (?, ?)", (existing["id"], source_id))
-                    continue
+                    existing_time = event_time(existing["occurred_at"])
+                    if not new_time or (existing_time and new_time <= existing_time):
+                        database.execute("INSERT OR IGNORE INTO fact_sources VALUES (?, ?)", (existing["id"], source_id))
+                        continue
                 predecessor_id = fact.get("supersedes")
                 predecessor = database.execute(
                     "SELECT * FROM facts f WHERE f.id = ? AND NOT EXISTS (SELECT 1 FROM facts child WHERE child.supersedes = f.id)",
                     (predecessor_id,),
                 ).fetchone() if predecessor_id else None
-                new_time = event_time(fact.get("occurred_at"))
                 old_time = event_time(predecessor["occurred_at"]) if predecessor else None
                 topic = redact((fact.get("topic") or "").strip()).casefold() or None
                 if not predecessor or not topic or topic != predecessor["topic"] or not new_time or not old_time or new_time <= old_time:
                     predecessor_id = None
+                if existing and not predecessor_id:
+                    # The same statement restated with a newer date replaces the older copy.
+                    predecessor_id = existing["id"]
+                    topic = topic or existing["topic"]
                 fact_id = uuid.uuid4().hex
                 database.execute(
                     "INSERT INTO facts(id, text, occurred_at, recorded_at, source_id, supersedes, topic) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -218,6 +229,21 @@ class Memory:
             results.sort(key=lambda fact: sum(term in fact["text"].lower() for term in terms), reverse=True)
         return results[:limit]
 
+    def candidates(self, text, limit=100):
+        """Current facts most related to a source, so updates can reach older facts."""
+        words = {word for word in re.findall(r"\w+", text.lower(), flags=re.UNICODE) if len(word) > 2}
+        with self.connect() as database:
+            rows = database.execute(
+                "SELECT f.*, s.agent, s.external_id, (SELECT GROUP_CONCAT(source_id) FROM fact_sources WHERE fact_id = f.id) AS source_ids "
+                "FROM facts f JOIN sources s ON s.id = f.source_id "
+                "WHERE NOT EXISTS (SELECT 1 FROM facts child WHERE child.supersedes = f.id) "
+                "ORDER BY f.recorded_at DESC"
+            ).fetchall()
+        facts = [self.fact_dict(row) for row in rows]
+        def overlap(fact):
+            return len(words & set(re.findall(r"\w+", f"{fact['text']} {fact['topic'] or ''}".lower(), flags=re.UNICODE)))
+        return sorted(facts, key=overlap, reverse=True)[:limit]
+
     def correct(self, fact_id, text):
         if not isinstance(text, str) or not text.strip():
             raise ValueError("text is required")
@@ -248,12 +274,14 @@ class Memory:
         with self.connect() as database:
             database.execute("BEGIN IMMEDIATE")
             database.execute("DELETE FROM fact_sources WHERE source_id = ?", (source_id,))
-            for row in database.execute("SELECT id, supersedes FROM facts WHERE source_id = ?", (source_id,)).fetchall():
+            for row in database.execute("SELECT id FROM facts WHERE source_id = ?", (source_id,)).fetchall():
                 alternative = database.execute("SELECT source_id FROM fact_sources WHERE fact_id = ? ORDER BY source_id LIMIT 1", (row["id"],)).fetchone()
                 if alternative:
                     database.execute("UPDATE facts SET source_id = ? WHERE id = ?", (alternative["source_id"], row["id"]))
                     continue
-                database.execute("UPDATE facts SET supersedes = ? WHERE supersedes = ?", (row["supersedes"], row["id"]))
+                # Read the live predecessor: an earlier iteration may have deleted the original one.
+                supersedes = database.execute("SELECT supersedes FROM facts WHERE id = ?", (row["id"],)).fetchone()["supersedes"]
+                database.execute("UPDATE facts SET supersedes = ? WHERE supersedes = ?", (supersedes, row["id"]))
                 database.execute("DELETE FROM facts WHERE id = ?", (row["id"],))
             database.execute("DELETE FROM sources WHERE id = ?", (source_id,))
 

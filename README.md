@@ -110,8 +110,9 @@ uv run python -m archivum_v2.install install codex
 ```
 
 Commands update only their own hook entries and preserve other JSON settings;
-do not move or delete this environment while hooks point at it (hooks
-installed from the former `v2/` directory must be reinstalled from the root). In Codex,
+do not move or delete this environment while hooks point at it. Installing or
+uninstalling replaces Archivum hook entries from any Python path, so reinstalling
+from the root also removes hooks installed from the former `v2/` directory. In Codex,
 review and trust the newly installed hooks using `/hooks`; disabled hooks cannot
 capture or inject. The agent process must inherit the environment variables,
 including when launched from a desktop app. Restart the agent to load settings.
@@ -122,6 +123,9 @@ malformed or unsupported transcripts are reported and require attention.
 
 The default offline spool is `~/.local/share/archivum-v2/spool.sqlite`; override
 with `ARCHIVUM_SPOOL`. Up to five queued chunks are retried per subsequent hook.
+Each chunk is bound to the `ARCHIVUM_URL` it was captured under and is only sent
+there; chunks queued with no URL set (or by older versions) go to the next
+configured server.
 Backlogs need further agent activity to drain; no separate background uploader
 is installed. Hook failures do not intentionally block the session. Inspect
 agent hook diagnostics and source status; a successful hook or queued source is

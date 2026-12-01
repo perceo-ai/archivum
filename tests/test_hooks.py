@@ -84,3 +84,27 @@ def test_large_transcript_can_be_drained_without_losing_tail(tmp_path):
     capture_all(spool, "claude", "session", transcript)
     assert len(spool.pending()) == 2
     assert "tail fact" in spool.pending()[-1]["text"]
+
+
+def test_queued_chunks_only_go_to_their_destination(tmp_path):
+    transcript = tmp_path / "session.jsonl"
+    transcript.write_text("".join(json.dumps({"type": "user", "message": {"role": "user", "content": f"Fact {i}"}}) + "\n" for i in range(1)))
+    spool = Spool(tmp_path / "spool.sqlite")
+    spool.capture("claude", "session", transcript, "https://test.example")
+    assert spool.pending("https://main.example") == []
+    assert len(spool.pending("https://test.example")) == 1
+    item = spool.pending("https://test.example")[0]
+    assert set(item) == {"external_id", "agent", "text"}
+    spool.ack(item["external_id"])
+    assert spool.pending("https://test.example") == []
+
+
+def test_pending_limit_is_applied_in_query(tmp_path):
+    transcript = tmp_path / "session.jsonl"
+    spool = Spool(tmp_path / "spool.sqlite")
+    for index in range(7):
+        with transcript.open("a") as stream:
+            stream.write(json.dumps({"type": "user", "message": {"role": "user", "content": f"Fact {index}"}}) + "\n")
+        spool.capture("claude", "session", transcript)
+    assert len(spool.pending()) == 7
+    assert [item["text"] for item in spool.pending(limit=5)] == [item["text"] for item in spool.pending()[:5]]
