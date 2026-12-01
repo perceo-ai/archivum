@@ -6,30 +6,43 @@ target and the [post-mortem](../docs/v2/2026-11-30-v1-postmortem.md) for why.
 
 ## Current status and privacy
 
-This is an early implementation, not a verified production deployment. Tests use
-synthetic data and a fake extractor. On 2026-12-01, isolated smoke tests with
+This is an early implementation, not a verified production deployment. Automated
+tests use synthetic data and a fake extractor. On 2026-12-01, isolated smoke tests with
 Claude Code 2.1.333 and Codex 0.171.0 both injected a seeded brief and uploaded
 their transcripts; a second Claude session received a fact from the fake
 extractor. Codex's temporary hook trust was bypassed for this controlled test.
-Real provider extraction and installation on the target machines remain to be
-checked. Instinct has no verified public custom MCP or API integration; this code
-does not connect it.
+A separate live test used synthetic Claude and Codex transcripts, the real
+extractor and a loopback chat-completions bridge to the authenticated Codex CLI
+model; it verified extraction and supersession. This did not test a direct
+provider endpoint. Installation on target machines remains to be checked.
+Instinct has no verified public custom MCP or API integration; this code does not
+connect it automatically.
+
+To repeat that optional live test, authenticate the Codex CLI and run
+`uv run python scripts/verify_live_codex.py` from `v2`. It sends only the
+synthetic transcript fixtures to the model, creates temporary databases, and
+may consume model usage. It is not part of the offline CI suite; model output
+is nondeterministic and the test fails if supersession is not observed.
 
 The server stores source text and derived facts in SQLite. Its LLM extractor sends
 captured conversation text and candidate facts to the configured provider. Hooks
 capture conversation text, including potentially sensitive information, and keep
-an offline queue on disk. Common credential shapes are filtered before spooling
-and storage, but **redaction is not comprehensive** and does not remove general
-personal data. Do not enable capture for sessions containing credentials or data
-you are unwilling to send to your provider. Tool outputs and model thinking are
-excluded, but secrets typed into ordinary messages can still be captured.
+an offline queue on disk. Common API keys, tokens, passwords, dotenv assignments
+and private-key blocks are filtered before spooling and storage; split private-key
+blocks are tracked across transcript updates. **Redaction is not comprehensive**
+and does not remove general personal data or guarantee detection of credentials.
+Do not capture sessions containing credentials or data you are unwilling to send
+to your provider. Tool outputs and model thinking are excluded. Existing v2
+databases and spools may already contain secrets and are not retroactively cleaned.
 
-One shared bearer token grants full read, write, correction and deletion access;
-it is not per-device. Keep the token, database, local spool and backups private.
+Each client has a separately revocable bearer token. Owner tokens grant full
+access; agent tokens can submit sources and read facts and briefs, but cannot
+list raw sources or history, correct, delete, or manage clients. Agents can read
+all current facts, so they must be trusted with that information. Keep credentials,
+the database, local spool and backups private.
 The example binds to loopback. To access the server from another machine, use an
 authenticated private network or TLS-terminating reverse proxy; never expose
-plain HTTP to an untrusted network. Revoking access requires rotating the shared
-token on the server and every client. No credentials belong in chat messages.
+plain HTTP to an untrusted network. No credentials belong in chat messages.
 
 ## Run the server
 
@@ -40,7 +53,7 @@ explicitly configured; no model or provider is silently selected.
 ```sh
 cd v2
 uv sync --locked --group dev
-export ARCHIVUM_TOKEN="$(openssl rand -hex 32)"
+uv run python -m archivum_v2.bootstrap
 export ARCHIVUM_LLM_BASE_URL="https://your-provider.example/v1"
 export ARCHIVUM_LLM_API_KEY="your-provider-key"
 export ARCHIVUM_LLM_MODEL="your-model"
@@ -49,11 +62,38 @@ uv run uvicorn archivum_v2.api:create_default_app --factory --host 127.0.0.1 --p
 
 Set `ARCHIVUM_DB` to choose the database; the default is
 `~/.local/share/archivum-v2/brain.sqlite`. The database is created with mode
-`0600`. Open `http://127.0.0.1:8474/`, enter the server token, and browse current
+`0600`. Bootstrap prints the initial owner token **once**; store it securely.
+It refuses to create another owner while one is active. Open
+`http://127.0.0.1:8474/`, enter the owner token, and browse current
 facts, source status and history. Corrections preserve history; deleting a source
 removes facts with no other supporting source. The token stays in the page's memory, not browser
 storage. The service processes pending sources on a 30-second cycle; failures
 remain visible and are retried. A `202` response means queued, not extracted.
+
+Issue a distinct token for each client using the owner token in a protected
+environment (never put real tokens in shell history or logs):
+
+```sh
+export ARCHIVUM_URL="http://127.0.0.1:8474"
+curl -sS -X POST "$ARCHIVUM_URL/v1/clients" \
+  -H "Authorization: Bearer $OWNER_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"label":"laptop codex","role":"agent"}'
+```
+
+The response contains an `id` and a token shown only once. `GET /v1/clients`
+lists clients without tokens; `POST /v1/clients/{id}/revoke` immediately
+revokes one. An owner can issue another `owner` role if needed. If no active
+owner remains, an operator with local database access can run bootstrap again.
+Database backups also contain credential hashes: restoring an old backup can
+restore revoked credentials, so review and revoke them again after restoration.
+
+Upgrading the earlier v2 prototype: stop the service, make a protected SQLite
+backup, bootstrap an owner and issue new per-client tokens. The old shared
+server token is no longer accepted; update every client before restarting it.
+Existing facts and sources are preserved. New client-scoped IDs can cause a
+previously submitted but unacknowledged spool item to be submitted once more.
+For rollback, restore the backup and run the earlier code and token configuration;
+that version does not have per-client authorization and loses later changes.
 
 ## Link a coding agent
 
@@ -64,7 +104,7 @@ the environment that launches the agent, and run the corresponding command:
 cd v2
 uv sync --locked
 export ARCHIVUM_URL="http://127.0.0.1:8474"
-export ARCHIVUM_TOKEN="the-same-server-token"
+export ARCHIVUM_TOKEN="the-individual-agent-token"
 uv run python -m archivum_v2.install install claude
 uv run python -m archivum_v2.install install codex
 ```
@@ -91,8 +131,35 @@ not proof that a fact was extracted.
 Run `uv run python -m archivum_v2.mcp_server` as a **stdio** MCP server with
 `ARCHIVUM_URL` and `ARCHIVUM_TOKEN` set in its environment. Configure the client
 to launch the v2 environment's Python with arguments `-m archivum_v2.mcp_server`.
-The tools are `retain`, `recall`, `brief` and `correct`. This is not a remote
+The tools are `retain`, `recall`, `brief` and `correct`; `correct` requires an
+owner token and returns an authorization error with an agent token. This is not a remote
 HTTP MCP endpoint and is not evidence that Instinct can connect.
+
+## Generic ingestion and Instinct
+
+An agent with an individual agent token may submit a text event over HTTPS or a
+trusted private network:
+
+```sh
+curl -sS -X POST "$ARCHIVUM_URL/v1/ingest" \
+  -H "Authorization: Bearer $ARCHIVUM_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"source":"instinct","event_id":"stable-event-123","text":"I learned a useful fact today."}'
+```
+
+`source` is a nonempty producer name (at most 90 characters); `event_id` is a
+stable non-secret identifier (at most 500), unique per client and source; `text`
+is nonempty and at most 1,000,000 characters. Include an event date in the text
+when known. A `202` response has `id` and `status`; it means queued, not
+extracted. Retrying identical content with the same identifiers returns the same
+ID; different content returns `409`. `GET /v1/facts?q=...` and `GET /v1/brief`
+provide read access. Never put secrets in source names or event IDs.
+
+This is a generic adapter boundary, not an implemented Instinct connector.
+Instinct or a separately authorized integration would need outbound HTTPS,
+secure token storage, event delivery with stable IDs and retries, and the ability
+to call the read endpoints. Its owner must authorize the data scope. Public
+Instinct documentation has not established these capabilities, so two-way
+integration and revocation on Instinct's side remain unverified.
 
 ## Backup and tests
 

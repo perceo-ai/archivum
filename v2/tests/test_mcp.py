@@ -11,9 +11,10 @@ from archivum_v2.memory import Memory
 def test_four_tools_use_the_authenticated_memory_api(tmp_path):
     memory = Memory(tmp_path / "brain.sqlite")
     extractor = lambda text, candidates: [{"text": "The owner likes coffee"}]
-    app = create_app(memory, extractor, "secret", worker=False)
+    token = memory.issue_client("test owner", "owner")["token"]
+    app = create_app(memory, extractor, worker=False)
     with TestClient(app) as client:
-        server = create_mcp("http://testserver", "secret", client)
+        server = create_mcp("http://testserver", token, client)
 
         async def exercise():
             async def call(name, arguments):

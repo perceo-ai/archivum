@@ -1,5 +1,4 @@
 import asyncio
-import hmac
 import os
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
@@ -23,6 +22,17 @@ class Correction(BaseModel):
     text: str = Field(min_length=1, max_length=10000)
 
 
+class ClientRequest(BaseModel):
+    label: str = Field(min_length=1, max_length=100)
+    role: str
+
+
+class Ingest(BaseModel):
+    source: str = Field(min_length=1, max_length=90)
+    event_id: str = Field(min_length=1, max_length=500)
+    text: str = Field(min_length=1, max_length=1000000)
+
+
 def process_pending(memory, extractor):
     for source in memory.pending():
         try:
@@ -33,10 +43,7 @@ def process_pending(memory, extractor):
             memory.failure(source["id"], f"extraction failed: {type(error).__name__}")
 
 
-def create_app(memory, extractor, token, worker=True):
-    if not token:
-        raise ValueError("ARCHIVUM_TOKEN is required")
-
+def create_app(memory, extractor, worker=True):
     @asynccontextmanager
     async def lifespan(app):
         async def run():
@@ -58,14 +65,37 @@ def create_app(memory, extractor, token, worker=True):
         return HTMLResponse((Path(__file__).parent / "owner.html").read_text(), headers={"Cache-Control": "no-store", "X-Frame-Options": "DENY"})
 
     def authenticate(authorization: Annotated[str | None, Header()] = None):
-        expected = f"Bearer {token}"
-        if not authorization or not hmac.compare_digest(authorization.encode(), expected.encode()):
+        principal = memory.authenticate(authorization[7:]) if authorization and authorization.startswith("Bearer ") else None
+        if not principal:
             raise HTTPException(status_code=401, detail="Unauthorized")
+        return principal
 
-    @app.post("/v1/sources", status_code=202, dependencies=[Depends(authenticate)])
-    def capture(payload: Capture):
+    def owner(principal=Depends(authenticate)):
+        if principal["role"] != "owner":
+            raise HTTPException(status_code=403, detail="Owner access required")
+        return principal
+
+    @app.post("/v1/clients", status_code=201, dependencies=[Depends(owner)])
+    def issue_client(payload: ClientRequest):
         try:
-            source_id = memory.capture(payload.agent, payload.external_id, payload.text)
+            return memory.issue_client(payload.label, payload.role)
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+
+    @app.get("/v1/clients", dependencies=[Depends(owner)])
+    def clients():
+        return memory.clients()
+
+    @app.post("/v1/clients/{client_id}/revoke", status_code=204, dependencies=[Depends(owner)])
+    def revoke_client(client_id: str):
+        if not memory.revoke_client(client_id):
+            raise HTTPException(status_code=404, detail="Active client not found")
+        return Response(status_code=204)
+
+    @app.post("/v1/sources", status_code=202)
+    def capture(payload: Capture, principal=Depends(authenticate)):
+        try:
+            source_id = memory.capture(payload.agent, f"{principal['id']}/{payload.external_id}", payload.text)
         except SourceConflict as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
         except ValueError as error:
@@ -73,11 +103,15 @@ def create_app(memory, extractor, token, worker=True):
         source = next(item for item in memory.sources() if item["id"] == source_id)
         return {"id": source_id, "status": source["status"]}
 
-    @app.get("/v1/sources", dependencies=[Depends(authenticate)])
+    @app.post("/v1/ingest", status_code=202)
+    def ingest(payload: Ingest, principal=Depends(authenticate)):
+        return capture(Capture(agent=f"ingest:{payload.source}", external_id=payload.event_id, text=payload.text), principal)
+
+    @app.get("/v1/sources", dependencies=[Depends(owner)])
     def sources():
         return memory.sources()
 
-    @app.delete("/v1/sources/{source_id}", status_code=204, dependencies=[Depends(authenticate)])
+    @app.delete("/v1/sources/{source_id}", status_code=204, dependencies=[Depends(owner)])
     def delete_source(source_id: str):
         if not any(item["id"] == source_id for item in memory.sources()):
             raise HTTPException(status_code=404, detail="Source not found")
@@ -88,11 +122,11 @@ def create_app(memory, extractor, token, worker=True):
     def facts(q: str = "", limit: int = 20):
         return memory.recall(q, limit)
 
-    @app.get("/v1/history", dependencies=[Depends(authenticate)])
+    @app.get("/v1/history", dependencies=[Depends(owner)])
     def history():
         return memory.history()
 
-    @app.post("/v1/facts/{fact_id}/correct", dependencies=[Depends(authenticate)])
+    @app.post("/v1/facts/{fact_id}/correct", dependencies=[Depends(owner)])
     def correct(fact_id: str, payload: Correction):
         try:
             return {"id": memory.correct(fact_id, payload.text)}
@@ -117,11 +151,10 @@ def create_app(memory, extractor, token, worker=True):
 
 
 def create_default_app():
-    token = os.environ.get("ARCHIVUM_TOKEN", "")
     database = Path(os.environ.get("ARCHIVUM_DB", "~/.local/share/archivum-v2/brain.sqlite")).expanduser()
     extractor = Extractor(
         os.environ.get("ARCHIVUM_LLM_BASE_URL", ""),
         os.environ.get("ARCHIVUM_LLM_API_KEY", ""),
         os.environ.get("ARCHIVUM_LLM_MODEL", ""),
     )
-    return create_app(Memory(database), extractor, token)
+    return create_app(Memory(database), extractor)

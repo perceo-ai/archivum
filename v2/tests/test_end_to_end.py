@@ -21,7 +21,8 @@ from archivum_v2.memory import Memory
 def running_server(tmp_path):
     memory = Memory(tmp_path / "brain.sqlite")
     extractor = lambda text, candidates: [{"text": "The owner enjoys synthetic coffee"}]
-    app = create_app(memory, extractor, "test-token", worker=False)
+    token = memory.issue_client("test owner", "owner")["token"]
+    app = create_app(memory, extractor, worker=False)
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
     listener.listen(10)
@@ -33,7 +34,7 @@ def running_server(tmp_path):
     while not server.started and time.monotonic() < deadline:
         time.sleep(0.01)
     assert server.started
-    yield f"http://127.0.0.1:{port}", memory, extractor
+    yield f"http://127.0.0.1:{port}", memory, extractor, token
     server.should_exit = True
     thread.join(timeout=10)
     listener.close()
@@ -41,30 +42,30 @@ def running_server(tmp_path):
 
 
 def test_transcript_to_http_memory_to_next_session(running_server, tmp_path):
-    url, memory, extractor = running_server
+    url, memory, extractor, token = running_server
     transcript = tmp_path / "session.jsonl"
     transcript.write_text(json.dumps({"type": "user", "message": {"role": "user", "content": "I enjoy synthetic coffee"}}) + "\n")
     spool = Spool(tmp_path / "spool.sqlite")
     capture_all(spool, "claude", "session", transcript)
     with pytest.raises(httpx.HTTPError):
-        send_pending(spool, "http://127.0.0.1:1", "test-token")
+        send_pending(spool, "http://127.0.0.1:1", token)
     assert len(spool.pending()) == 1
-    send_pending(spool, url, "test-token")
+    send_pending(spool, url, token)
     assert spool.pending() == []
     process_pending(memory, extractor)
     capture_all(spool, "claude", "session", transcript)
     assert spool.pending() == []
-    response = httpx.get(f"{url}/v1/brief", headers={"Authorization": "Bearer test-token"}, timeout=5)
+    response = httpx.get(f"{url}/v1/brief", headers={"Authorization": f"Bearer {token}"}, timeout=5)
     assert "synthetic coffee" in response.json()["text"]
 
 
 def test_stdio_mcp_round_trip(running_server):
-    url, memory, extractor = running_server
+    url, memory, extractor, token = running_server
     source = memory.capture("test", "synthetic", "I enjoy synthetic coffee")
     process_pending(memory, extractor)
 
     async def exercise():
-        env = {**os.environ, "ARCHIVUM_URL": url, "ARCHIVUM_TOKEN": "test-token"}
+        env = {**os.environ, "ARCHIVUM_URL": url, "ARCHIVUM_TOKEN": token}
         params = StdioServerParameters(command=sys.executable, args=["-m", "archivum_v2.mcp_server"], env=env)
         async with stdio_client(params) as (read, write):
             async with ClientSession(read, write) as session:
