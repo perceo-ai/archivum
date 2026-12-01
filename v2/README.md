@@ -7,9 +7,13 @@ target and the [post-mortem](../docs/v2/2026-11-30-v1-postmortem.md) for why.
 ## Current status and privacy
 
 This is an early implementation, not a verified production deployment. Tests use
-synthetic data and a fake extractor; real provider and coding-client behavior
-must still be checked on the target machines. Instinct has no verified public
-custom MCP or API integration; this code does not connect it.
+synthetic data and a fake extractor. On 2026-12-01, isolated smoke tests with
+Claude Code 2.1.333 and Codex 0.171.0 both injected a seeded brief and uploaded
+their transcripts; a second Claude session received a fact from the fake
+extractor. Codex's temporary hook trust was bypassed for this controlled test.
+Real provider extraction and installation on the target machines remain to be
+checked. Instinct has no verified public custom MCP or API integration; this code
+does not connect it.
 
 The server stores source text and derived facts in SQLite. Its LLM extractor sends
 captured conversation text and candidate facts to the configured provider. Hooks
