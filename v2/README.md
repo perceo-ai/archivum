@@ -51,7 +51,7 @@ Set `ARCHIVUM_DB` to choose the database; the default is
 `~/.local/share/archivum-v2/brain.sqlite`. The database is created with mode
 `0600`. Open `http://127.0.0.1:8474/`, enter the server token, and browse current
 facts, source status and history. Corrections preserve history; deleting a source
-removes its derived facts. The token stays in the page's memory, not browser
+removes facts with no other supporting source. The token stays in the page's memory, not browser
 storage. The service processes pending sources on a 30-second cycle; failures
 remain visible and are retried. A `202` response means queued, not extracted.
 

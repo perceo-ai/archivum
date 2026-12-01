@@ -51,9 +51,15 @@ class Memory:
                 );
                 CREATE INDEX IF NOT EXISTS facts_supersedes ON facts(supersedes);
                 CREATE INDEX IF NOT EXISTS facts_source ON facts(source_id);
+                CREATE TABLE IF NOT EXISTS fact_sources (
+                    fact_id TEXT NOT NULL REFERENCES facts(id) ON DELETE CASCADE,
+                    source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+                    PRIMARY KEY (fact_id, source_id)
+                );
             """)
             if "topic" not in {row["name"] for row in database.execute("PRAGMA table_info(facts)")}:
                 database.execute("ALTER TABLE facts ADD COLUMN topic TEXT")
+            database.execute("INSERT OR IGNORE INTO fact_sources SELECT id, source_id FROM facts")
         self.path.chmod(0o600)
 
     @contextmanager
@@ -131,6 +137,7 @@ class Memory:
                     (content,),
                 ).fetchone()
                 if existing:
+                    database.execute("INSERT OR IGNORE INTO fact_sources VALUES (?, ?)", (existing["id"], source_id))
                     continue
                 predecessor_id = fact.get("supersedes")
                 predecessor = database.execute(
@@ -142,28 +149,39 @@ class Memory:
                 topic = (fact.get("topic") or "").strip().casefold() or None
                 if not predecessor or not topic or topic != predecessor["topic"] or not new_time or not old_time or new_time <= old_time:
                     predecessor_id = None
+                fact_id = uuid.uuid4().hex
                 database.execute(
                     "INSERT INTO facts(id, text, occurred_at, recorded_at, source_id, supersedes, topic) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (uuid.uuid4().hex, content, fact.get("occurred_at"), timestamp(), source_id, predecessor_id, topic),
+                    (fact_id, content, fact.get("occurred_at"), timestamp(), source_id, predecessor_id, topic),
                 )
+                database.execute("INSERT INTO fact_sources VALUES (?, ?)", (fact_id, source_id))
             database.execute("UPDATE sources SET status = 'done', error = NULL WHERE id = ?", (source_id,))
 
     def history(self):
         with self.connect() as database:
-            return [dict(row) for row in database.execute(
-                "SELECT f.*, s.agent, s.external_id FROM facts f JOIN sources s ON s.id = f.source_id ORDER BY f.recorded_at DESC"
-            )]
+            rows = database.execute(
+                "SELECT f.*, s.agent, s.external_id, (SELECT GROUP_CONCAT(source_id) FROM fact_sources WHERE fact_id = f.id) AS source_ids "
+                "FROM facts f JOIN sources s ON s.id = f.source_id ORDER BY f.recorded_at DESC"
+            )
+            return [self.fact_dict(row) for row in rows]
+
+    @staticmethod
+    def fact_dict(row):
+        fact = dict(row)
+        fact["source_ids"] = (fact["source_ids"] or "").split(",") if fact["source_ids"] else []
+        return fact
 
     def recall(self, query="", limit=20):
         terms = re.findall(r"\w+", query.lower(), flags=re.UNICODE)[:12]
         limit = max(1, min(int(limit), 100))
         with self.connect() as database:
             rows = database.execute(
-                "SELECT f.*, s.agent, s.external_id FROM facts f JOIN sources s ON s.id = f.source_id "
+                "SELECT f.*, s.agent, s.external_id, (SELECT GROUP_CONCAT(source_id) FROM fact_sources WHERE fact_id = f.id) AS source_ids "
+                "FROM facts f JOIN sources s ON s.id = f.source_id "
                 "WHERE NOT EXISTS (SELECT 1 FROM facts child WHERE child.supersedes = f.id) "
                 "ORDER BY f.recorded_at DESC"
             ).fetchall()
-        results = [dict(row) for row in rows if not terms or any(term in row["text"].lower() for term in terms)]
+        results = [self.fact_dict(row) for row in rows if not terms or any(term in row["text"].lower() for term in terms)]
         if terms:
             results.sort(key=lambda fact: sum(term in fact["text"].lower() for term in terms), reverse=True)
         return results[:limit]
@@ -191,12 +209,18 @@ class Memory:
                 "INSERT INTO facts(id, text, occurred_at, recorded_at, source_id, supersedes, topic) VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (fact_id, text.strip(), old["occurred_at"], now, source_id, old["id"], old["topic"]),
             )
+            database.execute("INSERT INTO fact_sources VALUES (?, ?)", (fact_id, source_id))
             return fact_id
 
     def delete_source(self, source_id):
         with self.connect() as database:
             database.execute("BEGIN IMMEDIATE")
+            database.execute("DELETE FROM fact_sources WHERE source_id = ?", (source_id,))
             for row in database.execute("SELECT id, supersedes FROM facts WHERE source_id = ?", (source_id,)).fetchall():
+                alternative = database.execute("SELECT source_id FROM fact_sources WHERE fact_id = ? ORDER BY source_id LIMIT 1", (row["id"],)).fetchone()
+                if alternative:
+                    database.execute("UPDATE facts SET source_id = ? WHERE id = ?", (alternative["source_id"], row["id"]))
+                    continue
                 database.execute("UPDATE facts SET supersedes = ? WHERE supersedes = ?", (row["supersedes"], row["id"]))
                 database.execute("DELETE FROM facts WHERE id = ?", (row["id"],))
             database.execute("DELETE FROM sources WHERE id = ?", (source_id,))

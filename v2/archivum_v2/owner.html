@@ -52,7 +52,7 @@
       if (!facts.length) factsNode.append(element("p", "No matching facts."));
       for (const fact of facts) {
         const article = element("article");
-        article.append(element("p", fact.text), element("small", `Occurred: ${fact.occurred_at || "unknown"} · Recorded: ${fact.recorded_at} · Source: ${fact.source_id}`));
+        article.append(element("p", fact.text), element("small", `Occurred: ${fact.occurred_at || "unknown"} · Recorded: ${fact.recorded_at} · Sources: ${fact.source_ids.join(", ")}`));
         const form = element("form");
         const label = element("label", "Correct this fact");
         const edit = element("textarea");
@@ -84,7 +84,7 @@
       historyNode.replaceChildren();
       for (const fact of history) {
         const article = element("article");
-        article.append(element("p", fact.text), element("small", `Recorded: ${fact.recorded_at} · Source: ${fact.source_id} · Supersedes: ${fact.supersedes || "none"}`));
+        article.append(element("p", fact.text), element("small", `Recorded: ${fact.recorded_at} · Sources: ${fact.source_ids.join(", ")} · Supersedes: ${fact.supersedes || "none"}`));
         historyNode.append(article);
       }
       document.querySelector("#memory").hidden = false;

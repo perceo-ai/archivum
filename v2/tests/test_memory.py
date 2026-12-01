@@ -93,6 +93,20 @@ def test_delete_source_removes_derived_facts_and_reactivates_predecessor(memory)
     assert memory.recall("Portland") == []
 
 
+def test_duplicate_fact_keeps_other_source_when_one_source_is_deleted(memory):
+    first = memory.capture("claude", "a", "I like coffee")
+    second = memory.capture("codex", "b", "Coffee is my preference")
+    memory.apply(first, [{"text": "Owner likes coffee"}])
+    memory.apply(second, [{"text": "Owner likes coffee"}])
+    assert len(memory.recall("coffee")) == 1
+    assert set(memory.recall("coffee")[0]["source_ids"]) == {first, second}
+    memory.delete_source(first)
+    fact = memory.recall("coffee")[0]
+    assert fact["source_id"] == second
+    memory.delete_source(second)
+    assert memory.recall("coffee") == []
+
+
 def test_backup_can_be_opened(memory, tmp_path):
     source = memory.capture("claude", "s/0", "A memory")
     memory.apply(source, [{"text": "A memory"}])
