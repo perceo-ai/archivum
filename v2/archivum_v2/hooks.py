@@ -1,0 +1,145 @@
+import hashlib
+import json
+import os
+import sqlite3
+import sys
+import uuid
+from pathlib import Path
+
+import httpx
+
+from .redaction import redact
+
+
+def extract_line(line):
+    try:
+        record = json.loads(line)
+    except (ValueError, UnicodeDecodeError) as error:
+        raise ValueError("invalid transcript record; cursor not advanced") from error
+    if not isinstance(record, dict):
+        raise ValueError("invalid transcript record; cursor not advanced")
+    message = record.get("message") if record.get("type") in ("user", "assistant") else None
+    if record.get("type") == "response_item" and record.get("payload", {}).get("type") == "message":
+        message = record["payload"]
+    if not isinstance(message, dict) or message.get("role") not in ("user", "assistant"):
+        return ""
+    content = message.get("content", "")
+    if isinstance(content, list):
+        content = "\n".join(item.get("text", "") for item in content if isinstance(item, dict) and item.get("type") in ("text", "input_text", "output_text") and isinstance(item.get("text", ""), str))
+    if not isinstance(content, str) or not content.strip():
+        return ""
+    occurred = record.get("timestamp")
+    prefix = f"[{occurred}] " if isinstance(occurred, str) else ""
+    return redact(f"{prefix}{message['role']}: {content.strip()}")
+
+
+class Spool:
+    def __init__(self, path):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(self.path) as database:
+            database.executescript("""
+                CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS cursors (key TEXT PRIMARY KEY, offset INTEGER NOT NULL);
+                CREATE TABLE IF NOT EXISTS queue (external_id TEXT PRIMARY KEY, agent TEXT NOT NULL, text TEXT NOT NULL);
+            """)
+            database.execute("INSERT OR IGNORE INTO settings VALUES ('machine', ?)", (uuid.uuid4().hex,))
+        self.path.chmod(0o600)
+
+    def capture(self, agent, session_id, path):
+        path = Path(path)
+        stat = path.stat()
+        key = hashlib.sha256(f"{agent}:{session_id}:{path.resolve()}:{stat.st_dev}:{stat.st_ino}".encode()).hexdigest()
+        with sqlite3.connect(self.path, timeout=5) as database:
+            database.execute("BEGIN IMMEDIATE")
+            machine = database.execute("SELECT value FROM settings WHERE key = 'machine'").fetchone()[0]
+            row = database.execute("SELECT offset FROM cursors WHERE key = ?", (key,)).fetchone()
+            offset = row[0] if row else 0
+            if stat.st_size < offset:
+                raise ValueError("transcript shrank; cursor not advanced")
+            with path.open("rb") as transcript:
+                transcript.seek(offset)
+                texts = []
+                size = 0
+                limited = False
+                while True:
+                    position = transcript.tell()
+                    line = transcript.readline(1000001)
+                    if not line:
+                        break
+                    if not line.endswith(b"\n"):
+                        if len(line) >= 1000001:
+                            raise ValueError("transcript record too large; cursor not advanced")
+                        transcript.seek(position)
+                        break
+                    text = extract_line(line)
+                    if text:
+                        texts.append(text)
+                        size += len(text.encode())
+                    if size >= 200000:
+                        limited = True
+                        break
+                end = transcript.tell()
+            if offset == 0 and end > 0 and not texts:
+                raise ValueError("no supported conversation records; cursor not advanced")
+            if texts:
+                content = "\n\n".join(texts)
+                if len(content) > 1000000:
+                    raise ValueError("capture chunk too large; cursor not advanced")
+                external_id = f"{machine}/{key}/{offset}-{end}"
+                database.execute("INSERT OR IGNORE INTO queue VALUES (?, ?, ?)", (external_id, agent, content))
+            database.execute("INSERT INTO cursors VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET offset = excluded.offset", (key, end))
+            return limited and end < stat.st_size
+
+    def pending(self):
+        with sqlite3.connect(self.path) as database:
+            database.row_factory = sqlite3.Row
+            return [dict(row) for row in database.execute("SELECT * FROM queue ORDER BY rowid")]
+
+    def ack(self, external_id):
+        with sqlite3.connect(self.path) as database:
+            database.execute("DELETE FROM queue WHERE external_id = ?", (external_id,))
+
+
+def send_pending(spool, base_url, token):
+    with httpx.Client(timeout=2) as client:
+        for item in spool.pending()[:5]:
+            response = client.post(f"{base_url}/v1/sources", headers={"Authorization": f"Bearer {token}"}, json=item)
+            response.raise_for_status()
+            spool.ack(item["external_id"])
+
+
+def capture_all(spool, agent, session_id, path):
+    while spool.capture(agent, session_id, path):
+        pass
+
+
+def main():
+    operation, agent = sys.argv[1:3]
+    event = json.load(sys.stdin)
+    base_url = os.environ.get("ARCHIVUM_URL", "").rstrip("/")
+    token = os.environ.get("ARCHIVUM_TOKEN", "")
+    spool = Spool(Path(os.environ.get("ARCHIVUM_SPOOL", "~/.local/share/archivum-v2/spool.sqlite")).expanduser())
+    try:
+        if operation == "stop":
+            if not event.get("transcript_path") or not event.get("session_id"):
+                raise ValueError("missing transcript path or session id")
+            capture_all(spool, agent, event["session_id"], event["transcript_path"])
+        if not base_url or not token:
+            raise ValueError("ARCHIVUM_URL and ARCHIVUM_TOKEN are required")
+        send_pending(spool, base_url, token)
+        if operation == "start":
+            query = Path(event.get("cwd") or "").name
+            response = httpx.get(f"{base_url}/v1/brief", headers={"Authorization": f"Bearer {token}"}, params={"q": query}, timeout=2)
+            response.raise_for_status()
+            print(response.json()["text"])
+        else:
+            print("{}")
+    except (ValueError, OSError, httpx.HTTPError, KeyError) as error:
+        print(f"Archivum unavailable: {type(error).__name__}; queued captures remain local.", file=sys.stderr)
+        if operation == "stop":
+            print("{}")
+
+
+if __name__ == "__main__":
+    main()
