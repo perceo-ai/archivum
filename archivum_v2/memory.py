@@ -185,7 +185,8 @@ class Memory:
                 ).fetchone() if predecessor_id else None
                 old_time = event_time(predecessor["occurred_at"]) if predecessor else None
                 topic = normalize_topic(redact(fact["topic"])) if isinstance(fact.get("topic"), str) else None
-                if not predecessor or not topic or topic != predecessor["topic"] or not new_time or not old_time or new_time <= old_time:
+                # Stored keys may predate normalization, so compare normalized forms.
+                if not predecessor or not topic or topic != normalize_topic(predecessor["topic"]) or not new_time or not old_time or new_time <= old_time:
                     predecessor_id = None
                 if existing and not predecessor_id:
                     # The same statement restated with a newer date replaces the older copy.

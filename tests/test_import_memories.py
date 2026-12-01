@@ -73,3 +73,10 @@ def test_import_is_idempotent_through_the_capture_api(tmp_path):
     existing = [source["external_id"] for source in memory.sources()]
     third = import_memories.submit(items, client, existing)
     assert {row["result"] for row in third} == {"already imported", "skipped"}
+
+
+def test_unreadable_codex_database_is_reported_not_silently_empty(tmp_path):
+    home = tmp_path / "home"
+    write(home / ".codex/memories_1.sqlite", "not a database")
+    items = import_memories.collect(home)
+    assert len(items) == 1 and items[0]["skip"].startswith("unreadable")

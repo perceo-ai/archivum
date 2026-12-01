@@ -99,8 +99,9 @@ def codex_sqlite_items(database, home):
             rows = connection.execute("SELECT thread_id, raw_memory FROM stage1_outputs ORDER BY thread_id").fetchall()
         finally:
             connection.close()
-    except sqlite3.Error:
-        return []
+    except sqlite3.Error as error:
+        name = display(database, home)
+        return [{"agent": CODEX_AGENT, "external_id": external_id(name), "name": name, "skip": f"unreadable: {error}"}]
     for thread_id, raw_memory in rows:
         name = f"{display(database, home)}#{thread_id}"
         item = {"agent": CODEX_AGENT, "external_id": external_id(name), "name": name}
