@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Archivum v2</title>
+  <style>
+    :root { color-scheme: light dark; font: 16px/1.5 system-ui, sans-serif; }
+    body { max-width: 56rem; margin: 2rem auto; padding: 0 1rem; }
+    h1 { margin-bottom: 0; }
+    header p, small { opacity: .75; }
+    button, input, textarea { font: inherit; padding: .5rem; }
+    input, textarea { box-sizing: border-box; max-width: 100%; }
+    input[type=password], input[type=search], textarea { width: 100%; }
+    button { cursor: pointer; }
+    form { display: grid; gap: .5rem; margin: 1rem 0; }
+    article { border: 1px solid #8888; border-radius: .5rem; padding: 1rem; margin: .75rem 0; overflow-wrap: anywhere; }
+    article p { white-space: pre-wrap; }
+    textarea { min-height: 5rem; }
+    details { margin-top: 1rem; }
+    #status { min-height: 1.5rem; }
+  </style>
+</head>
+<body>
+  <header><h1>Archivum v2</h1><p>Browse and correct your shared memory.</p></header>
+  <form id="login"><label for="token">Server token</label><input id="token" type="password" autocomplete="off" required><button>Open memory</button></form>
+  <p id="status" role="status" aria-live="polite"></p>
+  <main id="memory" hidden>
+    <form id="search"><label for="query">Search current facts</label><input id="query" type="search"><button>Search</button></form>
+    <section><h2>Current facts</h2><div id="facts"></div></section>
+    <details><summary>Sources and capture status</summary><div id="sources"></div></details>
+    <details><summary>Fact history</summary><div id="history"></div></details>
+  </main>
+  <script>
+    let token = "";
+    const status = document.querySelector("#status");
+    async function request(path, options = {}) {
+      const response = await fetch(path, { ...options, headers: { "Authorization": `Bearer ${token}`, "Content-Type": "application/json" } });
+      if (!response.ok) throw new Error(`Request failed (${response.status})`);
+      return response.status === 204 ? null : response.json();
+    }
+    function element(tag, text) {
+      const node = document.createElement(tag);
+      if (text !== undefined) node.textContent = text;
+      return node;
+    }
+    async function load() {
+      const query = document.querySelector("#query").value;
+      const [facts, sources, history] = await Promise.all([request(`/v1/facts?q=${encodeURIComponent(query)}&limit=100`), request("/v1/sources"), request("/v1/history")]);
+      const factsNode = document.querySelector("#facts");
+      factsNode.replaceChildren();
+      if (!facts.length) factsNode.append(element("p", "No matching facts."));
+      for (const fact of facts) {
+        const article = element("article");
+        article.append(element("p", fact.text), element("small", `Occurred: ${fact.occurred_at || "unknown"} · Recorded: ${fact.recorded_at} · Sources: ${fact.source_ids.join(", ")}`));
+        const form = element("form");
+        const label = element("label", "Correct this fact");
+        const edit = element("textarea");
+        edit.value = fact.text;
+        label.append(edit);
+        const save = element("button", "Save correction");
+        form.append(label, save);
+        form.addEventListener("submit", async event => {
+          event.preventDefault();
+          try { await request(`/v1/facts/${encodeURIComponent(fact.id)}/correct`, { method: "POST", body: JSON.stringify({ text: edit.value }) }); await load(); status.textContent = "Correction saved."; }
+          catch (error) { status.textContent = error.message; }
+        });
+        article.append(form); factsNode.append(article);
+      }
+      const sourcesNode = document.querySelector("#sources");
+      sourcesNode.replaceChildren();
+      for (const source of sources) {
+        const article = element("article");
+        article.append(element("strong", `${source.agent} · ${source.status}`), element("p", source.text), element("small", `${source.recorded_at} · ${source.id}${source.error ? ` · ${source.error}` : ""}`));
+        const remove = element("button", "Delete source");
+        remove.addEventListener("click", async () => {
+          if (!confirm("Delete this source? Facts supported by other sources will remain.")) return;
+          try { await request(`/v1/sources/${encodeURIComponent(source.id)}`, { method: "DELETE" }); await load(); status.textContent = "Source deleted."; }
+          catch (error) { status.textContent = error.message; }
+        });
+        article.append(element("p"), remove); sourcesNode.append(article);
+      }
+      const historyNode = document.querySelector("#history");
+      historyNode.replaceChildren();
+      for (const fact of history) {
+        const article = element("article");
+        article.append(element("p", fact.text), element("small", `Recorded: ${fact.recorded_at} · Sources: ${fact.source_ids.join(", ")} · Supersedes: ${fact.supersedes || "none"}`));
+        historyNode.append(article);
+      }
+      document.querySelector("#memory").hidden = false;
+    }
+    document.querySelector("#login").addEventListener("submit", async event => {
+      event.preventDefault(); token = document.querySelector("#token").value;
+      try { await load(); document.querySelector("#token").value = ""; status.textContent = "Memory loaded."; }
+      catch (error) { token = ""; status.textContent = error.message; }
+    });
+    document.querySelector("#search").addEventListener("submit", async event => {
+      event.preventDefault();
+      try { await load(); status.textContent = "Memory loaded."; }
+      catch (error) { status.textContent = error.message; }
+    });
+  </script>
+</body>
+</html>

@@ -1,0 +1,110 @@
+import json
+
+import pytest
+
+from archivum_v2.hooks import Spool, capture_all, extract_line
+
+
+@pytest.mark.parametrize("record,expected", [
+    ({"type": "user", "message": {"role": "user", "content": "I moved to Seattle"}}, "user: I moved to Seattle"),
+    ({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "thinking", "thinking": "private"}, {"type": "text", "text": "Noted"}]}}, "assistant: Noted"),
+    ({"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "I like coffee"}]}}, "user: I like coffee"),
+    ({"type": "response_item", "payload": {"type": "function_call_output", "output": "secret"}}, ""),
+])
+def test_agent_transcript_records(record, expected):
+    assert extract_line(json.dumps(record)) == expected
+
+
+def test_spool_tracks_appends_and_retry(tmp_path):
+    transcript = tmp_path / "session.jsonl"
+    transcript.write_text(json.dumps({"type": "user", "message": {"role": "user", "content": "First fact"}}) + "\n")
+    spool = Spool(tmp_path / "spool.sqlite")
+    spool.capture("claude", "session", transcript)
+    first = spool.pending()[0]
+    spool.capture("claude", "session", transcript)
+    assert len(spool.pending()) == 1
+    with transcript.open("a") as stream:
+        stream.write(json.dumps({"type": "user", "message": {"role": "user", "content": "Second fact"}}) + "\n")
+    spool.capture("claude", "session", transcript)
+    assert len(spool.pending()) == 2
+    assert "First fact" in first["text"]
+    assert "Second fact" in spool.pending()[1]["text"]
+    spool.ack(first["external_id"])
+    assert len(Spool(tmp_path / "spool.sqlite").pending()) == 1
+
+
+def test_malformed_transcript_is_not_acknowledged(tmp_path):
+    transcript = tmp_path / "session.jsonl"
+    transcript.write_text('{"type": invalid}\n')
+    spool = Spool(tmp_path / "spool.sqlite")
+    with pytest.raises(ValueError):
+        spool.capture("codex", "session", transcript)
+    transcript.write_text(json.dumps({"type": "user", "message": {"role": "user", "content": "recovered"}}) + "\n")
+    spool.capture("codex", "session", transcript)
+    assert "recovered" in spool.pending()[0]["text"]
+
+
+def test_incomplete_line_waits_for_completion(tmp_path):
+    transcript = tmp_path / "session.jsonl"
+    transcript.write_text('{"type": "user"')
+    spool = Spool(tmp_path / "spool.sqlite")
+    spool.capture("claude", "session", transcript)
+    assert spool.pending() == []
+    with transcript.open("a") as stream:
+        stream.write(', "message": {"role":"user","content":"finished"}}\n')
+    spool.capture("claude", "session", transcript)
+    assert "finished" in spool.pending()[0]["text"]
+
+
+def test_unrecognized_transcript_is_reported(tmp_path):
+    transcript = tmp_path / "session.jsonl"
+    transcript.write_text(json.dumps({"type": "unsupported", "content": "important"}) + "\n")
+    spool = Spool(tmp_path / "spool.sqlite")
+    with pytest.raises(ValueError, match="no supported conversation"):
+        spool.capture("codex", "session", transcript)
+    assert spool.pending() == []
+
+
+def test_known_secret_shapes_are_redacted_before_spooling(tmp_path):
+    transcript = tmp_path / "session.jsonl"
+    secret = "sk-" + "a" * 30
+    transcript.write_text(json.dumps({"type": "user", "message": {"role": "user", "content": f"My key is {secret}"}}) + "\n")
+    spool = Spool(tmp_path / "spool.sqlite")
+    spool.capture("claude", "session", transcript)
+    assert secret not in spool.pending()[0]["text"]
+    assert "REDACTED" in spool.pending()[0]["text"]
+
+
+def test_large_transcript_can_be_drained_without_losing_tail(tmp_path):
+    transcript = tmp_path / "session.jsonl"
+    first = {"type": "user", "message": {"role": "user", "content": "a" * 210000}}
+    last = {"type": "user", "message": {"role": "user", "content": "tail fact"}}
+    transcript.write_text(json.dumps(first) + "\n" + json.dumps(last) + "\n")
+    spool = Spool(tmp_path / "spool.sqlite")
+    capture_all(spool, "claude", "session", transcript)
+    assert len(spool.pending()) == 2
+    assert "tail fact" in spool.pending()[-1]["text"]
+
+
+def test_queued_chunks_only_go_to_their_destination(tmp_path):
+    transcript = tmp_path / "session.jsonl"
+    transcript.write_text("".join(json.dumps({"type": "user", "message": {"role": "user", "content": f"Fact {i}"}}) + "\n" for i in range(1)))
+    spool = Spool(tmp_path / "spool.sqlite")
+    spool.capture("claude", "session", transcript, "https://test.example")
+    assert spool.pending("https://main.example") == []
+    assert len(spool.pending("https://test.example")) == 1
+    item = spool.pending("https://test.example")[0]
+    assert set(item) == {"external_id", "agent", "text"}
+    spool.ack(item["external_id"])
+    assert spool.pending("https://test.example") == []
+
+
+def test_pending_limit_is_applied_in_query(tmp_path):
+    transcript = tmp_path / "session.jsonl"
+    spool = Spool(tmp_path / "spool.sqlite")
+    for index in range(7):
+        with transcript.open("a") as stream:
+            stream.write(json.dumps({"type": "user", "message": {"role": "user", "content": f"Fact {index}"}}) + "\n")
+        spool.capture("claude", "session", transcript)
+    assert len(spool.pending()) == 7
+    assert [item["text"] for item in spool.pending(limit=5)] == [item["text"] for item in spool.pending()[:5]]

@@ -1,0 +1,164 @@
+import sqlite3
+
+import pytest
+
+from archivum_v2.memory import Memory, SourceConflict
+
+
+@pytest.fixture
+def memory(tmp_path):
+    return Memory(tmp_path / "memory.sqlite")
+
+
+def test_capture_idempotence_and_conflict(memory):
+    source = memory.capture("claude", "machine/session/0", "First conversation")
+    assert memory.capture("claude", "machine/session/0", "First conversation") == source
+    with pytest.raises(SourceConflict):
+        memory.capture("claude", "machine/session/0", "Different conversation")
+    assert len(memory.pending()) == 1
+    assert memory.capture("claude", "machine/session/1", "Next conversation") != source
+
+
+def test_api_sources_redact_known_secret_shapes_before_storage(memory):
+    secret = "ghp_" + "a" * 30
+    memory.capture("manual", "secret-test", f"Here is my token: {secret}")
+    assert secret not in memory.sources()[0]["text"]
+    assert "REDACTED" in memory.sources()[0]["text"]
+
+
+def test_facts_persist_with_provenance_and_current_recall(memory, tmp_path):
+    source = memory.capture("codex", "s/0", "I moved to Seattle.")
+    memory.apply(source, [{"text": "The owner moved to Seattle", "occurred_at": "2026-01-01"}])
+    restarted = Memory(tmp_path / "memory.sqlite")
+    fact = restarted.recall("Seattle")[0]
+    assert fact["source_id"] == source
+    assert fact["occurred_at"] == "2026-01-01"
+    assert fact["recorded_at"]
+    assert restarted.recall("unrelated") == []
+    assert restarted.pending() == []
+
+
+def test_supersession_requires_newer_event_and_keeps_history(memory):
+    old_source = memory.capture("claude", "s/0", "Moved to Seattle")
+    memory.apply(old_source, [{"text": "Lives in Seattle", "topic": "owner:residence", "occurred_at": "2025-01-01"}])
+    old = memory.recall("Seattle")[0]
+    new_source = memory.capture("claude", "s/1", "Moved to Portland")
+    memory.apply(new_source, [{"text": "Lives in Portland", "topic": "owner:residence", "occurred_at": "2026-01-01", "supersedes": old["id"]}])
+    assert memory.recall("Seattle") == []
+    assert memory.recall("Portland")[0]["supersedes"] == old["id"]
+    assert len(memory.history()) == 2
+    stale_source = memory.capture("claude", "s/2", "Previously lived in Boston")
+    current = memory.recall("Portland")[0]
+    memory.apply(stale_source, [{"text": "Lived in Boston", "topic": "owner:residence", "occurred_at": "2024-01-01", "supersedes": current["id"]}])
+    assert memory.recall("Portland")
+    assert memory.recall("Boston")[0]["supersedes"] is None
+
+
+def test_unrelated_topic_cannot_supersede_current_fact(memory):
+    source = memory.capture("claude", "a", "I live in Seattle")
+    memory.apply(source, [{"text": "Lives in Seattle", "topic": "owner:residence", "occurred_at": "2025-01-01"}])
+    current = memory.recall("Seattle")[0]
+    other = memory.capture("claude", "b", "I like coffee")
+    memory.apply(other, [{"text": "Likes coffee", "topic": "owner:drink", "occurred_at": "2026-01-01", "supersedes": current["id"]}])
+    assert memory.recall("Seattle")
+    assert memory.recall("coffee")[0]["supersedes"] is None
+
+
+def test_invalid_batch_is_atomic_and_retryable(memory):
+    source = memory.capture("codex", "s/0", "Some text")
+    with pytest.raises(ValueError):
+        memory.apply(source, [{"text": "Valid fact"}, {"text": "", "occurred_at": "bad"}])
+    assert memory.history() == []
+    assert memory.pending()[0]["id"] == source
+
+
+def test_owner_correction_preserves_history(memory):
+    source = memory.capture("manual", "s/0", "The owner likes tea")
+    memory.apply(source, [{"text": "The owner likes tea"}])
+    original = memory.recall("tea")[0]
+    replacement = memory.correct(original["id"], "The owner likes coffee")
+    assert memory.recall("tea") == []
+    assert memory.recall("coffee")[0]["id"] == replacement
+    assert len(memory.history()) == 2
+
+
+def test_delete_source_removes_derived_facts_and_reactivates_predecessor(memory):
+    source = memory.capture("claude", "s/0", "I live in Seattle")
+    memory.apply(source, [{"text": "Lives in Seattle", "topic": "owner:residence", "occurred_at": "2025-01-01"}])
+    original = memory.recall("Seattle")[0]
+    later = memory.capture("claude", "s/1", "I live in Portland")
+    memory.apply(later, [{"text": "Lives in Portland", "topic": "owner:residence", "occurred_at": "2026-01-01", "supersedes": original["id"]}])
+    memory.delete_source(later)
+    assert memory.recall("Seattle")
+    assert memory.recall("Portland") == []
+
+
+def test_duplicate_fact_keeps_other_source_when_one_source_is_deleted(memory):
+    first = memory.capture("claude", "a", "I like coffee")
+    second = memory.capture("codex", "b", "Coffee is my preference")
+    memory.apply(first, [{"text": "Owner likes coffee"}])
+    memory.apply(second, [{"text": "Owner likes coffee"}])
+    assert len(memory.recall("coffee")) == 1
+    assert set(memory.recall("coffee")[0]["source_ids"]) == {first, second}
+    memory.delete_source(first)
+    fact = memory.recall("coffee")[0]
+    assert fact["source_id"] == second
+    memory.delete_source(second)
+    assert memory.recall("coffee") == []
+
+
+def test_backup_can_be_opened(memory, tmp_path):
+    source = memory.capture("claude", "s/0", "A memory")
+    memory.apply(source, [{"text": "A memory"}])
+    backup = tmp_path / "backup.sqlite"
+    memory.backup(backup)
+    with sqlite3.connect(backup) as database:
+        assert database.execute("select count(*) from facts").fetchone()[0] == 1
+
+
+def test_backup_refuses_to_overwrite_existing_file(memory, tmp_path):
+    target = tmp_path / "existing.sqlite"
+    target.write_text("keep")
+    with pytest.raises(FileExistsError):
+        memory.backup(target)
+    assert target.read_text() == "keep"
+
+
+def test_restated_fact_keeps_newer_date_against_late_contradiction(memory):
+    first = memory.capture("claude", "a", "Seattle 2024")
+    memory.apply(first, [{"text": "Lives in Seattle", "topic": "owner:residence", "occurred_at": "2024-01-01"}])
+    again = memory.capture("claude", "b", "Seattle 2026")
+    memory.apply(again, [{"text": "Lives in Seattle", "topic": "owner:residence", "occurred_at": "2026-01-01"}])
+    current = memory.recall("Seattle")
+    assert len(current) == 1 and current[0]["occurred_at"] == "2026-01-01"
+    late = memory.capture("claude", "c", "Portland 2025")
+    memory.apply(late, [{"text": "Lives in Portland", "topic": "owner:residence", "occurred_at": "2025-01-01", "supersedes": current[0]["id"]}])
+    assert memory.recall("Seattle")[0]["occurred_at"] == "2026-01-01"
+
+
+def test_delete_source_owning_linked_facts_succeeds(memory):
+    first = memory.capture("claude", "a", "Seattle")
+    memory.apply(first, [{"text": "Lives in Seattle", "topic": "owner:residence", "occurred_at": "2024-01-01"}])
+    seattle = memory.recall("Seattle")[0]["id"]
+    second = memory.capture("claude", "b", "Portland")
+    memory.apply(second, [{"text": "Lives in Portland", "topic": "owner:residence", "occurred_at": "2025-01-01", "supersedes": seattle}])
+    portland = memory.recall("Portland")[0]["id"]
+    third = memory.capture("claude", "c", "Denver")
+    memory.apply(third, [{"text": "Lives in Denver", "topic": "owner:residence", "occurred_at": "2026-01-01", "supersedes": portland}])
+    with sqlite3.connect(memory.path) as database:
+        database.execute("UPDATE facts SET source_id = ? WHERE id = ?", (first, portland))
+        database.execute("UPDATE fact_sources SET source_id = ? WHERE fact_id = ?", (first, portland))
+    memory.delete_source(first)
+    assert memory.recall("Denver")[0]["supersedes"] is None
+    assert len(memory.history()) == 1
+
+
+def test_extraction_candidates_include_related_older_facts(memory):
+    old = memory.capture("claude", "old", "Seattle")
+    memory.apply(old, [{"text": "Lives in Seattle", "topic": "owner:residence"}])
+    for index in range(120):
+        source = memory.capture("claude", f"n/{index}", f"note {index}")
+        memory.apply(source, [{"text": f"Unrelated note number {index}"}])
+    candidates = memory.candidates("I no longer live in Seattle; I moved to Portland.", limit=100)
+    assert len(candidates) == 100
+    assert candidates[0]["text"] == "Lives in Seattle"
