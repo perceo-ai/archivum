@@ -26,3 +26,20 @@ def test_malformed_provider_response_is_rejected(monkeypatch):
     monkeypatch.setattr(httpx, "post", post)
     with pytest.raises(ValueError):
         Extractor("https://provider.example/v1", "test", "model")("text", [])
+
+
+def test_fenced_json_and_list_supersedes_from_local_models_are_accepted(monkeypatch):
+    content = '```json\n{"facts": [{"text": "Server moved", "topic": "infra:server", "occurred_at": null, "supersedes": []}]}\n```'
+    def post(url, **kwargs):
+        return httpx.Response(200, json={"choices": [{"message": {"content": content}}]}, request=httpx.Request("POST", url))
+    monkeypatch.setattr(httpx, "post", post)
+    facts = Extractor("https://provider.example/v1", "test", "model")("text", [{"id": "real", "text": "x"}])
+    assert facts == [{"text": "Server moved", "topic": "infra:server", "occurred_at": None, "supersedes": None}]
+
+
+def test_non_json_reply_is_rejected(monkeypatch):
+    def post(url, **kwargs):
+        return httpx.Response(200, json={"choices": [{"message": {"content": "no facts here"}}]}, request=httpx.Request("POST", url))
+    monkeypatch.setattr(httpx, "post", post)
+    with pytest.raises(ValueError):
+        Extractor("https://provider.example/v1", "test", "model")("text", [])

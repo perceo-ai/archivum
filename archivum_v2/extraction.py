@@ -37,7 +37,7 @@ class Extractor:
         )
         response.raise_for_status()
         result = response.json()
-        content = json.loads(result["choices"][0]["message"]["content"])
+        content = parse_json_object(result["choices"][0]["message"]["content"])
         facts = content["facts"]
         if not isinstance(facts, list):
             raise ValueError("provider did not return a fact list")
@@ -45,6 +45,33 @@ class Extractor:
         for fact in facts:
             if not isinstance(fact, dict):
                 raise ValueError("provider returned an invalid fact")
-            if fact.get("supersedes") not in candidate_ids:
+            supersedes = fact.get("supersedes")
+            if not isinstance(supersedes, str) or supersedes not in candidate_ids:
                 fact["supersedes"] = None
         return facts
+
+
+def parse_json_object(content):
+    """Parse a JSON object reply, tolerating a Markdown code fence or surrounding prose.
+
+    Some OpenAI-compatible servers (for example llama.cpp with certain chat
+    templates) ignore response_format and wrap the object in ```json fences.
+    """
+    if not isinstance(content, str):
+        raise ValueError("provider returned no text content")
+    text = content.strip()
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        pass
+    if text.startswith("```"):
+        body = text.split("\n", 1)[1] if "\n" in text else ""
+        body = body.rsplit("```", 1)[0]
+        try:
+            return json.loads(body)
+        except json.JSONDecodeError:
+            pass
+    start, end = text.find("{"), text.rfind("}")
+    if start != -1 and end > start:
+        return json.loads(text[start : end + 1])
+    raise ValueError("provider did not return a JSON object")
