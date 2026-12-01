@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .redaction import redact
+from .topics import normalize_topic
 
 
 class SourceConflict(ValueError):
@@ -156,8 +157,6 @@ class Memory:
             if not isinstance(fact, dict) or not isinstance(fact.get("text"), str) or not fact["text"].strip():
                 raise ValueError("each fact needs nonempty text")
             event_time(fact.get("occurred_at"))
-            if fact.get("topic") is not None and (not isinstance(fact["topic"], str) or len(fact["topic"]) > 200):
-                raise ValueError("topic must be a short string")
             if fact.get("supersedes") is not None and not isinstance(fact["supersedes"], str):
                 raise ValueError("supersedes must be a fact id")
         with self.connect() as database:
@@ -185,8 +184,9 @@ class Memory:
                     (predecessor_id,),
                 ).fetchone() if predecessor_id else None
                 old_time = event_time(predecessor["occurred_at"]) if predecessor else None
-                topic = redact((fact.get("topic") or "").strip()).casefold() or None
-                if not predecessor or not topic or topic != predecessor["topic"] or not new_time or not old_time or new_time <= old_time:
+                topic = normalize_topic(redact(fact["topic"])) if isinstance(fact.get("topic"), str) else None
+                # Stored keys may predate normalization, so compare normalized forms.
+                if not predecessor or not topic or topic != normalize_topic(predecessor["topic"]) or not new_time or not old_time or new_time <= old_time:
                     predecessor_id = None
                 if existing and not predecessor_id:
                     # The same statement restated with a newer date replaces the older copy.

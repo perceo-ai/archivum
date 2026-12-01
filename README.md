@@ -71,6 +71,45 @@ removes facts with no other supporting source. The token stays in the page's mem
 storage. The service processes pending sources on a 30-second cycle; failures
 remain visible and are retried. A `202` response means queued, not extracted.
 
+`ARCHIVUM_LLM_EXTRA_BODY` is optional: a JSON object merged into every
+chat-completions request (it cannot override `model`, `messages` or
+`response_format`). Use it for provider-specific switches. For a hybrid-reasoning
+Qwen 3 served by llama.cpp or llama-swap, turn thinking off for extraction with:
+
+```sh
+export ARCHIVUM_LLM_EXTRA_BODY='{"chat_template_kwargs": {"enable_thinking": false}}'
+```
+
+On the production `qwen38` endpoint this left `reasoning_content` empty and cut a
+six-turn synthetic transcript's extraction from about 14 s (10-18 s, 1.4-3.4k
+reasoning characters) to about 7.5 s, with equally specific facts.
+
+Every fact's `topic` is a specific key such as `owner:communication-style`,
+`person:<name>:<property>`, `project:<name>:<property>` or
+`machine:<name>:<property>` (also `service:`, `org:` and `tool:`). Topics are
+lowercased and trimmed, spaces become hyphens, and common aliases (`user:` to
+`owner:`, `server:` to `machine:`, `repo:` to `project:`) are mapped. A vague or
+malformed topic such as `general` or `infrastructure` is stored as null; the fact
+itself is kept.
+
+### Importing existing assistant memories
+
+`scripts/import_memories.py` submits Claude Code auto-memory files
+(`~/.claude/projects/*/memory/*.md`, skipping `MEMORY.md` indexes), Codex
+memories (`~/.codex/memories`, readable rows of `memories_1.sqlite`) and the
+global `CLAUDE.md`/`AGENTS.md` files through `POST /v1/sources` as agents
+`import:claude-memory` and `import:codex-memory`. It never reads chat
+transcripts, skips files that look like they hold credentials, and derives each
+external ID from the file path, so re-running with the same token does not
+duplicate. Because external IDs are namespaced per client, pass `--existing`
+with a JSON list of `external_id`s from the owner's `GET /v1/sources` when
+re-running with a new token.
+
+```sh
+uv run python scripts/import_memories.py --dry-run
+ARCHIVUM_TOKEN="$AGENT_TOKEN" uv run python scripts/import_memories.py --url "$ARCHIVUM_URL"
+```
+
 Issue a distinct token for each client using the owner token in a protected
 environment (never put real tokens in shell history or logs):
 

@@ -162,3 +162,14 @@ def test_extraction_candidates_include_related_older_facts(memory):
     candidates = memory.candidates("I no longer live in Seattle; I moved to Portland.", limit=100)
     assert len(candidates) == 100
     assert candidates[0]["text"] == "Lives in Seattle"
+
+
+def test_update_supersedes_a_fact_stored_with_a_pre_normalization_key(memory):
+    source = memory.capture("test", "old", "old")
+    memory.apply(source, [{"text": "Lives in Seattle", "occurred_at": "2025-01-01"}])
+    with memory.connect() as database:
+        database.execute("UPDATE facts SET topic = 'user:home city'")
+    original = memory.recall("Seattle")[0]
+    later = memory.capture("test", "new", "new")
+    memory.apply(later, [{"text": "Lives in Portland", "topic": "owner:home-city", "occurred_at": "2026-01-01", "supersedes": original["id"]}])
+    assert [fact["text"] for fact in memory.recall()] == ["Lives in Portland"]
