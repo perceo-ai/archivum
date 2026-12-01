@@ -8,10 +8,10 @@ from pathlib import Path
 
 import httpx
 
-from .redaction import redact
+from .redaction import redact, redact_fragment
 
 
-def extract_line(line):
+def extract_line(line, redact_content=True):
     try:
         record = json.loads(line)
     except (ValueError, UnicodeDecodeError) as error:
@@ -30,7 +30,8 @@ def extract_line(line):
         return ""
     occurred = record.get("timestamp")
     prefix = f"[{occurred}] " if isinstance(occurred, str) else ""
-    return redact(f"{prefix}{message['role']}: {content.strip()}")
+    text = f"{prefix}{message['role']}: {content.strip()}"
+    return redact(text) if redact_content else text
 
 
 class Spool:
@@ -43,6 +44,8 @@ class Spool:
                 CREATE TABLE IF NOT EXISTS cursors (key TEXT PRIMARY KEY, offset INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS queue (external_id TEXT PRIMARY KEY, agent TEXT NOT NULL, text TEXT NOT NULL);
             """)
+            if "private_key_open" not in {row[1] for row in database.execute("PRAGMA table_info(cursors)")}:
+                database.execute("ALTER TABLE cursors ADD COLUMN private_key_open INTEGER NOT NULL DEFAULT 0")
             database.execute("INSERT OR IGNORE INTO settings VALUES ('machine', ?)", (uuid.uuid4().hex,))
         self.path.chmod(0o600)
 
@@ -53,8 +56,9 @@ class Spool:
         with sqlite3.connect(self.path, timeout=5) as database:
             database.execute("BEGIN IMMEDIATE")
             machine = database.execute("SELECT value FROM settings WHERE key = 'machine'").fetchone()[0]
-            row = database.execute("SELECT offset FROM cursors WHERE key = ?", (key,)).fetchone()
+            row = database.execute("SELECT offset, private_key_open FROM cursors WHERE key = ?", (key,)).fetchone()
             offset = row[0] if row else 0
+            private_key_open = bool(row[1]) if row else False
             if stat.st_size < offset:
                 raise ValueError("transcript shrank; cursor not advanced")
             with path.open("rb") as transcript:
@@ -72,10 +76,12 @@ class Spool:
                             raise ValueError("transcript record too large; cursor not advanced")
                         transcript.seek(position)
                         break
-                    text = extract_line(line)
+                    text = extract_line(line, redact_content=False)
                     if text:
-                        texts.append(text)
-                        size += len(text.encode())
+                        text, private_key_open = redact_fragment(text, private_key_open)
+                        if text:
+                            texts.append(text)
+                            size += len(text.encode())
                     if size >= 200000:
                         limited = True
                         break
@@ -88,7 +94,7 @@ class Spool:
                     raise ValueError("capture chunk too large; cursor not advanced")
                 external_id = f"{machine}/{key}/{offset}-{end}"
                 database.execute("INSERT OR IGNORE INTO queue VALUES (?, ?, ?)", (external_id, agent, content))
-            database.execute("INSERT INTO cursors VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET offset = excluded.offset", (key, end))
+            database.execute("INSERT INTO cursors(key, offset, private_key_open) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET offset = excluded.offset, private_key_open = excluded.private_key_open", (key, end, int(private_key_open)))
             return limited and end < stat.st_size
 
     def pending(self):

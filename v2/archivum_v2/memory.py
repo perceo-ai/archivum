@@ -1,6 +1,7 @@
 import hashlib
 import os
 import re
+import secrets
 import sqlite3
 import uuid
 from contextlib import contextmanager
@@ -56,6 +57,10 @@ class Memory:
                     source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
                     PRIMARY KEY (fact_id, source_id)
                 );
+                CREATE TABLE IF NOT EXISTS clients (
+                    id TEXT PRIMARY KEY, label TEXT NOT NULL, role TEXT NOT NULL,
+                    token_hash TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL, revoked_at TEXT
+                );
             """)
             if "topic" not in {row["name"] for row in database.execute("PRAGMA table_info(facts)")}:
                 database.execute("ALTER TABLE facts ADD COLUMN topic TEXT")
@@ -97,6 +102,33 @@ class Memory:
                 (source_id, agent, external_id, text, digest, timestamp()),
             )
             return source_id
+
+    def issue_client(self, label, role, bootstrap=False):
+        if not isinstance(label, str) or not label.strip() or len(label) > 100 or role not in ("owner", "agent"):
+            raise ValueError("valid label and role are required")
+        token = "av2_" + secrets.token_urlsafe(32)
+        client_id = uuid.uuid4().hex
+        with self.connect() as database:
+            database.execute("BEGIN IMMEDIATE")
+            if bootstrap and database.execute("SELECT 1 FROM clients WHERE role = 'owner' AND revoked_at IS NULL").fetchone():
+                raise ValueError("an active owner already exists")
+            database.execute("INSERT INTO clients VALUES (?, ?, ?, ?, ?, NULL)",
+                             (client_id, label.strip(), role, hashlib.sha256(token.encode()).hexdigest(), timestamp()))
+        return {"id": client_id, "label": label.strip(), "role": role, "token": token}
+
+    def authenticate(self, token):
+        with self.connect() as database:
+            row = database.execute("SELECT id, label, role FROM clients WHERE token_hash = ? AND revoked_at IS NULL",
+                                   (hashlib.sha256(token.encode()).hexdigest(),)).fetchone()
+            return dict(row) if row else None
+
+    def clients(self):
+        with self.connect() as database:
+            return [dict(row) for row in database.execute("SELECT id, label, role, created_at, revoked_at FROM clients ORDER BY created_at")]
+
+    def revoke_client(self, client_id):
+        with self.connect() as database:
+            return database.execute("UPDATE clients SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL", (timestamp(), client_id)).rowcount > 0
 
     def pending(self):
         with self.connect() as database:
@@ -146,7 +178,7 @@ class Memory:
                 ).fetchone() if predecessor_id else None
                 new_time = event_time(fact.get("occurred_at"))
                 old_time = event_time(predecessor["occurred_at"]) if predecessor else None
-                topic = (fact.get("topic") or "").strip().casefold() or None
+                topic = redact((fact.get("topic") or "").strip()).casefold() or None
                 if not predecessor or not topic or topic != predecessor["topic"] or not new_time or not old_time or new_time <= old_time:
                     predecessor_id = None
                 fact_id = uuid.uuid4().hex
