@@ -8,7 +8,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Response
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
-from .extraction import Extractor
+from .extraction import Extractor, parse_extra_body
 from .memory import Memory, SourceConflict
 
 
@@ -155,5 +155,6 @@ def create_default_app():
         os.environ.get("ARCHIVUM_LLM_BASE_URL", ""),
         os.environ.get("ARCHIVUM_LLM_API_KEY", ""),
         os.environ.get("ARCHIVUM_LLM_MODEL", ""),
+        parse_extra_body(os.environ.get("ARCHIVUM_LLM_EXTRA_BODY", "")),
     )
     return create_app(Memory(database), extractor)

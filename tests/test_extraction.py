@@ -3,7 +3,10 @@ import json
 import httpx
 import pytest
 
-from archivum_v2.extraction import Extractor
+from archivum_v2.api import process_pending
+from archivum_v2.extraction import PROMPT, Extractor, parse_extra_body
+from archivum_v2.memory import Memory
+from archivum_v2.topics import normalize_topic
 
 
 def test_provider_response_is_validated_and_unknown_ids_cannot_supersede(monkeypatch):
@@ -29,12 +32,12 @@ def test_malformed_provider_response_is_rejected(monkeypatch):
 
 
 def test_fenced_json_and_list_supersedes_from_local_models_are_accepted(monkeypatch):
-    content = '```json\n{"facts": [{"text": "Server moved", "topic": "infra:server", "occurred_at": null, "supersedes": []}]}\n```'
+    content = '```json\n{"facts": [{"text": "Server moved", "topic": "Machine: Core VM : Services", "occurred_at": null, "supersedes": []}]}\n```'
     def post(url, **kwargs):
         return httpx.Response(200, json={"choices": [{"message": {"content": content}}]}, request=httpx.Request("POST", url))
     monkeypatch.setattr(httpx, "post", post)
     facts = Extractor("https://provider.example/v1", "test", "model")("text", [{"id": "real", "text": "x"}])
-    assert facts == [{"text": "Server moved", "topic": "infra:server", "occurred_at": None, "supersedes": None}]
+    assert facts == [{"text": "Server moved", "topic": "machine:core-vm:services", "occurred_at": None, "supersedes": None}]
 
 
 def test_non_json_reply_is_rejected(monkeypatch):
@@ -43,3 +46,82 @@ def test_non_json_reply_is_rejected(monkeypatch):
     monkeypatch.setattr(httpx, "post", post)
     with pytest.raises(ValueError):
         Extractor("https://provider.example/v1", "test", "model")("text", [])
+
+
+def test_extra_body_is_merged_into_request_without_overriding_core_fields(monkeypatch):
+    requests = []
+    def post(url, **kwargs):
+        requests.append(kwargs["json"])
+        return httpx.Response(200, json={"choices": [{"message": {"content": '{"facts": []}'}}]}, request=httpx.Request("POST", url))
+    monkeypatch.setattr(httpx, "post", post)
+    extra = parse_extra_body('{"chat_template_kwargs": {"enable_thinking": false}, "model": "ignored"}')
+    Extractor("https://provider.example/v1", "test", "model", extra)("text", [])
+    assert requests[0]["chat_template_kwargs"] == {"enable_thinking": False}
+    assert requests[0]["model"] == "model"
+    assert "messages" in requests[0]
+
+
+def test_extra_body_must_be_a_json_object():
+    assert parse_extra_body("") is None
+    assert parse_extra_body("   ") is None
+    with pytest.raises(ValueError):
+        parse_extra_body("[1, 2]")
+    with pytest.raises(ValueError):
+        parse_extra_body("not json")
+
+
+def test_prompt_asks_for_specific_topic_keys():
+    assert "project:<name>:<property>" in PROMPT
+    assert "owner:<property>" in PROMPT
+    assert "set topic to null" in PROMPT
+
+
+@pytest.mark.parametrize("raw, expected", [
+    ("owner:communication-style", "owner:communication-style"),
+    ("  Owner : Communication Style ", "owner:communication-style"),
+    ("user:home_city", "owner:home-city"),
+    ("Project:Archivum:Deploy Target", "project:archivum:deploy-target"),
+    ("person:Maya:relationship", "person:maya:relationship"),
+    ("server:perceo-control:services", "machine:perceo-control:services"),
+    ("repo:hexera-crs:success-metric", "project:hexera-crs:success-metric"),
+    ("general", None),
+    ("infrastructure", None),
+    ("Infrastructure", None),
+    ("owner", None),
+    ("owner:general", None),
+    ("owner:preferences", None),
+    ("project:archivum", None),
+    ("project:archivum:misc", None),
+    ("infra:server", None),
+    ("Communication Preferences", None),
+    ("::", None),
+    ("", None),
+    (None, None),
+    (42, None),
+    ("project:" + "x" * 200 + ":name", None),
+])
+def test_topics_are_normalized_or_dropped(raw, expected):
+    assert normalize_topic(raw) == expected
+
+
+def test_fake_extractor_topics_are_normalized_when_stored(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    source = memory.capture("test", "one", "synthetic transcript")
+    def fake_extractor(text, candidates):
+        return [
+            {"text": "The owner prefers plain prose updates.", "topic": " Owner:Communication Style "},
+            {"text": "Archivum runs on perceo-control.", "topic": "Project : Archivum : Deploy_Target"},
+            {"text": "The owner uses several servers.", "topic": "infrastructure"},
+            {"text": "Something general.", "topic": "general"},
+            {"text": "A fact with a bad topic type.", "topic": ["owner", "x"]},
+        ]
+    process_pending(memory, fake_extractor)
+    assert memory.source_status(source) == "done"
+    topics = {fact["text"]: fact["topic"] for fact in memory.history()}
+    assert topics == {
+        "The owner prefers plain prose updates.": "owner:communication-style",
+        "Archivum runs on perceo-control.": "project:archivum:deploy-target",
+        "The owner uses several servers.": None,
+        "Something general.": None,
+        "A fact with a bad topic type.": None,
+    }
