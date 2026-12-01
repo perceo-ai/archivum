@@ -20,6 +20,7 @@ from archivum_v2.redaction import redact
     ('{"password":"pass\\\"phrase", "other":"ok"}', 'pass\\\"phrase'),
     ("export DATABASE_URL=postgres://user:pass@localhost/db", "postgres://user:pass@localhost/db"),
     ("CUSTOM_SETTING=private-env-value", "private-env-value"),
+    ("custom_setting=private-lowercase-env-value", "private-lowercase-env-value"),
     ("Authorization: Bearer abc.def-123", "abc.def-123"),
     ("github_pat_" + "a" * 40, "github_pat_" + "a" * 40),
     ("https://example.com/?access_token=hello123&x=1", "hello123"),
@@ -32,6 +33,7 @@ def test_secret_shapes_are_removed(text, secret):
 
 def test_complete_password_value_is_removed():
     assert "unquoted phrase" not in redact("password: a long unquoted phrase")
+    assert "horse battery" not in redact("password: correct, horse battery")
     assert "phrase" not in redact('{"password":"pass\\\"phrase", "other":"ok"}')
 
 
