@@ -1,5 +1,9 @@
 # Archivum Documentation
 
+The existing architecture and operations guides describe v1. For the independent
+v2 personal-second-brain build, start with the [v2 spec](v2/2026-12-01-v2-spec.md),
+[post-mortem](v2/2026-11-30-v1-postmortem.md), and [v2 setup](../v2/README.md).
+
 This folder contains current docs for Archivum. Public-facing product docs should describe Archivum as self-hosted memory for coding agents that a human can audit — one vault, reachable from every machine you code on. The wiki, graph, and sharing surfaces are how that memory is inspected and corrected, not the product itself. See [AGENTS.md](../AGENTS.md) for the full direction, including the claim about recall latency that must never be made.
 
 ## Start Here

@@ -1,5 +1,9 @@
 # Archivum
 
+> **v2 is in development in [`v2/`](v2/README.md).** The documentation below
+> describes the frozen v1 system. See the [v2 specification](docs/v2/2026-12-01-v2-spec.md)
+> and [v1 post-mortem](docs/v2/2026-11-30-v1-postmortem.md) for the new direction.
+
 Archivum is memory your agents use and you can audit. Everything your agents
 learn about you and your work — decisions, fixes, architecture, preferences,
 projects — lives in one vault you own, reviewed and cited, and follows you to
