@@ -67,12 +67,21 @@ with tempfile.TemporaryDirectory(prefix="archivum-live-") as directory:
     url = f"http://127.0.0.1:{listener.getsockname()[1]}"
     spool = Spool(root / "spool.sqlite")
     records = [
-        ("claude", {"type": "user", "timestamp": "2025-02-01T10:00:00Z", "message": {"role": "user", "content": "I'm planning my week. I moved to Seattle on January 15, 2025, and I currently live in Seattle. I work on Archivum, my personal memory project."}}),
-        ("codex", {"type": "response_item", "timestamp": "2026-02-01T10:00:00Z", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Update my context before we work: I moved away from Seattle to Portland on January 15, 2026. Portland is where I live now. Archivum is still my personal memory project."}]}}),
+        ("claude", [
+            {"type": "user", "timestamp": "2025-02-01T10:00:00Z", "message": {"role": "user", "content": "I'm planning my week. I moved to Seattle on January 15, 2025, and I currently live in Seattle. I work on Archivum, my personal memory project."}},
+            {"type": "assistant", "timestamp": "2025-02-01T10:01:00Z", "message": {"role": "assistant", "content": [{"type": "text", "text": "I'll keep that context in mind. What should we focus on for Archivum?"}]}},
+            {"type": "user", "timestamp": "2025-02-01T10:02:00Z", "message": {"role": "user", "content": "Let's focus on making the capture pipeline private and reliable."}},
+        ]),
+        ("codex", [
+            {"type": "response_item", "timestamp": "2026-02-01T10:00:00Z", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Update my context before we work: I moved away from Seattle to Portland on January 15, 2026. Portland is where I live now. Archivum is still my personal memory project."}]}},
+            {"type": "response_item", "timestamp": "2026-02-01T10:01:00Z", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Understood. I'll use Portland as your current location. What should I check?"}]}},
+            {"type": "response_item", "timestamp": "2026-02-01T10:02:00Z", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Check that Archivum can remember project context across sessions."}]}},
+            {"type": "response_item", "timestamp": "2026-02-01T10:03:00Z", "payload": {"type": "function_call_output", "output": "synthetic tool output excluded from capture"}},
+        ]),
     ]
-    for agent, record in records:
+    for agent, messages in records:
         transcript = root / f"{agent}.jsonl"
-        transcript.write_text(json.dumps(record) + "\n")
+        transcript.write_text("".join(json.dumps(message) + "\n" for message in messages))
         capture_all(spool, agent, f"{agent}-synthetic", transcript)
         send_pending(spool, url, token)
         process_pending(memory, extractor)
