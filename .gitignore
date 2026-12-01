@@ -14,30 +14,14 @@ build/
 .pytest_cache/
 .mypy_cache/
 
-# Node
-node_modules/
-dist/
-.vite/
-apps/frontend/dist/
-frontend/dist/
-frontend/.vite/
-
-# Graphify
-graphify-out/
-
-# Archgraph parsed-AST cache (rebuildable, and never yours to commit)
-.archivum-cache/
-
-# Graph export (never commit generated artifacts)
-graph-export-out/
-mcp-demo-out/
-
-# Data (never commit wiki content or DBs)
-/data/
+# Data (never commit databases or backups)
 backups/
 *.db
 *.db-shm
 *.db-wal
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
 
 # IDE
 .idea/
@@ -49,20 +33,8 @@ backups/
 .DS_Store
 Thumbs.db
 
-# Local worktrees
+# Local worktrees and agent/tooling state
 .worktrees/
-
-# Local agent/tooling state
 .superpowers/
 .claude/
-.claude/settings.local.json
-.mcp-key
-
-# Caddy generated certs (in dev)
-caddy/*.pem
-caddy/*.key
-
-# Launch video composition: regenerable render/preview output
-docs/launch/composition/snapshots/
-docs/launch/composition/.hyperframes/
-docs/launch/composition/node_modules/
+.context/
