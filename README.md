@@ -68,8 +68,11 @@ It refuses to create another owner while one is active. Open
 `http://127.0.0.1:8474/`, enter the owner token, and browse current
 facts, source status and history. Corrections preserve history; deleting a source
 removes facts with no other supporting source. The token stays in the page's memory, not browser
-storage. The service processes pending sources on a 30-second cycle; failures
-remain visible and are retried. A `202` response means queued, not extracted.
+storage. The service processes pending sources on a 30-second cycle. Long
+sources are extracted in pieces of up to 50,000 characters, saving progress after each,
+while the stored source stays whole. Failures remain visible and are retried: once
+on the next cycle, then after waits that double up to an hour. An unreachable provider
+is retried every cycle. A `202` response means queued, not extracted.
 
 `ARCHIVUM_LLM_EXTRA_BODY` is optional: a JSON object merged into every
 chat-completions request (it cannot override `model`, `messages` or

@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Annotated
 
+import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse, RedirectResponse
 from pydantic import BaseModel, Field
@@ -11,6 +12,10 @@ from pydantic import BaseModel, Field
 from .extraction import Extractor, parse_extra_body
 from .memory import Memory, SourceConflict
 from .oauth import consent_page, create_remote_mcp
+
+
+# About 24K tokens: a local model reads it well within the extractor's request timeout.
+PIECE_CHARS = 50000
 
 
 class Capture(BaseModel):
@@ -34,14 +39,29 @@ class Ingest(BaseModel):
     text: str = Field(min_length=1, max_length=1000000)
 
 
+def next_piece(text, start, limit=PIECE_CHARS):
+    """End offset of the next piece to extract, ending at a line break when there is one."""
+    end = start + limit
+    if end >= len(text):
+        return len(text)
+    line_break = text.rfind("\n", start, end)
+    return line_break + 1 if line_break > start else end
+
+
 def process_pending(memory, extractor):
-    for source in memory.pending():
+    for source in memory.pending(due_only=True):
+        text, start = source["text"], source["processed"]
         try:
-            candidates = memory.candidates(source["text"], limit=100)
-            facts = extractor(source["text"], candidates)
-            memory.apply(source["id"], facts)
+            # Progress is saved per piece, so a failure repeats only the piece that failed,
+            # and later pieces can supersede facts from earlier ones.
+            while start < len(text):
+                end = next_piece(text, start)
+                piece = text[start:end]
+                memory.apply(source["id"], extractor(piece, memory.candidates(piece, limit=100)), processed=end)
+                start = end
         except Exception as error:
-            memory.failure(source["id"], f"extraction failed: {type(error).__name__}")
+            memory.failure(source["id"], f"extraction failed: {type(error).__name__}",
+                           back_off=not isinstance(error, httpx.ConnectError))
 
 
 def brief_text(memory, q=""):
