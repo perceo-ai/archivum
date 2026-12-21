@@ -2,8 +2,10 @@
 
 Archivum is a single-owner personal-memory service for coding agents: one
 Python process backed by SQLite (`archivum_v2/`), with Claude Code and Codex
-hooks that capture transcripts and inject a brief, an owner console, and a stdio
-MCP adapter (`retain`, `recall`, `brief`, `correct`).
+hooks that capture transcripts and inject a brief, an owner console, a stdio
+MCP adapter (`retain`, `recall`, `brief`, `correct`), and an optional remote
+OAuth MCP endpoint at `/mcp` (`retain`, `recall`, `brief`) for hosted agents
+such as Instinct, enabled by `ARCHIVUM_PUBLIC_URL`.
 
 Work in Linear lives in the `Archivum` project. Move an issue to `In Progress`
 when starting and to `In Review` when finished.

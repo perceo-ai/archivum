@@ -176,8 +176,32 @@ Run `uv run python -m archivum_v2.mcp_server` as a **stdio** MCP server with
 `ARCHIVUM_URL` and `ARCHIVUM_TOKEN` set in its environment. Configure the client
 to launch the v2 environment's Python with arguments `-m archivum_v2.mcp_server`.
 The tools are `retain`, `recall`, `brief` and `correct`; `correct` requires an
-owner token and returns an authorization error with an agent token. This is not a remote
-HTTP MCP endpoint and is not evidence that Instinct can connect.
+owner token and returns an authorization error with an agent token.
+
+### Remote MCP with OAuth (for Instinct and other hosted agents)
+
+Hosted agents that can only connect to OAuth MCP servers use the server's own
+`/mcp` endpoint. Enable it by setting `ARCHIVUM_PUBLIC_URL` to the HTTPS address
+those agents reach the server at (for example `https://archivum.example.com`),
+then restart. The server then also serves OAuth discovery
+(`/.well-known/oauth-protected-resource/mcp`,
+`/.well-known/oauth-authorization-server`), dynamic client registration,
+`/authorize`, `/token` and `/revoke`. Plain HTTP is only accepted for
+`localhost`. Without `ARCHIVUM_PUBLIC_URL` none of these routes exist.
+
+To connect an agent, give it `https://<your address>/mcp` as the MCP server URL.
+It registers itself and opens Archivum's consent page, which names the agent and
+the host it will return to. Paste your **owner token** there and approve. Check
+that host before approving: anyone can register a client, and approval is what
+grants access. Approval creates an agent client listed in the owner console as
+`oauth: <agent name>`; revoking it there immediately ends that agent's access
+and refresh tokens. Access tokens last an hour and refresh tokens 30 days; each
+refresh token works once.
+
+Remote agents get `retain`, `recall` and `brief`, with agent-level access: they
+read every current fact and add sources, but cannot correct, delete, list raw
+sources or manage clients, so `correct` is not offered. Sources they retain are
+recorded with agent `mcp:oauth: <agent name>`.
 
 ## Generic ingestion and Instinct
 
@@ -198,12 +222,10 @@ extracted. Retrying identical content with the same identifiers returns the same
 ID; different content returns `409`. `GET /v1/facts?q=...` and `GET /v1/brief`
 provide read access. Never put secrets in source names or event IDs.
 
-This is a generic adapter boundary, not an implemented Instinct connector.
-Instinct or a separately authorized integration would need outbound HTTPS,
-secure token storage, event delivery with stable IDs and retries, and the ability
-to call the read endpoints. Its owner must authorize the data scope. Public
-Instinct documentation has not established these capabilities, so two-way
-integration and revocation on Instinct's side remain unverified.
+This is a generic adapter boundary. For Instinct, the intended path is the remote
+MCP endpoint above, since Instinct can connect to OAuth MCP servers. The OAuth
+flow is covered by automated tests with a simulated client; a real Instinct
+connection has not been run yet.
 
 ## Backup and tests
 
