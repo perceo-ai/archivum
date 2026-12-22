@@ -136,6 +136,36 @@ def capture_all(spool, agent, session_id, path, destination=None):
         pass
 
 
+def git_files(start):
+    """(top-level directory, origin URL or None) read from `.git` files, or (None, None).
+
+    A worktree's `.git` is a file naming its git directory, whose `commondir` leads to the
+    shared config."""
+    for directory in [start.resolve(), *start.resolve().parents]:
+        marker = directory / ".git"
+        try:
+            if marker.is_dir():
+                common = marker
+            elif marker.is_file():
+                gitdir = Path(marker.read_text().split("gitdir:", 1)[1].strip())
+                gitdir = gitdir if gitdir.is_absolute() else directory / gitdir
+                common_file = gitdir / "commondir"
+                common = (gitdir / common_file.read_text().strip()).resolve() if common_file.exists() else gitdir
+            else:
+                continue
+            section, origin = None, None
+            for line in (common / "config").read_text().splitlines():
+                line = line.strip()
+                if line.startswith("["):
+                    section = line
+                elif section == '[remote "origin"]' and line.split("=", 1)[0].strip() == "url":
+                    origin = line.split("=", 1)[1].strip()
+            return directory, origin
+        except (OSError, IndexError):
+            return None, None
+    return None, None
+
+
 def repo_name(cwd):
     """The project a session is in: the origin repository's name, else the git top-level
     directory's name, else None. Worktrees often live in generated directories, so the
@@ -149,7 +179,12 @@ def repo_name(cwd):
 
     if not cwd or not Path(cwd).is_dir():
         return None
-    name = re.split(r"[/:]", git("remote", "get-url", "origin").rstrip("/"))[-1] or Path(git("rev-parse", "--show-toplevel")).name
+    # Read the repository's files first: on a loaded machine `git` itself can take a second.
+    toplevel, origin = git_files(Path(cwd))
+    if toplevel is None:
+        origin, top = git("remote", "get-url", "origin"), git("rev-parse", "--show-toplevel")
+        toplevel = Path(top) if top else None
+    name = re.split(r"[/:]", (origin or "").rstrip("/"))[-1] or (toplevel.name if toplevel else "")
     name = name.removesuffix(".git").lower()
     return name or None
 
