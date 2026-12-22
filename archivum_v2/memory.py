@@ -37,7 +37,22 @@ def event_time(value):
     return parsed.astimezone(timezone.utc)
 
 
+CURRENT = "NOT EXISTS (SELECT 1 FROM facts child WHERE child.supersedes = f.id)"
+FACT_SELECT = (
+    "SELECT f.*, s.agent, s.external_id, (SELECT GROUP_CONCAT(source_id) FROM fact_sources WHERE fact_id = f.id) AS source_ids "
+    "FROM facts f JOIN sources s ON s.id = f.source_id "
+)
+
+
+def match_expression(query):
+    """An FTS5 query matching any of the query's words, safe for any input."""
+    terms = re.findall(r"\w+", query.lower(), flags=re.UNICODE)[:24]
+    return " OR ".join(f'"{term}"' for term in dict.fromkeys(terms))
+
+
 class Memory:
+    last_recall_mode = "keyword"
+
     def __init__(self, path):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -74,6 +89,8 @@ class Memory:
                 if name not in source_columns:
                     database.execute(f"ALTER TABLE sources ADD COLUMN {name} {kind}")
             database.execute("INSERT OR IGNORE INTO fact_sources SELECT id, source_id FROM facts")
+            database.execute("CREATE VIRTUAL TABLE IF NOT EXISTS facts_fts USING fts5(fact_id UNINDEXED, text, topic)")
+            self._sync_index(database)
         self.path.chmod(0o600)
 
     @contextmanager
@@ -228,6 +245,7 @@ class Memory:
                 )
                 database.execute("INSERT INTO fact_sources VALUES (?, ?)", (fact_id, source_id))
             size = len(source["text"])  # not SQL length(), which stops at a NUL character
+            self._sync_index(database)
             finished = processed is None or processed >= size
             database.execute("UPDATE sources SET status = ?, error = NULL, processed = ?, attempts = 0, retry_at = NULL WHERE id = ?",
                              ("done" if finished else "pending", size if finished else processed, source_id))
@@ -246,7 +264,64 @@ class Memory:
         fact["source_ids"] = (fact["source_ids"] or "").split(",") if fact["source_ids"] else []
         return fact
 
-    def recall(self, query="", limit=20):
+    @staticmethod
+    def _sync_index(database):
+        """Make the keyword index hold exactly the current facts.
+
+        Comparing id sets after each write covers every way a fact stops or starts being
+        current: supersession, correction, and deletion relinking a predecessor.
+        """
+        current = {row[0]: row for row in database.execute(f"SELECT id, text, topic FROM facts f WHERE {CURRENT}")}
+        indexed = {row[0] for row in database.execute("SELECT fact_id FROM facts_fts")}
+        for fact_id in indexed - current.keys():
+            database.execute("DELETE FROM facts_fts WHERE fact_id = ?", (fact_id,))
+        database.executemany("INSERT INTO facts_fts(fact_id, text, topic) VALUES (?, ?, ?)",
+                             [tuple(current[fact_id]) for fact_id in current.keys() - indexed])
+
+    def keyword_ranked(self, query, limit=50):
+        """Ids of current facts matching any word of the query, best BM25 first."""
+        expression = match_expression(query)
+        if not expression:
+            return []
+        with self.connect() as database:
+            return [row[0] for row in database.execute(
+                "SELECT fact_id FROM facts_fts WHERE facts_fts MATCH ? ORDER BY bm25(facts_fts) LIMIT ?", (expression, limit))]
+
+    def _facts_by_id(self, ids):
+        if not ids:
+            return {}
+        with self.connect() as database:
+            rows = database.execute(f"{FACT_SELECT} WHERE f.id IN ({','.join('?' * len(ids))}) AND {CURRENT}", list(ids)).fetchall()
+        return {row["id"]: self.fact_dict(row) for row in rows}
+
+    def recall(self, query="", limit=20, since=None, until=None, entity=None, mode="auto"):
+        """Current facts for a query, best first, each with a `score`.
+
+        `since`/`until` keep facts whose event date falls in the window (undated facts are
+        dropped only when a window is given). Sets `last_recall_mode`.
+        """
+        limit = max(1, min(int(limit), 100))
+        start, end = event_time(since), event_time(until)
+        def in_window(fact):
+            if not start and not end:
+                return True
+            when = event_time(fact["occurred_at"]) if fact["occurred_at"] else None
+            return bool(when) and (not start or when >= start) and (not end or when <= end)
+
+        self.last_recall_mode = "keyword"
+        if not match_expression(query):
+            with self.connect() as database:
+                rows = database.execute(f"{FACT_SELECT} WHERE {CURRENT} ORDER BY f.recorded_at DESC").fetchall()
+            recent = [dict(self.fact_dict(row), score=0.0) for row in rows]
+            return [fact for fact in recent if in_window(fact)][:limit]
+        depth = 50 if not (start or end) else 500
+        ranked = [(fact_id, 1.0 / (rank + 1)) for rank, fact_id in enumerate(self.keyword_ranked(query, depth))]
+        found = self._facts_by_id([fact_id for fact_id, _ in ranked])
+        results = [dict(found[fact_id], score=round(score, 6)) for fact_id, score in ranked if fact_id in found]
+        return [fact for fact in results if in_window(fact)][:limit]
+
+    def recall_legacy(self, query="", limit=20):
+        """Word-counting recall as before the keyword index; kept for evaluation."""
         terms = re.findall(r"\w+", query.lower(), flags=re.UNICODE)[:12]
         limit = max(1, min(int(limit), 100))
         with self.connect() as database:
@@ -300,6 +375,7 @@ class Memory:
                 (fact_id, text.strip(), old["occurred_at"], now, source_id, old["id"], old["topic"]),
             )
             database.execute("INSERT INTO fact_sources VALUES (?, ?)", (fact_id, source_id))
+            self._sync_index(database)
             return fact_id
 
     def delete_source(self, source_id):
@@ -316,6 +392,7 @@ class Memory:
                 database.execute("UPDATE facts SET supersedes = ? WHERE supersedes = ?", (supersedes, row["id"]))
                 database.execute("DELETE FROM facts WHERE id = ?", (row["id"],))
             database.execute("DELETE FROM sources WHERE id = ?", (source_id,))
+            self._sync_index(database)
 
     def backup(self, target):
         target = Path(target)
