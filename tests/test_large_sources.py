@@ -1,0 +1,133 @@
+import sqlite3
+from datetime import datetime, timedelta, timezone
+
+import httpx
+
+from archivum_v2.api import PIECE_CHARS, next_piece, process_pending
+from archivum_v2.memory import Memory
+
+
+def transcript(size):
+    line = "user: a line of conversation about the garden app\n"
+    return (line * (size // len(line) + 1))[:size]
+
+
+def make_due(memory):
+    with memory.connect() as database:
+        database.execute("UPDATE sources SET retry_at = NULL")
+
+
+def wait_seconds(memory):
+    retry_at = memory.pending()[0]["retry_at"]
+    return (datetime.fromisoformat(retry_at) - datetime.now(timezone.utc)).total_seconds() if retry_at else 0
+
+
+def test_pieces_cover_the_text_exactly_and_prefer_line_breaks():
+    for text in (transcript(372008), "x" * 120001, "short", "\n" + "y" * 60000):
+        pieces, start = [], 0
+        while start < len(text):
+            end = next_piece(text, start)
+            assert start < end <= start + PIECE_CHARS
+            pieces.append(text[start:end])
+            start = end
+        assert "".join(pieces) == text
+    assert transcript(372008)[: next_piece(transcript(372008), 0)].endswith("\n")
+
+
+def test_large_source_is_extracted_in_pieces_and_kept_whole(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    text = transcript(200946)
+    source = memory.capture("claude", "session/1", text)
+    seen = []
+
+    def extractor(piece, candidates):
+        seen.append((piece, [fact["text"] for fact in candidates]))
+        return [{"text": f"Fact {len(seen)}"}]
+
+    process_pending(memory, extractor)
+    assert "".join(piece for piece, _ in seen) == text
+    assert len(seen) == 5
+    assert "Fact 1" in seen[1][1]  # earlier pieces' facts are offered to later ones
+    assert memory.source_status(source) == "done"
+    assert memory.sources()[0]["text"] == text
+    assert {fact["source_id"] for fact in memory.recall()} == {source}
+
+
+def test_nul_characters_do_not_end_a_source_early(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    text = "a\x00" + transcript(120000)
+    memory.capture("claude", "session/1", text)
+    seen = []
+    process_pending(memory, lambda piece, candidates: seen.append(piece) or [])
+    assert "".join(seen) == text
+    assert memory.pending() == []
+
+
+def test_failure_resumes_at_the_failed_piece(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    text = transcript(120000)
+    memory.capture("claude", "session/1", text)
+    calls = []
+
+    def flaky(piece, candidates):
+        calls.append(piece)
+        if len(calls) == 2:
+            raise httpx.ReadTimeout("slow")
+        return [{"text": f"Fact {len(calls)}"}]
+
+    process_pending(memory, flaky)
+    assert memory.pending()[0]["error"] == "extraction failed: ReadTimeout"
+    assert [fact["text"] for fact in memory.recall()] == ["Fact 1"]
+    process_pending(memory, flaky)
+    assert memory.pending() == []
+    assert calls[1] == calls[2]
+    assert calls[0] + "".join(calls[2:]) == text
+
+
+def test_repeated_failures_back_off_but_an_unreachable_provider_does_not(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    memory.capture("claude", "session/1", "text")
+
+    def failing(error):
+        def extractor(piece, candidates):
+            raise error
+        return extractor
+
+    for _ in range(5):
+        process_pending(memory, failing(httpx.ConnectError("down")))
+        assert wait_seconds(memory) == 0
+    waits = []
+    for _ in range(10):
+        process_pending(memory, failing(httpx.ReadTimeout("slow")))
+        waits.append(round(wait_seconds(memory) / 60))
+        make_due(memory)
+    assert waits == [0, 1, 2, 4, 8, 16, 32, 60, 60, 60]
+
+
+def test_waiting_source_is_skipped_without_blocking_others(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    stuck = memory.capture("claude", "session/1", "stuck")
+    memory.failure(stuck, "slow")
+    memory.failure(stuck, "slow")
+    other = memory.capture("claude", "session/2", "fine")
+    seen = []
+    process_pending(memory, lambda piece, candidates: seen.append(piece) or [])
+    assert seen == ["fine"]
+    assert memory.source_status(other) == "done"
+    assert memory.source_status(stuck) == "failed"
+
+
+def test_existing_database_is_upgraded_in_place(tmp_path):
+    path = tmp_path / "brain.sqlite"
+    with sqlite3.connect(path) as database:
+        database.execute("""CREATE TABLE sources (
+            id TEXT PRIMARY KEY, agent TEXT NOT NULL, external_id TEXT NOT NULL, text TEXT NOT NULL, digest TEXT NOT NULL,
+            recorded_at TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', error TEXT, UNIQUE(agent, external_id))""")
+        database.execute("INSERT INTO sources VALUES ('s1', 'claude', 'e1', 'old text', 'd', '2026-12-20', 'failed', 'extraction failed: ReadTimeout')")
+    memory = Memory(path)
+    Memory(path)  # opening again is harmless
+    process_pending(memory, lambda piece, candidates: [{"text": "The owner likes tea"}])
+    fact = memory.recall("tea")[0]
+    assert fact["source_id"] == "s1"
+    memory.correct(fact["id"], "The owner likes coffee")
+    assert memory.recall("coffee")

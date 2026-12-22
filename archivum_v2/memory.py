@@ -5,11 +5,14 @@ import secrets
 import sqlite3
 import uuid
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from .redaction import redact
 from .topics import normalize_topic
+
+
+MAX_RETRY_SECONDS = 3600
 
 
 class SourceConflict(ValueError):
@@ -44,6 +47,7 @@ class Memory:
                     id TEXT PRIMARY KEY, agent TEXT NOT NULL, external_id TEXT NOT NULL,
                     text TEXT NOT NULL, digest TEXT NOT NULL, recorded_at TEXT NOT NULL,
                     status TEXT NOT NULL DEFAULT 'pending', error TEXT,
+                    processed INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, retry_at TEXT,
                     UNIQUE(agent, external_id)
                 );
                 CREATE TABLE IF NOT EXISTS facts (
@@ -65,6 +69,10 @@ class Memory:
             """)
             if "topic" not in {row["name"] for row in database.execute("PRAGMA table_info(facts)")}:
                 database.execute("ALTER TABLE facts ADD COLUMN topic TEXT")
+            source_columns = {row["name"] for row in database.execute("PRAGMA table_info(sources)")}
+            for name, kind in (("processed", "INTEGER NOT NULL DEFAULT 0"), ("attempts", "INTEGER NOT NULL DEFAULT 0"), ("retry_at", "TEXT")):
+                if name not in source_columns:
+                    database.execute(f"ALTER TABLE sources ADD COLUMN {name} {kind}")
             database.execute("INSERT OR IGNORE INTO fact_sources SELECT id, source_id FROM facts")
         self.path.chmod(0o600)
 
@@ -131,11 +139,12 @@ class Memory:
         with self.connect() as database:
             return database.execute("UPDATE clients SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL", (timestamp(), client_id)).rowcount > 0
 
-    def pending(self):
+    def pending(self, due_only=False):
+        """Unfinished sources; `due_only` leaves out those still waiting to be retried."""
         with self.connect() as database:
-            return [dict(row) for row in database.execute(
-                "SELECT * FROM sources WHERE status != 'done' ORDER BY recorded_at"
-            )]
+            rows = [dict(row) for row in database.execute("SELECT * FROM sources WHERE status != 'done' ORDER BY recorded_at")]
+        now = timestamp()
+        return [row for row in rows if not due_only or not row["retry_at"] or row["retry_at"] <= now]
 
     def source_status(self, source_id):
         with self.connect() as database:
@@ -146,11 +155,31 @@ class Memory:
         with self.connect() as database:
             return [dict(row) for row in database.execute("SELECT * FROM sources ORDER BY recorded_at DESC")]
 
-    def failure(self, source_id, error):
-        with self.connect() as database:
-            database.execute("UPDATE sources SET status = 'failed', error = ? WHERE id = ? AND status != 'done'", (str(error)[:500], source_id))
+    def failure(self, source_id, error, back_off=True):
+        """Record a failure. The first retry is immediate; later ones wait 1, 2, 4... minutes, up to an hour.
 
-    def apply(self, source_id, facts):
+        With `back_off` false (the provider is down, which is not the source's fault) the wait does not grow.
+        """
+        with self.connect() as database:
+            database.execute("BEGIN IMMEDIATE")
+            row = database.execute("SELECT attempts FROM sources WHERE id = ? AND status != 'done'", (source_id,)).fetchone()
+            if row is None:
+                return
+            attempts, retry_at = row["attempts"], None
+            if back_off:
+                attempts += 1
+                if attempts > 1:
+                    wait = min(60 * 2 ** min(attempts - 2, 10), MAX_RETRY_SECONDS)
+                    retry_at = (datetime.now(timezone.utc) + timedelta(seconds=wait)).isoformat()
+            database.execute("UPDATE sources SET status = 'failed', error = ?, attempts = ?, retry_at = ? WHERE id = ?",
+                             (str(error)[:500], attempts, retry_at, source_id))
+
+    def apply(self, source_id, facts, processed=None):
+        """Store facts for a source and finish it.
+
+        `processed` says how many characters of its text have been extracted so far; until that
+        covers the whole text the source stays pending and resumes from there.
+        """
         if not isinstance(facts, list):
             raise ValueError("facts must be a list")
         for fact in facts:
@@ -161,7 +190,7 @@ class Memory:
                 raise ValueError("supersedes must be a fact id")
         with self.connect() as database:
             database.execute("BEGIN IMMEDIATE")
-            source = database.execute("SELECT status FROM sources WHERE id = ?", (source_id,)).fetchone()
+            source = database.execute("SELECT status, text FROM sources WHERE id = ?", (source_id,)).fetchone()
             if source is None:
                 raise ValueError("unknown source")
             if source["status"] == "done":
@@ -198,7 +227,10 @@ class Memory:
                     (fact_id, content, fact.get("occurred_at"), timestamp(), source_id, predecessor_id, topic),
                 )
                 database.execute("INSERT INTO fact_sources VALUES (?, ?)", (fact_id, source_id))
-            database.execute("UPDATE sources SET status = 'done', error = NULL WHERE id = ?", (source_id,))
+            size = len(source["text"])  # not SQL length(), which stops at a NUL character
+            finished = processed is None or processed >= size
+            database.execute("UPDATE sources SET status = ?, error = NULL, processed = ?, attempts = 0, retry_at = NULL WHERE id = ?",
+                             ("done" if finished else "pending", size if finished else processed, source_id))
 
     def history(self):
         with self.connect() as database:
@@ -260,7 +292,7 @@ class Memory:
             fact_id = uuid.uuid4().hex
             now = timestamp()
             database.execute(
-                "INSERT INTO sources VALUES (?, 'owner', ?, ?, ?, ?, 'done', NULL)",
+                "INSERT INTO sources(id, agent, external_id, text, digest, recorded_at, status) VALUES (?, 'owner', ?, ?, ?, ?, 'done')",
                 (source_id, source_id, text.strip(), hashlib.sha256(text.encode()).hexdigest(), now),
             )
             database.execute(
