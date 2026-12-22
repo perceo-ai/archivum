@@ -38,6 +38,14 @@ class ClientRequest(BaseModel):
     role: str
 
 
+class Merge(BaseModel):
+    into: str = Field(min_length=1, max_length=200)
+
+
+class Alias(BaseModel):
+    alias: str = Field(min_length=1, max_length=200)
+
+
 class Ingest(BaseModel):
     source: str = Field(min_length=1, max_length=90)
     event_id: str = Field(min_length=1, max_length=500)
@@ -188,6 +196,32 @@ def create_app(memory, extractor, worker=True, public_url=None):
             raise HTTPException(status_code=422, detail=str(error)) from error
         response.headers["X-Archivum-Recall-Mode"] = memory.last_recall_mode
         return results
+
+    @app.get("/v1/entities", dependencies=[Depends(authenticate)])
+    def entities():
+        return [{key: entity[key] for key in ("key", "kind", "name", "aliases", "fact_count", "summary", "summarized_at")}
+                for entity in memory.entities()]
+
+    @app.get("/v1/entities/{key}", dependencies=[Depends(authenticate)])
+    def entity(key: str):
+        found = memory.entity(key)
+        if not found:
+            raise HTTPException(status_code=404, detail="Entity not found")
+        return found
+
+    @app.post("/v1/entities/{key}/merge", dependencies=[Depends(owner)])
+    def merge_entity(key: str, payload: Merge):
+        try:
+            return {"key": memory.merge_entity(key, payload.into)}
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+
+    @app.post("/v1/entities/{key}/aliases", dependencies=[Depends(owner)])
+    def add_alias(key: str, payload: Alias):
+        try:
+            return {"aliases": memory.add_alias(key, payload.alias)}
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
 
     @app.get("/v1/history", dependencies=[Depends(owner)])
     def history():

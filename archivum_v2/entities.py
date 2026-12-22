@@ -1,6 +1,8 @@
 """Entities are derived from topic keys: `owner:*` is the owner, `kind:name:prop` is `kind:name`."""
 import re
 
+from .topics import _segment
+
 
 def entity_key(topic):
     if not topic:
@@ -19,13 +21,17 @@ def entity_matches(topic, entity):
     return key == entity or (":" not in entity and key.split(":")[-1] == entity)
 
 
+def normalize_name(value):
+    """A name or repo as entity names are written: `perceo-ai/Archivum.git` → `archivum`."""
+    value = (value or "").strip().lower().removesuffix(".git")
+    return _segment(re.split(r"[/:]", value.rstrip("/"))[-1]) if ":" not in value or "/" in value else _segment(value)
+
+
 def words(text):
     return " ".join(re.findall(r"\w+", (text or "").lower()))
 
 
-def named_in(query, key):
-    """Whether the query names this entity (`perceo-control` matches "perceo control"). The owner is never named."""
-    if key == "owner":
-        return False
-    name = words(key.split(":", 1)[1])
+def named_in(query, name):
+    """Whether the query names `name` (`perceo-control` matches "perceo control")."""
+    name = words(name)
     return bool(name) and f" {name} " in f" {words(query)} "

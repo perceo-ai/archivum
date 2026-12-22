@@ -1,4 +1,5 @@
 import hashlib
+import json
 import os
 import re
 import secrets
@@ -9,7 +10,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from .entities import entity_key, entity_matches, named_in
+from .entities import entity_key, entity_matches, named_in, normalize_name
 from .redaction import redact
 from .search import VectorIndex, normalized, rrf
 from .topics import normalize_topic
@@ -99,6 +100,15 @@ class Memory:
                 if name not in source_columns:
                     database.execute(f"ALTER TABLE sources ADD COLUMN {name} {kind}")
             database.execute("INSERT OR IGNORE INTO fact_sources SELECT id, source_id FROM facts")
+            database.executescript("""
+                CREATE TABLE IF NOT EXISTS entities (
+                    key TEXT PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL, aliases TEXT NOT NULL DEFAULT '[]',
+                    summary TEXT, summary_fact_ids TEXT, summarized_at TEXT,
+                    dirty INTEGER NOT NULL DEFAULT 1, attempts INTEGER NOT NULL DEFAULT 0, retry_at TEXT
+                );
+                CREATE TABLE IF NOT EXISTS entity_redirects (from_key TEXT PRIMARY KEY, to_key TEXT NOT NULL, created_at TEXT NOT NULL);
+            """)
+            self._ensure_entities(database, [row[0] for row in database.execute("SELECT DISTINCT topic FROM facts WHERE topic IS NOT NULL")])
             database.execute("CREATE TABLE IF NOT EXISTS fact_vectors (fact_id TEXT PRIMARY KEY, model TEXT NOT NULL, vector BLOB NOT NULL)")
             existing = database.execute("SELECT sql FROM sqlite_master WHERE name = 'facts_fts'").fetchone()
             if existing and existing[0] != FTS_SCHEMA:
@@ -246,7 +256,7 @@ class Memory:
                     (predecessor_id,),
                 ).fetchone() if predecessor_id else None
                 old_time = event_time(predecessor["occurred_at"]) if predecessor else None
-                topic = normalize_topic(redact(fact["topic"])) if isinstance(fact.get("topic"), str) else None
+                topic = self._redirect(database, normalize_topic(redact(fact["topic"])) if isinstance(fact.get("topic"), str) else None)
                 # Stored keys may predate normalization, so compare normalized forms.
                 if not predecessor or not topic or topic != normalize_topic(predecessor["topic"]) or not new_time or not old_time or new_time <= old_time:
                     predecessor_id = None
@@ -325,11 +335,15 @@ class Memory:
         current: supersession, correction, and deletion relinking a predecessor.
         """
         current = {row[0]: row for row in database.execute(f"SELECT id, text, topic FROM facts f WHERE {CURRENT}")}
-        indexed = {row[0] for row in database.execute("SELECT fact_id FROM facts_fts")}
-        for fact_id in indexed - current.keys():
+        indexed = dict(database.execute("SELECT fact_id, topic FROM facts_fts").fetchall())
+        removed, added = indexed.keys() - current.keys(), current.keys() - indexed.keys()
+        for fact_id in removed:
             database.execute("DELETE FROM facts_fts WHERE fact_id = ?", (fact_id,))
-        database.executemany("INSERT INTO facts_fts(fact_id, text, topic) VALUES (?, ?, ?)",
-                             [tuple(current[fact_id]) for fact_id in current.keys() - indexed])
+        database.executemany("INSERT INTO facts_fts(fact_id, text, topic) VALUES (?, ?, ?)", [tuple(current[fact_id]) for fact_id in added])
+        # Any fact entering or leaving the current set changes what its entity's summary should say.
+        changed = [indexed[fact_id] for fact_id in removed] + [current[fact_id][2] for fact_id in added]
+        keys = self._ensure_entities(database, changed)
+        database.executemany("UPDATE entities SET dirty = 1 WHERE key = ?", [(key,) for key in keys])
         stale = database.execute(f"DELETE FROM fact_vectors WHERE fact_id NOT IN (SELECT id FROM facts f WHERE {CURRENT})").rowcount
         if stale:
             self._vector_version += 1
@@ -350,11 +364,134 @@ class Memory:
             rows = database.execute(f"{FACT_SELECT} WHERE f.id IN ({','.join('?' * len(ids))}) AND {CURRENT}", list(ids)).fetchall()
         return {row["id"]: self.fact_dict(row) for row in rows}
 
-    def _entity_ranked(self, query, limit):
-        """Current facts of entities the query names, newest first."""
+    @staticmethod
+    def _ensure_entities(database, topics):
+        """Create entity rows for these topics' entities; returns their keys."""
+        keys = {key for key in map(entity_key, topics) if key}
+        for key in keys:
+            kind, _, name = key.partition(":")
+            name = name or key
+            database.execute("INSERT OR IGNORE INTO entities(key, kind, name, aliases) VALUES (?, ?, ?, ?)",
+                             (key, kind, name, json.dumps([name])))
+        return keys
+
+    @staticmethod
+    def _redirect(database, topic):
+        """Rewrite a topic whose entity was merged into another."""
+        key = entity_key(topic)
+        if not key or key == "owner":
+            return topic
+        row = database.execute("SELECT to_key FROM entity_redirects WHERE from_key = ?", (key,)).fetchone()
+        return row[0] + topic[len(key):] if row else topic
+
+    @staticmethod
+    def _entity_row(row, fact_count):
+        entity = dict(row)
+        entity["aliases"] = json.loads(entity["aliases"])
+        entity["summary_fact_ids"] = json.loads(entity["summary_fact_ids"]) if entity["summary_fact_ids"] else []
+        entity["fact_count"] = fact_count
+        return entity
+
+    def _fact_counts(self, database):
+        counts = {}
+        for (topic,) in database.execute(f"SELECT topic FROM facts f WHERE topic IS NOT NULL AND {CURRENT}"):
+            key = entity_key(topic)
+            if key:
+                counts[key] = counts.get(key, 0) + 1
+        return counts
+
+    def entities(self):
+        """Entities that have current facts, largest first."""
         with self.connect() as database:
-            topics = [row[0] for row in database.execute(f"SELECT DISTINCT topic FROM facts f WHERE topic IS NOT NULL AND {CURRENT}")]
-            keys = {key for key in map(entity_key, topics) if key and named_in(query, key)}
+            counts = self._fact_counts(database)
+            rows = database.execute("SELECT * FROM entities").fetchall()
+        listed = [self._entity_row(row, counts.get(row["key"], 0)) for row in rows if counts.get(row["key"])]
+        return sorted(listed, key=lambda entity: (-entity["fact_count"], entity["key"]))
+
+    def resolve_entity(self, name):
+        """The entity key for a key, name, alias or repo name (following merges), or None."""
+        raw = (name or "").strip().lower()
+        with self.connect() as database:
+            if raw.count(":") == 1 and "/" not in raw:
+                redirect = database.execute("SELECT to_key FROM entity_redirects WHERE from_key = ?", (raw,)).fetchone()
+                key = redirect[0] if redirect else raw
+                return key if database.execute("SELECT 1 FROM entities WHERE key = ?", (key,)).fetchone() else None
+            if raw == "owner":
+                return "owner"
+            wanted = normalize_name(raw)
+            if not wanted:
+                return None
+            counts = self._fact_counts(database)
+            matches = [row["key"] for row in database.execute("SELECT key, name, aliases FROM entities")
+                       if wanted == row["name"] or wanted in json.loads(row["aliases"])]
+            if not matches:
+                redirect = database.execute("SELECT to_key FROM entity_redirects WHERE substr(from_key, instr(from_key, ':') + 1) = ?",
+                                            (wanted,)).fetchone()
+                return redirect[0] if redirect else None
+        # A repo name most likely means the project; otherwise the entity with the most facts.
+        return min(matches, key=lambda key: (not key.startswith("project:"), -counts.get(key, 0), key))
+
+    def entity(self, key):
+        """An entity with its current facts, newest first; follows merges. None if unknown."""
+        key = self.resolve_entity(key)
+        if not key:
+            return None
+        with self.connect() as database:
+            row = database.execute("SELECT * FROM entities WHERE key = ?", (key,)).fetchone()
+            rows = database.execute(f"{FACT_SELECT} WHERE {CURRENT} AND f.topic IS NOT NULL ORDER BY f.recorded_at DESC").fetchall()
+        facts = [self.fact_dict(fact) for fact in rows if entity_key(fact["topic"]) == key]
+        return dict(self._entity_row(row, len(facts)), facts=facts)
+
+    def merge_entity(self, from_key, to_key):
+        """Move every fact of one entity to another and send its future facts there too."""
+        from_key, to_key = (from_key or "").strip().lower(), (to_key or "").strip().lower()
+        for key in (from_key, to_key):
+            if key == "owner" or key.count(":") != 1:
+                raise ValueError("entities are merged by kind:name key, and the owner cannot be merged")
+        if from_key == to_key:
+            raise ValueError("an entity cannot be merged into itself")
+        with self.connect() as database:
+            database.execute("BEGIN IMMEDIATE")
+            source = database.execute("SELECT * FROM entities WHERE key = ?", (from_key,)).fetchone()
+            if not source:
+                raise ValueError("unknown entity")
+            if database.execute("SELECT 1 FROM entity_redirects WHERE from_key = ?", (to_key,)).fetchone():
+                raise ValueError("the target was itself merged; merge into its current key")
+            self._ensure_entities(database, [f"{to_key}:x"])
+            database.execute("INSERT OR REPLACE INTO entity_redirects VALUES (?, ?, ?)", (from_key, to_key, timestamp()))
+            database.execute("UPDATE entity_redirects SET to_key = ? WHERE to_key = ?", (to_key, from_key))
+            prefix = f"{from_key}:"
+            moved = [row[0] for row in database.execute("SELECT id FROM facts WHERE substr(topic, 1, ?) = ?", (len(prefix), prefix))]
+            database.execute("UPDATE facts SET topic = ? || substr(topic, ?) WHERE substr(topic, 1, ?) = ?",
+                             (to_key, len(from_key) + 1, len(prefix), prefix))
+            # Their indexed topic and embedded text changed: drop them so the sync re-adds them.
+            database.executemany("DELETE FROM facts_fts WHERE fact_id = ?", [(fact_id,) for fact_id in moved])
+            database.executemany("DELETE FROM fact_vectors WHERE fact_id = ?", [(fact_id,) for fact_id in moved])
+            target = database.execute("SELECT aliases FROM entities WHERE key = ?", (to_key,)).fetchone()
+            aliases = list(dict.fromkeys(json.loads(target[0]) + json.loads(source["aliases"])))
+            database.execute("UPDATE entities SET aliases = ?, dirty = 1 WHERE key = ?", (json.dumps(aliases), to_key))
+            database.execute("DELETE FROM entities WHERE key = ?", (from_key,))
+            self._vector_version += 1
+            self._sync_index(database)
+        return to_key
+
+    def add_alias(self, key, alias):
+        alias = normalize_name(alias)
+        if not alias:
+            raise ValueError("alias is empty")
+        with self.connect() as database:
+            row = database.execute("SELECT aliases FROM entities WHERE key = ?", ((key or "").strip().lower(),)).fetchone()
+            if not row:
+                raise ValueError("unknown entity")
+            aliases = list(dict.fromkeys(json.loads(row[0]) + [alias]))
+            database.execute("UPDATE entities SET aliases = ? WHERE key = ?", (json.dumps(aliases), key.strip().lower()))
+        return aliases
+
+    def _entity_ranked(self, query, limit):
+        """Current facts of entities the query names (by name or alias), newest first. The owner never counts as named."""
+        with self.connect() as database:
+            keys = {row["key"] for row in database.execute("SELECT key, name, aliases FROM entities WHERE key != 'owner'")
+                    if any(named_in(query, name) for name in [row["name"], *json.loads(row["aliases"])])}
             if not keys:
                 return []
             prefixes = [f"{key}:" for key in keys]
@@ -379,6 +516,8 @@ class Memory:
         except ValueError as error:
             raise ValueError("since and until must be ISO dates or timestamps") from error
         entity = (entity or "").strip().lower() or None
+        if entity:
+            entity = self.resolve_entity(entity) or entity
         filtered = bool(start or end or entity)
 
         def keep(fact):
