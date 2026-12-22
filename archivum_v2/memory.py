@@ -312,10 +312,14 @@ class Memory:
                 "(SELECT 1 FROM fact_vectors v WHERE v.fact_id = f.id AND v.model = ?) ORDER BY f.recorded_at LIMIT ?", (model, limit))
             return [dict(row) for row in rows]
 
-    def store_vectors(self, model, pairs):
-        rows = [(fact_id, model, normalized(vector).tobytes()) for fact_id, vector in pairs]
+    def store_vectors(self, model, items):
+        """Store (fact_id, vector, topic) items. A fact that stopped being current, or whose topic
+        changed (a merge) while it was embedded, is skipped and embedded again later."""
+        rows = [(fact_id, model, normalized(vector).tobytes(), fact_id, topic) for fact_id, vector, topic in items]
         with self.connect() as database:
-            database.executemany("INSERT OR REPLACE INTO fact_vectors(fact_id, model, vector) VALUES (?, ?, ?)", rows)
+            database.executemany(
+                "INSERT OR REPLACE INTO fact_vectors(fact_id, model, vector) SELECT ?, ?, ? WHERE EXISTS "
+                f"(SELECT 1 FROM facts f WHERE f.id = ? AND f.topic IS ? AND {CURRENT})", rows)
         self._vector_version = next(self._versions)
 
     def vector_state(self):
@@ -337,10 +341,11 @@ class Memory:
         current: supersession, correction, and deletion relinking a predecessor.
         """
         current = {row[0]: row for row in database.execute(f"SELECT id, text, topic FROM facts f WHERE {CURRENT}")}
-        indexed = dict(database.execute("SELECT fact_id, topic FROM facts_fts").fetchall())
+        rows = database.execute("SELECT rowid, fact_id, topic FROM facts_fts").fetchall()
+        rowids, indexed = {row[1]: row[0] for row in rows}, {row[1]: row[2] for row in rows}
         removed, added = indexed.keys() - current.keys(), current.keys() - indexed.keys()
-        for fact_id in removed:
-            database.execute("DELETE FROM facts_fts WHERE fact_id = ?", (fact_id,))
+        # By rowid: fact_id is UNINDEXED, so deleting by it would scan the whole table each time.
+        database.executemany("DELETE FROM facts_fts WHERE rowid = ?", [(rowids[fact_id],) for fact_id in removed])
         database.executemany("INSERT INTO facts_fts(fact_id, text, topic) VALUES (?, ?, ?)", [tuple(current[fact_id]) for fact_id in added])
         # Any fact entering or leaving the current set changes what its entity's summary should say.
         changed = [indexed[fact_id] for fact_id in removed] + [current[fact_id][2] for fact_id in added]
@@ -439,8 +444,9 @@ class Memory:
             rows = database.execute(f"{FACT_SELECT} WHERE {CURRENT} AND f.topic IS NOT NULL ORDER BY f.recorded_at DESC").fetchall()
         return [self.fact_dict(fact) for fact in rows if entity_key(fact["topic"]) == key]
 
-    def entity(self, key):
-        """An entity with its current facts, newest first; follows merges. None if unknown."""
+    def entity(self, key, with_facts=True):
+        """An entity with its current facts, newest first; follows merges. None if unknown.
+        Without facts, `fact_count` is None and nothing but the entity row is read."""
         key = self.resolve_entity(key)
         if not key:
             return None
@@ -448,14 +454,20 @@ class Memory:
             row = database.execute("SELECT * FROM entities WHERE key = ?", (key,)).fetchone()
         if not row:
             return None
+        if not with_facts:
+            return self._entity_row(row, None)
         facts = self.facts_for_entity(key)
         return dict(self._entity_row(row, len(facts)), facts=facts)
 
     def merge_entity(self, from_key, to_key):
         """Move every fact of one entity to another and send its future facts there too."""
-        from_key, to_key = (from_key or "").strip().lower(), (to_key or "").strip().lower()
+        def normalized_key(key):
+            key = (key or "").strip()
+            return entity_key(normalize_topic(f"{key}:x")) if key.count(":") == 1 else None
+
+        from_key, to_key = normalized_key(from_key), normalized_key(to_key)
         for key in (from_key, to_key):
-            if key == "owner" or key.count(":") != 1:
+            if not key or key == "owner":
                 raise ValueError("entities are merged by kind:name key, and the owner cannot be merged")
         if from_key == to_key:
             raise ValueError("an entity cannot be merged into itself")
@@ -474,7 +486,9 @@ class Memory:
             database.execute("UPDATE facts SET topic = ? || substr(topic, ?) WHERE substr(topic, 1, ?) = ?",
                              (to_key, len(from_key) + 1, len(prefix), prefix))
             # Their indexed topic and embedded text changed: drop them so the sync re-adds them.
-            database.executemany("DELETE FROM facts_fts WHERE fact_id = ?", [(fact_id,) for fact_id in moved])
+            moved_set = set(moved)
+            database.executemany("DELETE FROM facts_fts WHERE rowid = ?",
+                                 [(row[0],) for row in database.execute("SELECT rowid, fact_id FROM facts_fts") if row[1] in moved_set])
             database.executemany("DELETE FROM fact_vectors WHERE fact_id = ?", [(fact_id,) for fact_id in moved])
             target = database.execute("SELECT aliases FROM entities WHERE key = ?", (to_key,)).fetchone()
             aliases = list(dict.fromkeys(json.loads(target[0]) + json.loads(source["aliases"])))
@@ -498,7 +512,7 @@ class Memory:
     def store_summary(self, key, summary, fact_ids):
         with self.connect() as database:
             database.execute("UPDATE entities SET summary = ?, summary_fact_ids = ?, summarized_at = ?, attempts = 0, retry_at = NULL WHERE key = ?",
-                             (summary, json.dumps(fact_ids), timestamp() if summary else None, key))
+                             (redact(summary) if summary else None, json.dumps(fact_ids), timestamp() if summary else None, key))
 
     def summary_failure(self, key):
         """Leave the entity dirty and retry after 1, 2, 4… minutes, up to an hour."""
@@ -564,9 +578,14 @@ class Memory:
 
         self.last_recall_mode = "keyword"
         if not match_expression(query):
+            windowed = bool(start or end)
+            prefix = "owner:" if entity == "owner" else f"{entity}:" if entity and ":" in entity else None
+            where, values = (f" AND substr(f.topic, 1, ?) = ?", [len(prefix), prefix]) if prefix else ("", [])
+            # Without a window (or a bare-name entity) the newest `limit` rows are the answer.
+            bounded = not windowed and (not entity or prefix)
             with self.connect() as database:
-                sql = f"{FACT_SELECT} WHERE {CURRENT} ORDER BY f.recorded_at DESC" + ("" if filtered else " LIMIT ?")
-                rows = database.execute(sql, () if filtered else (limit,)).fetchall()
+                sql = f"{FACT_SELECT} WHERE {CURRENT}{where} ORDER BY f.recorded_at DESC" + (" LIMIT ?" if bounded else "")
+                rows = database.execute(sql, values + ([limit] if bounded else [])).fetchall()
             recent = [dict(self.fact_dict(row), score=0.0) for row in rows]
             return [fact for fact in recent if keep(fact)][:limit]
         depth = FILTERED_CANDIDATES if filtered else CANDIDATES

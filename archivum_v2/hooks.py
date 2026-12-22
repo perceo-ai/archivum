@@ -5,6 +5,8 @@ import re
 import sqlite3
 import subprocess
 import sys
+import threading
+import time
 import uuid
 from pathlib import Path
 
@@ -34,6 +36,9 @@ def extract_line(line, redact_content=True):
     prefix = f"[{occurred}] " if isinstance(occurred, str) else ""
     text = f"{prefix}{message['role']}: {content.strip()}"
     return redact(text) if redact_content else text
+
+# How long the start hook waits for git to name the repository.
+REPO_LOOKUP_SECONDS = 1.0
 
 
 class Spool:
@@ -137,7 +142,7 @@ def repo_name(cwd):
     working directory's own name is not used."""
     def git(*args):
         try:
-            result = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, timeout=1)
+            result = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, timeout=0.5)
         except (OSError, subprocess.SubprocessError):
             return ""
         return result.stdout.strip() if result.returncode == 0 else ""
@@ -162,13 +167,19 @@ def main():
             capture_all(spool, agent, event["session_id"], event["transcript_path"], base_url or None)
         if not base_url or not token:
             raise ValueError("ARCHIVUM_URL and ARCHIVUM_TOKEN are required")
+        if operation == "start":
+            # Look the repository up while queued captures upload; wait at most a second for it.
+            cwd = event.get("cwd") or ""
+            found = []
+            lookup = threading.Thread(target=lambda: found.append(repo_name(cwd)), daemon=True)
+            lookup.start()
+            deadline = time.monotonic() + REPO_LOOKUP_SECONDS
         send_pending(spool, base_url, token)
         if operation == "start":
-            cwd = event.get("cwd") or ""
             params = {"q": Path(cwd).name}
-            repo = repo_name(cwd)
-            if repo:
-                params["repo"] = repo
+            lookup.join(max(0.0, deadline - time.monotonic()))
+            if found and found[0]:
+                params["repo"] = found[0]
             response = httpx.get(f"{base_url}/v1/brief", headers={"Authorization": f"Bearer {token}"}, params=params, timeout=2)
             response.raise_for_status()
             print(response.json()["text"])

@@ -33,8 +33,10 @@ def entity_matches(topic, entity):
 
 def normalize_name(value):
     """A name or repo as entity names are written: `perceo-ai/Archivum.git` → `archivum`."""
-    value = (value or "").strip().lower().removesuffix(".git")
-    return _segment(re.split(r"[/:]", value.rstrip("/"))[-1]) if ":" not in value or "/" in value else _segment(value)
+    value = (value or "").strip().lower().rstrip("/").removesuffix(".git")
+    if "/" in value or "@" in value:  # a path or a remote URL: the repository is the last part
+        value = re.split(r"[/:]", value)[-1]
+    return _segment(value)
 
 
 def words(text):
@@ -93,7 +95,7 @@ class Summarizer:
         summary, used = content.get("summary"), content.get("facts")
         if not isinstance(summary, str) or not summary.strip() or not isinstance(used, list) or not used:
             raise ValueError("summary reply is missing its text or facts")
-        if not all(isinstance(n, int) and 1 <= n <= len(facts) for n in used):
+        if not all(type(n) is int and 1 <= n <= len(facts) for n in used):
             raise ValueError("summary cites facts it was not given")
         words = summary.split()
         text = " ".join(words[:SUMMARY_WORDS]) + ("…" if len(words) > SUMMARY_WORDS else "")

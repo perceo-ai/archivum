@@ -1,4 +1,8 @@
 """Embeddings and rank fusion for hybrid recall."""
+import json
+import time
+from concurrent.futures import ThreadPoolExecutor
+
 import httpx
 import numpy as np
 
@@ -6,18 +10,31 @@ import numpy as np
 class Embedder:
     """Calls an OpenAI-compatible `/embeddings` endpoint on the same base URL as the extractor."""
 
-    def __init__(self, base_url, api_key, model, timeout=1.0):
+    def __init__(self, base_url, api_key, model, timeout=1.0, client=None):
         if not base_url or not model:
             raise ValueError("an embedder needs a base URL and a model")
         self.url = base_url.rstrip("/") + "/embeddings"
         self.api_key, self.model, self.timeout = api_key, model, timeout
+        self.client = client or httpx.Client()
+        self.pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="embed")
 
     def __call__(self, texts, timeout=None):
+        """Vectors for `texts`. `timeout` bounds the whole call, not just each network phase:
+        a reply that trickles in is abandoned (its thread stops at the next chunk)."""
+        limit = self.timeout if timeout is None else timeout
+        return self.pool.submit(self._request, list(texts), limit).result(timeout=limit)
+
+    def _request(self, texts, limit):
+        deadline = time.monotonic() + limit
         headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
-        response = httpx.post(self.url, headers=headers, json={"model": self.model, "input": list(texts)},
-                              timeout=self.timeout if timeout is None else timeout)
-        response.raise_for_status()
-        data = sorted(response.json()["data"], key=lambda item: item["index"])
+        body = bytearray()
+        with self.client.stream("POST", self.url, headers=headers, json={"model": self.model, "input": texts}, timeout=limit) as response:
+            response.raise_for_status()
+            for chunk in response.iter_bytes():
+                body.extend(chunk)
+                if time.monotonic() > deadline:
+                    raise TimeoutError("embedding took longer than its deadline")
+        data = sorted(json.loads(body)["data"], key=lambda item: item["index"])
         if len(data) != len(texts):
             raise ValueError("embedding count does not match input count")
         return [item["embedding"] for item in data]
