@@ -159,14 +159,16 @@ def brief_text(memory, q="", repo=None):
         if fact["id"] not in covered and fact["id"] not in seen and len(facts) < BRIEF_FACTS:
             seen.add(fact["id"])
             facts.append(f"- {fact['text']} (source {fact['source_id']}, occurred {fact['occurred_at'] or 'unknown'})")
-    # The entity summary takes whatever room the owner profile and the facts leave.
+    # The entity summary gets the room the owner profile leaves; facts fill the rest.
     fixed = sum(len(part) + 2 for part in parts) + sum(len(line) + 1 for line in facts) + len("## Facts\n")
     if entity and entity["summary"]:
         index = 1
         room = BRIEF_CHARS - fixed + len("{summary}")
-        if room < 200:  # keep a useful summary; drop facts from the end instead
-            while facts and room < 600:
-                room += len(facts.pop()) + 1
+        # The summary leads the brief: drop facts from the end until it fits whole when it can,
+        # else keep at least 600 characters of it.
+        wanted = len(entity["summary"]) if len(entity["summary"]) <= room + sum(len(line) + 1 for line in facts) else 600
+        while facts and room < wanted:
+            room += len(facts.pop()) + 1
         parts[index] = parts[index].replace("{summary}", clip(entity["summary"], max(room, 0)))
     if facts:
         parts.append("## Facts\n" + "\n".join(facts))

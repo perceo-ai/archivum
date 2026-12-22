@@ -160,3 +160,13 @@ def test_embedder_enforces_a_total_deadline():
     with pytest.raises(TimeoutError):
         embedder(["x"])
     assert time.monotonic() - started < 1.3
+
+
+def test_brief_drops_facts_before_cutting_the_summary(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    store(memory, "a", *[{"text": f"Archivum detail {n} " + "x" * 380, "topic": f"project:archivum:d{n}"} for n in range(12)])
+    summary = " ".join(["word"] * 180)  # the longest summary a model may write
+    memory.store_summary("project:archivum", summary, [])
+    text = brief_text(memory, repo="archivum")
+    assert summary in text and len(text) <= 4000
+    assert "Archivum detail" in text  # facts still fill what is left
