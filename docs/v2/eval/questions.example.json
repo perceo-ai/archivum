@@ -1,0 +1,4 @@
+[
+ {"question": "how does the garden app get deployed", "expected": ["<fact id>"]},
+ {"question": "what did I book for the January trip", "expected": ["<fact id>"], "since": "2027-01-01", "until": "2027-01-31"}
+]
