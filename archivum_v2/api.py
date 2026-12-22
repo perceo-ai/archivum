@@ -175,7 +175,7 @@ def create_app(memory, extractor, worker=True, public_url=None):
             raise HTTPException(status_code=400, detail=str(error)) from error
 
     @app.get("/v1/brief", dependencies=[Depends(authenticate)])
-    def brief(q: str = ""):
+    def brief(q: str = "", repo: str = ""):
         return {"text": brief_text(memory, q)}
 
     if remote:

@@ -1,7 +1,9 @@
 import hashlib
 import json
 import os
+import re
 import sqlite3
+import subprocess
 import sys
 import uuid
 from pathlib import Path
@@ -129,6 +131,24 @@ def capture_all(spool, agent, session_id, path, destination=None):
         pass
 
 
+def repo_name(cwd):
+    """The project a session is in: the origin repository's name, else the git top-level
+    directory's name, else None. Worktrees often live in generated directories, so the
+    working directory's own name is not used."""
+    def git(*args):
+        try:
+            result = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, timeout=1)
+        except (OSError, subprocess.SubprocessError):
+            return ""
+        return result.stdout.strip() if result.returncode == 0 else ""
+
+    if not cwd or not Path(cwd).is_dir():
+        return None
+    name = re.split(r"[/:]", git("remote", "get-url", "origin").rstrip("/"))[-1] or Path(git("rev-parse", "--show-toplevel")).name
+    name = name.removesuffix(".git").lower()
+    return name or None
+
+
 def main():
     operation, agent = sys.argv[1:3]
     event = json.load(sys.stdin)
@@ -144,8 +164,12 @@ def main():
             raise ValueError("ARCHIVUM_URL and ARCHIVUM_TOKEN are required")
         send_pending(spool, base_url, token)
         if operation == "start":
-            query = Path(event.get("cwd") or "").name
-            response = httpx.get(f"{base_url}/v1/brief", headers={"Authorization": f"Bearer {token}"}, params={"q": query}, timeout=2)
+            cwd = event.get("cwd") or ""
+            params = {"q": Path(cwd).name}
+            repo = repo_name(cwd)
+            if repo:
+                params["repo"] = repo
+            response = httpx.get(f"{base_url}/v1/brief", headers={"Authorization": f"Bearer {token}"}, params=params, timeout=2)
             response.raise_for_status()
             print(response.json()["text"])
         else:

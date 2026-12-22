@@ -108,3 +108,31 @@ def test_pending_limit_is_applied_in_query(tmp_path):
         spool.capture("claude", "session", transcript)
     assert len(spool.pending()) == 7
     assert [item["text"] for item in spool.pending(limit=5)] == [item["text"] for item in spool.pending()[:5]]
+
+
+def test_repo_name_prefers_origin_then_toplevel_then_none(tmp_path):
+    import subprocess
+    from archivum_v2.hooks import repo_name
+
+    def git(cwd, *args):
+        subprocess.run(["git", "-C", str(cwd), *args], check=True, capture_output=True)
+
+    repo = tmp_path / "checkout"
+    repo.mkdir()
+    git(repo, "init", "-q")
+    git(repo, "remote", "add", "origin", "git@github.com:perceo-ai/Archivum.git")
+    git(repo, "-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "init")
+    assert repo_name(str(repo)) == "archivum"
+    worktree = tmp_path / "postmarketos"
+    git(repo, "worktree", "add", "-q", str(worktree))
+    assert repo_name(str(worktree / ".")) == "archivum"
+    git(repo, "remote", "set-url", "origin", "https://github.com/x/Y.git")
+    assert repo_name(str(repo)) == "y"
+    plain = tmp_path / "garden"
+    plain.mkdir()
+    git(plain, "init", "-q")
+    assert repo_name(str(plain)) == "garden"
+    assert repo_name(str(tmp_path / "missing")) is None
+    loose = tmp_path / "loose"
+    loose.mkdir()
+    assert repo_name(str(loose)) is None
