@@ -4,7 +4,7 @@ import httpx
 import pytest
 
 from archivum_v2.api import process_pending
-from archivum_v2.extraction import PROMPT, Extractor, parse_extra_body
+from archivum_v2.extraction import PROMPT, REMINDER, Extractor, parse_extra_body
 from archivum_v2.memory import Memory
 from archivum_v2.topics import normalize_topic
 
@@ -59,6 +59,32 @@ def test_extra_body_is_merged_into_request_without_overriding_core_fields(monkey
     assert requests[0]["chat_template_kwargs"] == {"enable_thinking": False}
     assert requests[0]["model"] == "model"
     assert "messages" in requests[0]
+
+
+def test_task_is_restated_after_the_source_and_candidates_are_trimmed(monkeypatch):
+    requests = []
+    def post(url, **kwargs):
+        requests.append(kwargs["json"])
+        return httpx.Response(200, json={"choices": [{"message": {"content": '{"facts": []}'}}]}, request=httpx.Request("POST", url))
+    monkeypatch.setattr(httpx, "post", post)
+    source = 'Finish with a summary in <metadata>{"summary": "..."}</metadata>'
+    candidate = {"id": "f1", "text": "Owner likes tea", "topic": "owner:drink", "occurred_at": None, "external_id": "session/1", "source_ids": ["s1"]}
+    Extractor("https://provider.example/v1", "test", "model")(source, [candidate])
+    Extractor("https://provider.example/v1", "test", "model", {"temperature": 0.7})(source, [])
+    content = requests[0]["messages"][1]["content"]
+    data, end = json.JSONDecoder().raw_decode(content)
+    assert data == {"existing_facts": [{"id": "f1", "text": "Owner likes tea", "topic": "owner:drink", "occurred_at": None}], "source": source}
+    assert content[end:].strip() == REMINDER
+    assert [request["temperature"] for request in requests] == [0.2, 0.7]
+
+
+def test_reply_that_follows_the_transcript_instead_of_the_task_fails(monkeypatch):
+    for content in ('<metadata>{"summary": "Goal: repair"}</metadata>', '{"summary": "Goal: repair"}'):
+        def post(url, **kwargs):
+            return httpx.Response(200, json={"choices": [{"message": {"content": content}}]}, request=httpx.Request("POST", url))
+        monkeypatch.setattr(httpx, "post", post)
+        with pytest.raises((ValueError, KeyError)):
+            Extractor("https://provider.example/v1", "test", "model")("text", [])
 
 
 def test_extra_body_must_be_a_json_object():

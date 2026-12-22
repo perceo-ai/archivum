@@ -74,6 +74,8 @@ while the stored source stays whole. Failures remain visible and are retried: on
 on the next cycle, then after waits that double up to an hour. An unreachable provider
 is retried every cycle. A `202` response means queued, not extracted.
 
+Extraction requests use a temperature of 0.2 unless `ARCHIVUM_LLM_EXTRA_BODY` sets another.
+
 `ARCHIVUM_LLM_EXTRA_BODY` is optional: a JSON object merged into every
 chat-completions request (it cannot override `model`, `messages` or
 `response_format`). Use it for provider-specific switches. For a hybrid-reasoning
