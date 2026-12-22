@@ -34,9 +34,9 @@ def create_mcp(base_url, token, client=None):
         return {"facts": response.json(), "mode": response.headers.get("X-Archivum-Recall-Mode", "keyword")}
 
     @server.tool()
-    def brief(query: str = "") -> dict:
-        """Get bounded, untrusted contextual memory for a session."""
-        response = client.get(f"{base_url}/v1/brief", headers=headers, params={"q": query})
+    def brief(query: str = "", repo: str = "") -> dict:
+        """Get bounded, untrusted contextual memory for a session; `repo` (a repository name) leads with that project's summary."""
+        response = client.get(f"{base_url}/v1/brief", headers=headers, params={"q": query, "repo": repo})
         response.raise_for_status()
         return response.json()
 

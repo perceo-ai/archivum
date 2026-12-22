@@ -97,6 +97,44 @@ lowercased and trimmed, spaces become hyphens, and common aliases (`user:` to
 malformed topic such as `general` or `infrastructure` is stored as null; the fact
 itself is kept.
 
+### Recall, entities and summaries
+
+Recall ranks current facts with SQLite full-text search (BM25 over each fact's
+text and topic; a fact matches when any query word does). Set
+`ARCHIVUM_EMBED_MODEL` to an embedding model served at the same
+`ARCHIVUM_LLM_BASE_URL` (`POST /embeddings`, OpenAI-compatible) to add semantic
+search: the worker embeds facts after extraction, and recall fuses the keyword
+ranking, the embedding ranking and the facts of any entity the query names
+with reciprocal rank fusion (k = 60). If the embedding endpoint does not answer a
+query within a second, recall uses keyword ranking alone and says so: `GET
+/v1/facts` returns header `X-Archivum-Recall-Mode: hybrid` or `keyword`, and the
+MCP `recall` result has a `mode` field. Unset, recall is keyword-only. Changing
+the model re-embeds every fact.
+
+`GET /v1/facts` and the MCP `recall` tools also take `since` and `until` (ISO
+dates; facts whose event date falls in the window, undated facts excluded),
+`entity` (a key such as `project:archivum`, a name or an alias) and `mode`
+(`auto`, `keyword` or `hybrid`).
+
+Each topic's first two parts name an **entity** (`project:archivum`, or `owner`
+for every `owner:` topic). `GET /v1/entities` lists them with fact counts and
+summaries; `GET /v1/entities/{key}` adds their current facts. The owner can merge
+a duplicate (`POST /v1/entities/{key}/merge` with `{"into": "<key>"}`): all its
+facts move to the target, and facts extracted later under the old key land there
+too. `POST /v1/entities/{key}/aliases` with `{"alias": "..."}` adds a name, such
+as a repository name, that resolves to the entity.
+
+After extraction and embedding, the worker rewrites the summary of up to five
+changed entities per cycle, largest first, with the extraction model: at most 180
+words from the entity's newest 300 current facts, citing the facts it used. A
+reply citing facts it was not given is rejected and retried with backoff.
+Summaries are derived and untrusted, like the facts.
+
+The brief (`GET /v1/brief?q=...&repo=...`, at most 4,000 characters) leads with
+the summary of the entity matching `repo` (the hooks send the git origin's
+repository name), else `q`; then the owner profile (the `owner` summary, at most
+600 characters); then up to 10 matching facts that those summaries do not cover.
+
 ### Importing existing assistant memories
 
 `scripts/import_memories.py` submits Claude Code auto-memory files
@@ -180,8 +218,9 @@ not proof that a fact was extracted.
 Run `uv run python -m archivum_v2.mcp_server` as a **stdio** MCP server with
 `ARCHIVUM_URL` and `ARCHIVUM_TOKEN` set in its environment. Configure the client
 to launch the v2 environment's Python with arguments `-m archivum_v2.mcp_server`.
-The tools are `retain`, `recall`, `brief` and `correct`; `correct` requires an
-owner token and returns an authorization error with an agent token.
+The tools are `retain`, `recall`, `brief` and `correct` (see
+[Recall, entities and summaries](#recall-entities-and-summaries) for their
+options); `correct` requires an owner token and returns an authorization error with an agent token.
 
 ### Remote MCP with OAuth (for Instinct and other hosted agents)
 

@@ -438,6 +438,8 @@ class Memory:
             return None
         with self.connect() as database:
             row = database.execute("SELECT * FROM entities WHERE key = ?", (key,)).fetchone()
+            if not row:
+                return None
             rows = database.execute(f"{FACT_SELECT} WHERE {CURRENT} AND f.topic IS NOT NULL ORDER BY f.recorded_at DESC").fetchall()
         facts = [self.fact_dict(fact) for fact in rows if entity_key(fact["topic"]) == key]
         return dict(self._entity_row(row, len(facts)), facts=facts)
@@ -474,6 +476,31 @@ class Memory:
             self._vector_version += 1
             self._sync_index(database)
         return to_key
+
+    def claim_dirty_entities(self, limit):
+        """Due dirty entities, most facts first, marked clean so later changes mark them dirty again."""
+        now = timestamp()
+        with self.connect() as database:
+            database.execute("BEGIN IMMEDIATE")
+            counts = self._fact_counts(database)
+            rows = database.execute("SELECT * FROM entities WHERE dirty = 1 AND (retry_at IS NULL OR retry_at <= ?)", (now,)).fetchall()
+            chosen = sorted(rows, key=lambda row: (-counts.get(row["key"], 0), row["key"]))[:limit]
+            database.executemany("UPDATE entities SET dirty = 0 WHERE key = ?", [(row["key"],) for row in chosen])
+        return [self._entity_row(row, counts.get(row["key"], 0)) for row in chosen]
+
+    def store_summary(self, key, summary, fact_ids):
+        with self.connect() as database:
+            database.execute("UPDATE entities SET summary = ?, summary_fact_ids = ?, summarized_at = ?, attempts = 0, retry_at = NULL WHERE key = ?",
+                             (summary, json.dumps(fact_ids), timestamp() if summary else None, key))
+
+    def summary_failure(self, key):
+        """Leave the entity dirty and retry after 1, 2, 4… minutes, up to an hour."""
+        with self.connect() as database:
+            attempts = database.execute("UPDATE entities SET attempts = attempts + 1, dirty = 1 WHERE key = ? RETURNING attempts", (key,)).fetchone()
+            if attempts:
+                delay = min(60 * 2 ** (attempts[0] - 1), MAX_RETRY_SECONDS)
+                database.execute("UPDATE entities SET retry_at = ? WHERE key = ?",
+                                 ((datetime.now(timezone.utc) + timedelta(seconds=delay)).isoformat(), key))
 
     def add_alias(self, key, alias):
         alias = normalize_name(alias)
