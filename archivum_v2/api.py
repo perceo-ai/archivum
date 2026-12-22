@@ -1,4 +1,5 @@
 import asyncio
+import itertools
 import logging
 import os
 from contextlib import asynccontextmanager, suppress
@@ -25,6 +26,8 @@ BRIEF_FACTS = 10
 SUMMARIES_PER_CYCLE = 5
 # Embedding a batch of new facts is background work, so it may wait far longer than a query.
 EMBED_BATCH_TIMEOUT = 60.0
+# Per worker cycle, so a backfill of thousands of facts never holds up extraction for long.
+EMBED_BATCHES_PER_CYCLE = 8
 log = logging.getLogger("archivum")
 
 
@@ -82,9 +85,12 @@ def process_pending(memory, extractor):
                            back_off=not isinstance(error, httpx.ConnectError))
 
 
-def embed_pending(memory, embedder, batch=32):
+def embed_pending(memory, embedder, batch=32, max_batches=None):
     """Store vectors for current facts that have none for the embedder's model."""
-    while pending := memory.facts_without_vectors(embedder.model, batch):
+    for _ in itertools.count() if max_batches is None else range(max_batches):
+        pending = memory.facts_without_vectors(embedder.model, batch)
+        if not pending:
+            return
         vectors = embedder([f"{fact['topic'] or ''} {fact['text']}".strip() for fact in pending], timeout=EMBED_BATCH_TIMEOUT)
         memory.store_vectors(embedder.model, zip([fact["id"] for fact in pending], vectors))
 
@@ -92,11 +98,11 @@ def embed_pending(memory, embedder, batch=32):
 def summarize_dirty(memory, summarizer, limit=SUMMARIES_PER_CYCLE):
     """Rewrite the summaries of up to `limit` changed entities, largest first."""
     for entity in memory.claim_dirty_entities(limit):
-        facts = memory.entity(entity["key"])["facts"] if entity["fact_count"] else []
-        if not facts:
-            memory.store_summary(entity["key"], None, [])
-            continue
         try:
+            facts = memory.facts_for_entity(entity["key"])
+            if not facts:
+                memory.store_summary(entity["key"], None, [])
+                continue
             result = summarizer(entity, facts)
             given = {fact["id"] for fact in facts}
             if not result["fact_ids"] or not set(result["fact_ids"]) <= given:
@@ -108,15 +114,20 @@ def summarize_dirty(memory, summarizer, limit=SUMMARIES_PER_CYCLE):
 
 
 def worker_cycle(memory, extractor, summarizer=None):
-    """Extraction first, so new sources never wait behind embeddings or summaries."""
-    process_pending(memory, extractor)
-    if memory.embedder:
-        try:
-            embed_pending(memory, memory.embedder)
-        except Exception as error:  # retried next cycle; recall stays keyword for unembedded facts
-            log.warning("embedding failed: %s", type(error).__name__)
+    """Extraction first, so new sources never wait behind embeddings or summaries.
+
+    Never raises: the worker loop must outlive any one failing step, or extraction stops.
+    """
+    steps = [("extraction", lambda: process_pending(memory, extractor))]
+    if memory.embedder:  # failures are retried next cycle; recall stays keyword for unembedded facts
+        steps.append(("embedding", lambda: embed_pending(memory, memory.embedder, max_batches=EMBED_BATCHES_PER_CYCLE)))
     if summarizer:
-        summarize_dirty(memory, summarizer)
+        steps.append(("summaries", lambda: summarize_dirty(memory, summarizer)))
+    for name, step in steps:
+        try:
+            step()
+        except Exception:
+            log.exception("worker step %s failed", name)
 
 
 def clip(text, limit):
@@ -173,7 +184,10 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None)
     async def lifespan(app):
         async def run():
             while True:
-                await asyncio.to_thread(worker_cycle, memory, extractor, summarizer)
+                try:
+                    await asyncio.to_thread(worker_cycle, memory, extractor, summarizer)
+                except Exception:  # worker_cycle catches its own; this guards against anything else
+                    log.exception("worker cycle failed")
                 await asyncio.sleep(30)
         task = asyncio.create_task(run()) if worker else None
         if remote:

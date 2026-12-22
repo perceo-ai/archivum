@@ -46,25 +46,26 @@ class VectorIndex:
     """In-memory matrix of the current facts' vectors for one model, searched by dot product."""
 
     def __init__(self):
-        self.key, self.ids, self.matrix = None, [], np.zeros((0, 0), dtype="<f4")
+        # (key, ids, matrix), replaced as one value so concurrent searches never see a mix.
+        self.state = (None, [], np.zeros((0, 0), dtype="<f4"))
 
     def load(self, memory):
         key = memory.vector_state()
-        if key == self.key:
+        if key == self.state[0]:
             return self
         rows = memory.vectors_for(key[-1])
-        self.ids = [fact_id for fact_id, _ in rows]
-        self.matrix = np.vstack([np.frombuffer(blob, dtype="<f4") for _, blob in rows]) if rows else np.zeros((0, 0), dtype="<f4")
-        self.key = key
+        matrix = np.vstack([np.frombuffer(blob, dtype="<f4") for _, blob in rows]) if rows else np.zeros((0, 0), dtype="<f4")
+        self.state = (key, [fact_id for fact_id, _ in rows], matrix)
         return self
 
     def search(self, vector, limit=50):
         """Ids of facts with positive similarity to `vector`, most similar first."""
-        if not self.ids:
+        _, ids, matrix = self.state
+        if not ids:
             return []
         query = normalized(vector)
-        if query.shape[0] != self.matrix.shape[1]:
+        if query.shape[0] != matrix.shape[1]:
             return []
-        similarity = self.matrix @ query
+        similarity = matrix @ query
         order = np.argsort(-similarity, kind="stable")[:limit]
-        return [self.ids[i] for i in order if similarity[i] > 0]
+        return [ids[i] for i in order if similarity[i] > 0]

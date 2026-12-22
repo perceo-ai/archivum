@@ -4,6 +4,7 @@ import os
 import re
 import secrets
 import sqlite3
+import itertools
 import threading
 import uuid
 from contextlib import contextmanager
@@ -64,6 +65,7 @@ class Memory:
     def __init__(self, path):
         self.path = Path(path)
         self.embedder, self.vectors = None, VectorIndex()
+        self._versions = itertools.count(1)  # next() is atomic, unlike += from several threads
         self._vector_version = 0
         self._local = threading.local()
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -314,7 +316,7 @@ class Memory:
         rows = [(fact_id, model, normalized(vector).tobytes()) for fact_id, vector in pairs]
         with self.connect() as database:
             database.executemany("INSERT OR REPLACE INTO fact_vectors(fact_id, model, vector) VALUES (?, ?, ?)", rows)
-        self._vector_version += 1
+        self._vector_version = next(self._versions)
 
     def vector_state(self):
         """Changes whenever the stored vectors for the embedder's model change."""
@@ -346,7 +348,7 @@ class Memory:
         database.executemany("UPDATE entities SET dirty = 1 WHERE key = ?", [(key,) for key in keys])
         stale = database.execute(f"DELETE FROM fact_vectors WHERE fact_id NOT IN (SELECT id FROM facts f WHERE {CURRENT})").rowcount
         if stale:
-            self._vector_version += 1
+            self._vector_version = next(self._versions)
 
     def keyword_ranked(self, query, limit=50):
         """Ids of current facts matching any word of the query, best BM25 first."""
@@ -431,6 +433,12 @@ class Memory:
         # A repo name most likely means the project; otherwise the entity with the most facts.
         return min(matches, key=lambda key: (not key.startswith("project:"), -counts.get(key, 0), key))
 
+    def facts_for_entity(self, key):
+        """Current facts whose topic belongs to exactly this key, newest first."""
+        with self.connect() as database:
+            rows = database.execute(f"{FACT_SELECT} WHERE {CURRENT} AND f.topic IS NOT NULL ORDER BY f.recorded_at DESC").fetchall()
+        return [self.fact_dict(fact) for fact in rows if entity_key(fact["topic"]) == key]
+
     def entity(self, key):
         """An entity with its current facts, newest first; follows merges. None if unknown."""
         key = self.resolve_entity(key)
@@ -438,10 +446,9 @@ class Memory:
             return None
         with self.connect() as database:
             row = database.execute("SELECT * FROM entities WHERE key = ?", (key,)).fetchone()
-            if not row:
-                return None
-            rows = database.execute(f"{FACT_SELECT} WHERE {CURRENT} AND f.topic IS NOT NULL ORDER BY f.recorded_at DESC").fetchall()
-        facts = [self.fact_dict(fact) for fact in rows if entity_key(fact["topic"]) == key]
+        if not row:
+            return None
+        facts = self.facts_for_entity(key)
         return dict(self._entity_row(row, len(facts)), facts=facts)
 
     def merge_entity(self, from_key, to_key):
@@ -473,7 +480,7 @@ class Memory:
             aliases = list(dict.fromkeys(json.loads(target[0]) + json.loads(source["aliases"])))
             database.execute("UPDATE entities SET aliases = ?, dirty = 1 WHERE key = ?", (json.dumps(aliases), to_key))
             database.execute("DELETE FROM entities WHERE key = ?", (from_key,))
-            self._vector_version += 1
+            self._vector_version = next(self._versions)
             self._sync_index(database)
         return to_key
 

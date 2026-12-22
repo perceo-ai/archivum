@@ -8,13 +8,19 @@ from .extraction import parse_json_object
 from .topics import _segment
 
 
+KEY = re.compile(r"[a-z]+:[a-z0-9.\-]+")
+
+
 def entity_key(topic):
+    """The entity a topic belongs to, or None. Topics stored before normalization (upper case,
+    slashes) belong to no entity, so every key can be looked up again exactly."""
     if not topic:
         return None
     parts = topic.split(":")
     if parts[0] == "owner":
         return "owner"
-    return ":".join(parts[:2]) if len(parts) >= 3 else None
+    key = ":".join(parts[:2]) if len(parts) >= 3 else None
+    return key if key and KEY.fullmatch(key) else None
 
 
 def entity_matches(topic, entity):

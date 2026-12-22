@@ -18,9 +18,10 @@ MAX_LENGTH = 120
 
 
 def _segment(value):
-    value = re.sub(r"[\s_]+", "-", value.strip().lower())
-    value = re.sub(r"[^a-z0-9.\-/]", "", value)
-    return re.sub(r"-{2,}", "-", value).strip("-./")
+    # A slash would make the entity key unusable in a URL path, so it becomes a hyphen too.
+    value = re.sub(r"[\s_/]+", "-", value.strip().lower())
+    value = re.sub(r"[^a-z0-9.\-]", "", value)
+    return re.sub(r"-{2,}", "-", value).strip("-.")
 
 
 def normalize_topic(topic):
