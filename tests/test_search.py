@@ -1,6 +1,15 @@
-import pytest
+import asyncio
+import json
+import re
 
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from archivum_v2.api import create_app, embed_pending, worker_cycle
+from archivum_v2.mcp_server import create_mcp
 from archivum_v2.memory import Memory
+from archivum_v2.search import rrf
 
 
 def facts(memory, *items):
@@ -67,3 +76,137 @@ def test_index_is_rebuilt_for_existing_databases(tmp_path):
     with memory.connect() as database:
         database.execute("DROP TABLE facts_fts")
     assert texts(Memory(path).recall("tea")) == ["The owner likes tea"]
+
+
+# Hybrid recall. The fake embedder maps words to concept axes, so paraphrases share a vector.
+CONCEPTS = {"flight": 0, "flights": 0, "plane": 0, "airplane": 0, "fly": 0, "trip": 0,
+            "tokyo": 1, "japan": 1, "coffee": 2, "espresso": 2, "deploy": 3, "deploys": 3, "ship": 3, "release": 3}
+
+
+class FakeEmbedder:
+    model = "fake-embed"
+
+    def __init__(self, fail=False):
+        self.fail, self.calls = fail, []
+
+    def __call__(self, texts, timeout=None):
+        self.calls.append((list(texts), timeout))
+        if self.fail:
+            raise httpx.ConnectError("embedding endpoint down")
+        vectors = []
+        for text in texts:
+            vector = [0.0] * 4
+            for word in re.findall(r"\w+", text.lower()):
+                if word in CONCEPTS:
+                    vector[CONCEPTS[word]] += 1.0
+            vectors.append(vector)
+        return vectors
+
+
+def embedded(tmp_path, *items, embedder=None):
+    memory = Memory(tmp_path / "brain.sqlite")
+    memory.attach_embedder(embedder or FakeEmbedder())
+    ids = facts(memory, *items) if items else []
+    embed_pending(memory, memory.embedder)
+    return memory, ids
+
+
+def test_rrf_orders_by_combined_rank():
+    fused = rrf([["a", "b", "c"], ["c", "a", "d"]])
+    assert [key for key, _ in fused] == ["a", "c", "b", "d"]
+    assert fused[0][1] == pytest.approx(1 / 61 + 1 / 62)
+    assert fused[3][1] == pytest.approx(1 / 63)
+
+
+def test_hybrid_recall_finds_a_paraphrase_keyword_misses(tmp_path):
+    memory, _ = embedded(tmp_path,
+                         ("Booked JL1 to Tokyo for January", "owner:travel-tokyo", "2027-01-10"),
+                         ("The owner drinks espresso daily", "owner:drink", None))
+    assert memory.keyword_ranked("airplane japan") == []
+    results = memory.recall("airplane japan")
+    assert texts(results)[0] == "Booked JL1 to Tokyo for January"
+    assert "The owner drinks espresso daily" not in texts(results)
+    assert memory.last_recall_mode == "hybrid"
+    assert memory.recall("airplane japan", mode="keyword") == [] and memory.last_recall_mode == "keyword"
+
+
+def test_unreachable_embedder_falls_back_to_keyword_and_says_so(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    facts(memory, ("The owner drinks espresso daily", "owner:drink", None))
+    down = FakeEmbedder(fail=True)
+    memory.attach_embedder(down)
+    assert texts(memory.recall("espresso")) == ["The owner drinks espresso daily"]
+    assert memory.last_recall_mode == "keyword"
+    assert down.calls[-1][1] == 1.0  # the query embedding waits at most a second
+    token = memory.issue_client("owner", "owner")["token"]
+    with TestClient(create_app(memory, lambda text, candidates: [], worker=False)) as client:
+        response = client.get("/v1/facts", params={"q": "espresso"}, headers={"Authorization": f"Bearer {token}"})
+        assert isinstance(response.json(), list)
+        assert response.headers["X-Archivum-Recall-Mode"] == "keyword"
+
+
+def test_superseded_fact_drops_out_of_vector_results(tmp_path):
+    memory, (tokyo,) = embedded(tmp_path, ("Flight to Tokyo booked", "owner:next-trip", "2026-12-01"))
+    later = memory.capture("test", "later", "changed plans")
+    memory.apply(later, [{"text": "Booked a plane to Japan, Osaka this time", "topic": "owner:next-trip",
+                          "occurred_at": "2026-12-05", "supersedes": tokyo}])
+    embed_pending(memory, memory.embedder)
+    results = memory.recall("airplane japan")
+    assert "Flight to Tokyo booked" not in texts(results)
+    assert texts(results) == ["Booked a plane to Japan, Osaka this time"]
+    assert memory.last_recall_mode == "hybrid"
+    assert tokyo not in memory.vectors.search([0.0, 1.0, 0.0, 0.0])
+
+
+def test_worker_embeds_new_facts_after_extraction(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    embedder = FakeEmbedder()
+    memory.attach_embedder(embedder)
+    memory.capture("test", "trip", "I fly to Tokyo")
+    worker_cycle(memory, lambda text, candidates: [{"text": "Owner flies to Tokyo", "topic": "owner:trip"}])
+    assert memory.facts_without_vectors(embedder.model, 10) == []
+    assert any("owner:trip Owner flies to Tokyo" in batch for batch, _ in embedder.calls)
+    assert texts(memory.recall("airplane japan")) == ["Owner flies to Tokyo"]
+
+
+def test_named_entity_boosts_but_does_not_filter(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    facts(memory,
+          ("Deploys of Archivum run rsync to this VM", "machine:perceo-control:deploy", None),
+          ("The repo uses SQLite with FTS5", "project:archivum:storage", None),
+          ("The owner likes coffee", "owner:drink", None),
+          ("Hexera deploys with Docker", "project:hexera:deploy", None))
+    results = texts(memory.recall("how is archivum deployed"))
+    assert "Deploys of Archivum run rsync to this VM" in results
+    assert results.index("The repo uses SQLite with FTS5") < results.index("Hexera deploys with Docker")
+    assert "The owner likes coffee" not in results
+
+
+def test_explicit_entity_filters(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    facts(memory,
+          ("Deploys of Archivum run rsync to this VM", "machine:perceo-control:deploy", None),
+          ("Archivum deploys nightly backups", "project:archivum:backup", None),
+          ("Hexera deploys with Docker", "project:hexera:deploy", None))
+    assert texts(memory.recall("deploys", entity="project:archivum")) == ["Archivum deploys nightly backups"]
+    assert texts(memory.recall("", entity="machine:perceo-control")) == ["Deploys of Archivum run rsync to this VM"]
+    assert memory.recall("deploys", entity="project:nothing") == []
+
+
+def test_mcp_recall_passes_window_and_reports_mode(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    facts(memory,
+          ("Flight to Tokyo booked", "owner:travel-tokyo", "2027-01-10"),
+          ("Flight to Paris booked", "owner:travel-paris", "2026-06-01"))
+    token = memory.issue_client("owner", "owner")["token"]
+    with TestClient(create_app(memory, lambda text, candidates: [], worker=False)) as client:
+        server = create_mcp("http://testserver", token, client)
+
+        async def recall(arguments):
+            return json.loads((await server.call_tool("recall", arguments))[0].text)
+
+        result = asyncio.run(recall({"query": "flight", "since": "2026-12-01", "mode": "keyword"}))
+        assert [fact["text"] for fact in result["facts"]] == ["Flight to Tokyo booked"]
+        assert result["mode"] == "keyword"
+        result = asyncio.run(recall({"query": "flight", "until": "2026-12-01"}))
+        assert [fact["text"] for fact in result["facts"]] == ["Flight to Paris booked"]

@@ -3,16 +3,25 @@ import os
 import re
 import secrets
 import sqlite3
+import threading
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from .entities import entity_key, entity_matches, named_in
 from .redaction import redact
+from .search import VectorIndex, normalized, rrf
 from .topics import normalize_topic
 
 
 MAX_RETRY_SECONDS = 3600
+# Candidates taken from each ranking before fusion; a window or entity filter looks deeper.
+CANDIDATES = 50
+FILTERED_CANDIDATES = 500
+QUERY_EMBED_TIMEOUT = 1.0
+RECALL_MODES = {"auto", "keyword", "hybrid"}
+FTS_SCHEMA = "CREATE VIRTUAL TABLE facts_fts USING fts5(fact_id UNINDEXED, text, topic, tokenize='porter unicode61')"
 
 
 class SourceConflict(ValueError):
@@ -51,10 +60,11 @@ def match_expression(query):
 
 
 class Memory:
-    last_recall_mode = "keyword"
-
     def __init__(self, path):
         self.path = Path(path)
+        self.embedder, self.vectors = None, VectorIndex()
+        self._vector_version = 0
+        self._local = threading.local()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.connect() as database:
             database.executescript("""
@@ -89,7 +99,13 @@ class Memory:
                 if name not in source_columns:
                     database.execute(f"ALTER TABLE sources ADD COLUMN {name} {kind}")
             database.execute("INSERT OR IGNORE INTO fact_sources SELECT id, source_id FROM facts")
-            database.execute("CREATE VIRTUAL TABLE IF NOT EXISTS facts_fts USING fts5(fact_id UNINDEXED, text, topic)")
+            database.execute("CREATE TABLE IF NOT EXISTS fact_vectors (fact_id TEXT PRIMARY KEY, model TEXT NOT NULL, vector BLOB NOT NULL)")
+            existing = database.execute("SELECT sql FROM sqlite_master WHERE name = 'facts_fts'").fetchone()
+            if existing and existing[0] != FTS_SCHEMA:
+                database.execute("DROP TABLE facts_fts")  # an older tokenizer; rebuilt below
+                existing = None
+            if not existing:
+                database.execute(FTS_SCHEMA)
             self._sync_index(database)
         self.path.chmod(0o600)
 
@@ -264,8 +280,45 @@ class Memory:
         fact["source_ids"] = (fact["source_ids"] or "").split(",") if fact["source_ids"] else []
         return fact
 
-    @staticmethod
-    def _sync_index(database):
+    @property
+    def last_recall_mode(self):
+        """`hybrid` or `keyword`: how this thread's last recall ranked its results."""
+        return getattr(self._local, "mode", "keyword")
+
+    @last_recall_mode.setter
+    def last_recall_mode(self, value):
+        self._local.mode = value
+
+    def attach_embedder(self, embedder):
+        """Enable hybrid recall; `embedder.model` names the vectors it produces."""
+        self.embedder = embedder
+
+    def facts_without_vectors(self, model, limit):
+        with self.connect() as database:
+            rows = database.execute(
+                f"SELECT id, text, topic FROM facts f WHERE {CURRENT} AND NOT EXISTS "
+                "(SELECT 1 FROM fact_vectors v WHERE v.fact_id = f.id AND v.model = ?) ORDER BY f.recorded_at LIMIT ?", (model, limit))
+            return [dict(row) for row in rows]
+
+    def store_vectors(self, model, pairs):
+        rows = [(fact_id, model, normalized(vector).tobytes()) for fact_id, vector in pairs]
+        with self.connect() as database:
+            database.executemany("INSERT OR REPLACE INTO fact_vectors(fact_id, model, vector) VALUES (?, ?, ?)", rows)
+        self._vector_version += 1
+
+    def vector_state(self):
+        """Changes whenever the stored vectors for the embedder's model change."""
+        model = self.embedder.model if self.embedder else None
+        with self.connect() as database:
+            count, top = database.execute("SELECT COUNT(*), MAX(rowid) FROM fact_vectors WHERE model = ?", (model,)).fetchone()
+        return (count, top, self._vector_version, model)
+
+    def vectors_for(self, model):
+        with self.connect() as database:
+            return [(row[0], row[1]) for row in database.execute(
+                f"SELECT v.fact_id, v.vector FROM fact_vectors v JOIN facts f ON f.id = v.fact_id WHERE v.model = ? AND {CURRENT}", (model,))]
+
+    def _sync_index(self, database):
         """Make the keyword index hold exactly the current facts.
 
         Comparing id sets after each write covers every way a fact stops or starts being
@@ -277,6 +330,9 @@ class Memory:
             database.execute("DELETE FROM facts_fts WHERE fact_id = ?", (fact_id,))
         database.executemany("INSERT INTO facts_fts(fact_id, text, topic) VALUES (?, ?, ?)",
                              [tuple(current[fact_id]) for fact_id in current.keys() - indexed])
+        stale = database.execute(f"DELETE FROM fact_vectors WHERE fact_id NOT IN (SELECT id FROM facts f WHERE {CURRENT})").rowcount
+        if stale:
+            self._vector_version += 1
 
     def keyword_ranked(self, query, limit=50):
         """Ids of current facts matching any word of the query, best BM25 first."""
@@ -294,16 +350,41 @@ class Memory:
             rows = database.execute(f"{FACT_SELECT} WHERE f.id IN ({','.join('?' * len(ids))}) AND {CURRENT}", list(ids)).fetchall()
         return {row["id"]: self.fact_dict(row) for row in rows}
 
+    def _entity_ranked(self, query, limit):
+        """Current facts of entities the query names, newest first."""
+        with self.connect() as database:
+            topics = [row[0] for row in database.execute(f"SELECT DISTINCT topic FROM facts f WHERE topic IS NOT NULL AND {CURRENT}")]
+            keys = {key for key in map(entity_key, topics) if key and named_in(query, key)}
+            if not keys:
+                return []
+            prefixes = [f"{key}:" for key in keys]
+            clause = " OR ".join("substr(f.topic, 1, ?) = ?" for _ in prefixes)
+            values = [part for prefix in prefixes for part in (len(prefix), prefix)]
+            return [row[0] for row in database.execute(
+                f"SELECT id FROM facts f WHERE ({clause}) AND {CURRENT} ORDER BY f.recorded_at DESC LIMIT ?", (*values, limit))]
+
     def recall(self, query="", limit=20, since=None, until=None, entity=None, mode="auto"):
         """Current facts for a query, best first, each with a `score`.
 
-        `since`/`until` keep facts whose event date falls in the window (undated facts are
-        dropped only when a window is given). Sets `last_recall_mode`.
+        Rankings from BM25, embeddings (when an embedder is attached and answers within a
+        second) and entities the query names are fused by RRF. `since`/`until` keep facts whose
+        event date falls in the window (undated facts are dropped only when a window is given);
+        `entity` keeps only that entity's facts. Sets `last_recall_mode`.
         """
+        if mode not in RECALL_MODES:
+            raise ValueError("mode must be auto, keyword or hybrid")
         limit = max(1, min(int(limit), 100))
-        start, end = event_time(since), event_time(until)
-        def in_window(fact):
-            if not start and not end:
+        try:
+            start, end = event_time(since or None), event_time(until or None)
+        except ValueError as error:
+            raise ValueError("since and until must be ISO dates or timestamps") from error
+        entity = (entity or "").strip().lower() or None
+        filtered = bool(start or end or entity)
+
+        def keep(fact):
+            if entity and not entity_matches(fact["topic"], entity):
+                return False
+            if not (start or end):
                 return True
             when = event_time(fact["occurred_at"]) if fact["occurred_at"] else None
             return bool(when) and (not start or when >= start) and (not end or when <= end)
@@ -311,14 +392,24 @@ class Memory:
         self.last_recall_mode = "keyword"
         if not match_expression(query):
             with self.connect() as database:
-                rows = database.execute(f"{FACT_SELECT} WHERE {CURRENT} ORDER BY f.recorded_at DESC").fetchall()
+                sql = f"{FACT_SELECT} WHERE {CURRENT} ORDER BY f.recorded_at DESC" + ("" if filtered else " LIMIT ?")
+                rows = database.execute(sql, () if filtered else (limit,)).fetchall()
             recent = [dict(self.fact_dict(row), score=0.0) for row in rows]
-            return [fact for fact in recent if in_window(fact)][:limit]
-        depth = 50 if not (start or end) else 500
-        ranked = [(fact_id, 1.0 / (rank + 1)) for rank, fact_id in enumerate(self.keyword_ranked(query, depth))]
-        found = self._facts_by_id([fact_id for fact_id, _ in ranked])
-        results = [dict(found[fact_id], score=round(score, 6)) for fact_id, score in ranked if fact_id in found]
-        return [fact for fact in results if in_window(fact)][:limit]
+            return [fact for fact in recent if keep(fact)][:limit]
+        depth = FILTERED_CANDIDATES if filtered else CANDIDATES
+        rankings = [self.keyword_ranked(query, depth)]
+        if self.embedder and mode != "keyword":
+            try:
+                vector = self.embedder([query], timeout=QUERY_EMBED_TIMEOUT)[0]
+                rankings.append(self.vectors.load(self).search(vector, depth))
+                self.last_recall_mode = "hybrid"
+            except Exception:
+                pass  # embeddings unavailable: keyword results, reported as such
+        rankings.append(self._entity_ranked(query, depth))
+        fused = rrf([ranking for ranking in rankings if ranking])
+        found = self._facts_by_id([fact_id for fact_id, _ in fused])
+        results = [dict(found[fact_id], score=round(score, 6)) for fact_id, score in fused if fact_id in found]
+        return [fact for fact in results if keep(fact)][:limit]
 
     def recall_legacy(self, query="", limit=20):
         """Word-counting recall as before the keyword index; kept for evaluation."""

@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import os
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
@@ -12,10 +13,14 @@ from pydantic import BaseModel, Field
 from .extraction import Extractor, parse_extra_body
 from .memory import Memory, SourceConflict
 from .oauth import consent_page, create_remote_mcp
+from .search import Embedder
 
 
 # About 24K tokens: a local model reads it well within the extractor's request timeout.
 PIECE_CHARS = 50000
+# Embedding a batch of new facts is background work, so it may wait far longer than a query.
+EMBED_BATCH_TIMEOUT = 60.0
+log = logging.getLogger("archivum")
 
 
 class Capture(BaseModel):
@@ -64,6 +69,22 @@ def process_pending(memory, extractor):
                            back_off=not isinstance(error, httpx.ConnectError))
 
 
+def embed_pending(memory, embedder, batch=32):
+    """Store vectors for current facts that have none for the embedder's model."""
+    while pending := memory.facts_without_vectors(embedder.model, batch):
+        vectors = embedder([f"{fact['topic'] or ''} {fact['text']}".strip() for fact in pending], timeout=EMBED_BATCH_TIMEOUT)
+        memory.store_vectors(embedder.model, zip([fact["id"] for fact in pending], vectors))
+
+
+def worker_cycle(memory, extractor):
+    process_pending(memory, extractor)
+    if memory.embedder:
+        try:
+            embed_pending(memory, memory.embedder)
+        except Exception as error:  # retried next cycle; recall stays keyword for unembedded facts
+            log.warning("embedding failed: %s", type(error).__name__)
+
+
 def brief_text(memory, q=""):
     matches = memory.recall(q, 20) if q else []
     matched_ids = {fact["id"] for fact in matches}
@@ -86,7 +107,7 @@ def create_app(memory, extractor, worker=True, public_url=None):
     async def lifespan(app):
         async def run():
             while True:
-                await asyncio.to_thread(process_pending, memory, extractor)
+                await asyncio.to_thread(worker_cycle, memory, extractor)
                 await asyncio.sleep(30)
         task = asyncio.create_task(run()) if worker else None
         if remote:
@@ -160,8 +181,13 @@ def create_app(memory, extractor, worker=True, public_url=None):
         return Response(status_code=204)
 
     @app.get("/v1/facts", dependencies=[Depends(authenticate)])
-    def facts(q: str = "", limit: int = 20):
-        return memory.recall(q, limit)
+    def facts(response: Response, q: str = "", limit: int = 20, since: str = "", until: str = "", entity: str = "", mode: str = "auto"):
+        try:
+            results = memory.recall(q, limit, since=since, until=until, entity=entity, mode=mode)
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+        response.headers["X-Archivum-Recall-Mode"] = memory.last_recall_mode
+        return results
 
     @app.get("/v1/history", dependencies=[Depends(owner)])
     def history():
@@ -221,4 +247,8 @@ def create_default_app():
         os.environ.get("ARCHIVUM_LLM_MODEL", ""),
         parse_extra_body(os.environ.get("ARCHIVUM_LLM_EXTRA_BODY", "")),
     )
-    return create_app(Memory(database), extractor, public_url=os.environ.get("ARCHIVUM_PUBLIC_URL") or None)
+    memory = Memory(database)
+    if os.environ.get("ARCHIVUM_EMBED_MODEL"):
+        memory.attach_embedder(Embedder(os.environ.get("ARCHIVUM_LLM_BASE_URL", ""), os.environ.get("ARCHIVUM_LLM_API_KEY", ""),
+                                        os.environ["ARCHIVUM_EMBED_MODEL"]))
+    return create_app(memory, extractor, public_url=os.environ.get("ARCHIVUM_PUBLIC_URL") or None)

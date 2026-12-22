@@ -1,0 +1,70 @@
+"""Embeddings and rank fusion for hybrid recall."""
+import httpx
+import numpy as np
+
+
+class Embedder:
+    """Calls an OpenAI-compatible `/embeddings` endpoint on the same base URL as the extractor."""
+
+    def __init__(self, base_url, api_key, model, timeout=1.0):
+        if not base_url or not model:
+            raise ValueError("an embedder needs a base URL and a model")
+        self.url = base_url.rstrip("/") + "/embeddings"
+        self.api_key, self.model, self.timeout = api_key, model, timeout
+
+    def __call__(self, texts, timeout=None):
+        headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
+        response = httpx.post(self.url, headers=headers, json={"model": self.model, "input": list(texts)},
+                              timeout=self.timeout if timeout is None else timeout)
+        response.raise_for_status()
+        data = sorted(response.json()["data"], key=lambda item: item["index"])
+        if len(data) != len(texts):
+            raise ValueError("embedding count does not match input count")
+        return [item["embedding"] for item in data]
+
+
+def normalized(vector):
+    array = np.asarray(vector, dtype="<f4")
+    norm = float(np.linalg.norm(array))
+    return array / norm if norm else array
+
+
+def rrf(rankings, k=60):
+    """Reciprocal rank fusion: score = sum of 1 / (k + rank), rank starting at 1.
+
+    Ties keep the order in which keys were first seen, earlier rankings first.
+    """
+    scores, first_seen = {}, {}
+    for ranking in rankings:
+        for rank, key in enumerate(ranking, start=1):
+            scores[key] = scores.get(key, 0.0) + 1.0 / (k + rank)
+            first_seen.setdefault(key, len(first_seen))
+    return sorted(scores.items(), key=lambda item: (-item[1], first_seen[item[0]]))
+
+
+class VectorIndex:
+    """In-memory matrix of the current facts' vectors for one model, searched by dot product."""
+
+    def __init__(self):
+        self.key, self.ids, self.matrix = None, [], np.zeros((0, 0), dtype="<f4")
+
+    def load(self, memory):
+        key = memory.vector_state()
+        if key == self.key:
+            return self
+        rows = memory.vectors_for(key[-1])
+        self.ids = [fact_id for fact_id, _ in rows]
+        self.matrix = np.vstack([np.frombuffer(blob, dtype="<f4") for _, blob in rows]) if rows else np.zeros((0, 0), dtype="<f4")
+        self.key = key
+        return self
+
+    def search(self, vector, limit=50):
+        """Ids of facts with positive similarity to `vector`, most similar first."""
+        if not self.ids:
+            return []
+        query = normalized(vector)
+        if query.shape[0] != self.matrix.shape[1]:
+            return []
+        similarity = self.matrix @ query
+        order = np.argsort(-similarity, kind="stable")[:limit]
+        return [self.ids[i] for i in order if similarity[i] > 0]
