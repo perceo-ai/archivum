@@ -66,7 +66,7 @@ Set `ARCHIVUM_DB` to choose the database; the default is
 `0600`. Bootstrap prints the initial owner token **once**; store it securely.
 It refuses to create another owner while one is active. Open
 `http://127.0.0.1:8474/`, enter the owner token, and browse current
-facts, source status and history. Corrections preserve history; deleting a source
+facts, source status and history. The console has a page per entity with its summary and dated facts, search with date and entity filters (⌘K jumps anywhere), sources with their extraction status, fact history, and the agents that hold tokens, which you can revoke. Corrections preserve history; deleting a source
 removes facts with no other supporting source. The token stays in the page's memory, not browser
 storage. The service processes pending sources on a 30-second cycle. Long
 sources are extracted in pieces of up to 50,000 characters, saving progress after each,

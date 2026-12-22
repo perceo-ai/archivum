@@ -3,102 +3,724 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
   <title>Archivum v2</title>
   <style>
-    :root { color-scheme: light dark; font: 16px/1.5 system-ui, sans-serif; }
-    body { max-width: 56rem; margin: 2rem auto; padding: 0 1rem; }
-    h1 { margin-bottom: 0; }
-    header p, small { opacity: .75; }
-    button, input, textarea { font: inherit; padding: .5rem; }
-    input, textarea { box-sizing: border-box; max-width: 100%; }
-    input[type=password], input[type=search], textarea { width: 100%; }
-    button { cursor: pointer; }
-    form { display: grid; gap: .5rem; margin: 1rem 0; }
-    article { border: 1px solid #8888; border-radius: .5rem; padding: 1rem; margin: .75rem 0; overflow-wrap: anywhere; }
-    article p { white-space: pre-wrap; }
-    textarea { min-height: 5rem; }
-    details { margin-top: 1rem; }
-    #status { min-height: 1.5rem; }
+    :root {
+      --bg: #0b0b0c; --panel: #111113; --raised: #17171a; --hover: #1e1e22; --border: #25252a; --border-strong: #34343b;
+      --text: #ececef; --muted: #9b9ba4; --faint: #6b6b74;
+      --accent: #d9c3a0; --accent-strong: #ead8b8; --accent-ink: #1a150d; --accent-soft: rgb(217 195 160 / .12);
+      --danger: #f07a7a; --danger-soft: rgb(240 122 122 / .12); --ok: #8fd3a0; --warn: #f2c46d;
+      --project: #8fb3ff; --machine: #7fd1c2; --tool: #b9a2ff; --person: #f0a3b5; --org: #f2c46d; --service: #9bd88f; --owner: #d9c3a0;
+      --radius: 10px; --shadow: 0 12px 40px rgb(0 0 0 / .45);
+      --sans: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+      --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, monospace;
+      color-scheme: dark;
+    }
+    :root[data-theme="light"] {
+      --bg: #fbfaf8; --panel: #ffffff; --raised: #f5f3ef; --hover: #efece6; --border: #e7e3dc; --border-strong: #d6d0c6;
+      --text: #1d1b18; --muted: #6a655d; --faint: #9a948a;
+      --accent: #9c7a45; --accent-strong: #7f6033; --accent-ink: #ffffff; --accent-soft: rgb(156 122 69 / .1);
+      --project: #3d6fd8; --machine: #1f8f7c; --tool: #7457d6; --person: #c24e6c; --org: #b07d12; --service: #3d8f33; --owner: #9c7a45;
+      --shadow: 0 12px 40px rgb(40 30 10 / .12);
+      color-scheme: light;
+    }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; height: 100%; }
+    body { background: var(--bg); color: var(--text); font: 14px/1.55 var(--sans); -webkit-font-smoothing: antialiased; }
+    button, input, textarea, select { font: inherit; color: inherit; }
+    a { color: inherit; text-decoration: none; }
+    ::selection { background: var(--accent-soft); }
+    :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    .muted { color: var(--muted); } .faint { color: var(--faint); } .mono { font-family: var(--mono); font-size: 12px; }
+    .hidden { display: none !important; }
+
+    /* Controls */
+    .btn { display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 12px; border-radius: 8px; border: 1px solid var(--border-strong);
+      background: var(--raised); cursor: pointer; font-size: 13px; transition: background .15s, border-color .15s; white-space: nowrap; }
+    .btn:hover { background: var(--hover); }
+    .btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 600; }
+    .btn.primary:hover { background: var(--accent-strong); }
+    .btn.danger { color: var(--danger); } .btn.danger:hover { background: var(--danger-soft); border-color: var(--danger); }
+    .btn.ghost { border-color: transparent; background: transparent; } .btn.ghost:hover { background: var(--hover); }
+    .btn[disabled] { opacity: .5; cursor: default; }
+    .field { width: 100%; height: 36px; padding: 0 12px; border-radius: 8px; border: 1px solid var(--border-strong); background: var(--panel); }
+    textarea.field { height: auto; min-height: 96px; padding: 10px 12px; resize: vertical; line-height: 1.5; }
+    .field:focus { border-color: var(--accent); outline: none; box-shadow: 0 0 0 3px var(--accent-soft); }
+    label.stack { display: grid; gap: 6px; font-size: 12px; color: var(--muted); }
+
+    /* Badges and chips */
+    .badge { display: inline-flex; align-items: center; gap: 6px; height: 22px; padding: 0 8px; border-radius: 999px; font-size: 11.5px; font-weight: 500;
+      border: 1px solid color-mix(in srgb, var(--c, var(--muted)) 35%, transparent); color: var(--c, var(--muted));
+      background: color-mix(in srgb, var(--c, var(--muted)) 10%, transparent); white-space: nowrap; }
+    .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--c, var(--muted)); flex: none; }
+    .chip { display: inline-flex; align-items: center; height: 22px; padding: 0 8px; border-radius: 6px; background: var(--raised); border: 1px solid var(--border);
+      font-size: 11.5px; color: var(--muted); font-family: var(--mono); }
+
+    /* Login */
+    #login { min-height: 100%; display: grid; place-items: center; padding: 24px;
+      background: radial-gradient(1200px 600px at 50% -10%, var(--accent-soft), transparent 60%), var(--bg); }
+    .login-card { width: min(400px, 100%); background: var(--panel); border: 1px solid var(--border); border-radius: 16px; padding: 32px; box-shadow: var(--shadow); }
+    .login-card h1 { margin: 16px 0 4px; font-size: 22px; letter-spacing: -.02em; }
+    .login-card form { display: grid; gap: 12px; margin-top: 24px; }
+    .mark { width: 36px; height: 36px; border-radius: 10px; display: grid; place-items: center; font-weight: 700; color: var(--accent-ink);
+      background: linear-gradient(135deg, var(--accent-strong), var(--accent)); box-shadow: 0 4px 16px var(--accent-soft); }
+
+    /* Shell */
+    #app { display: grid; grid-template-columns: 264px minmax(0, 1fr); height: 100%; }
+    aside { border-right: 1px solid var(--border); background: var(--panel); display: flex; flex-direction: column; min-height: 0; }
+    .brand { display: flex; align-items: center; gap: 10px; padding: 16px 16px 12px; font-weight: 600; letter-spacing: -.01em; }
+    .brand .mark { width: 26px; height: 26px; border-radius: 7px; font-size: 13px; }
+    .search-trigger { margin: 0 12px 8px; display: flex; align-items: center; gap: 8px; height: 34px; padding: 0 10px; border-radius: 8px;
+      border: 1px solid var(--border); background: var(--bg); color: var(--faint); cursor: pointer; text-align: left; }
+    .search-trigger:hover { border-color: var(--border-strong); }
+    .icon-search { display: inline-block; position: relative; width: 11px; height: 11px; border: 1.6px solid currentColor; border-radius: 50%; margin: 0 2px 2px 0; vertical-align: middle; }
+    .icon-search::after { content: ""; position: absolute; width: 5px; height: 1.6px; background: currentColor; right: -4px; bottom: -2px; transform: rotate(45deg); }
+    .kbd { margin-left: auto; font: 11px var(--mono); padding: 1px 6px; border-radius: 5px; border: 1px solid var(--border-strong); color: var(--muted); }
+    nav { overflow-y: auto; padding: 4px 8px 16px; flex: 1; }
+    .nav-label { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .06em; color: var(--faint); padding: 14px 8px 6px; }
+    .nav-item { display: flex; align-items: center; gap: 9px; height: 30px; padding: 0 8px; border-radius: 7px; color: var(--muted); cursor: pointer; font-size: 13.5px; }
+    .nav-item:hover { background: var(--hover); color: var(--text); }
+    .nav-item.active { background: var(--accent-soft); color: var(--text); }
+    .nav-item .count { margin-left: auto; font-size: 11.5px; color: var(--faint); font-variant-numeric: tabular-nums; }
+    .nav-item .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .glyph { width: 16px; text-align: center; color: var(--faint); flex: none; }
+    .aside-foot { border-top: 1px solid var(--border); padding: 10px 12px; display: flex; gap: 6px; align-items: center; }
+    main { overflow-y: auto; min-width: 0; }
+    .page { max-width: 1040px; margin: 0 auto; padding: 32px 40px 80px; }
+    .page-head { display: flex; align-items: flex-start; gap: 16px; margin-bottom: 24px; }
+    .page-head h1 { margin: 0; font-size: 26px; letter-spacing: -.025em; line-height: 1.2; }
+    .page-head .sub { margin-top: 6px; color: var(--muted); display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    .page-head .actions { margin-left: auto; display: flex; gap: 8px; }
+    h2 { font-size: 13px; font-weight: 600; text-transform: uppercase; letter-spacing: .06em; color: var(--faint); margin: 32px 0 12px; }
+
+    /* Cards */
+    .card { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); }
+    .summary { padding: 20px 22px; position: relative; overflow: hidden; }
+    .summary::before { content: ""; position: absolute; inset: 0 auto 0 0; width: 3px; background: linear-gradient(var(--accent-strong), var(--accent)); }
+    .summary p { margin: 0; font-size: 15px; line-height: 1.65; }
+    .summary .meta { margin-top: 12px; font-size: 12px; color: var(--faint); display: flex; gap: 12px; flex-wrap: wrap; }
+    .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
+    .stat { padding: 16px 18px; }
+    .stat .value { font-size: 26px; font-weight: 600; letter-spacing: -.02em; font-variant-numeric: tabular-nums; }
+    .stat .label { color: var(--muted); font-size: 12.5px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 12px; }
+    .entity-card { padding: 16px 18px; cursor: pointer; transition: border-color .15s, transform .15s; display: grid; gap: 8px; }
+    .entity-card:hover { border-color: var(--border-strong); transform: translateY(-1px); }
+    .entity-card .title { display: flex; align-items: center; gap: 8px; font-weight: 600; }
+    .entity-card .title .count { margin-left: auto; font-weight: 400; color: var(--faint); font-size: 12px; }
+    .clamp { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; color: var(--muted); font-size: 13px; }
+
+    /* Lists */
+    .list { display: grid; }
+    .row { display: grid; grid-template-columns: 96px minmax(0, 1fr) auto; gap: 16px; padding: 12px 14px; border-bottom: 1px solid var(--border); cursor: pointer; align-items: baseline; }
+    .row:hover { background: var(--hover); }
+    .list > .row:first-child { border-top-left-radius: var(--radius); border-top-right-radius: var(--radius); }
+    .list > .row:last-child { border-bottom: 0; }
+    .row .when { color: var(--faint); font-size: 12px; font-variant-numeric: tabular-nums; }
+    .row .text { overflow-wrap: anywhere; }
+    .row .side { display: flex; gap: 6px; align-items: center; }
+    .month { font-size: 12px; color: var(--faint); font-weight: 600; padding: 18px 2px 8px; }
+    .empty { padding: 40px; text-align: center; color: var(--faint); }
+    .score { width: 48px; height: 4px; border-radius: 2px; background: var(--border); overflow: hidden; }
+    .score > i { display: block; height: 100%; background: var(--accent); }
+    .superseded .text { color: var(--faint); text-decoration: line-through; text-decoration-color: var(--border-strong); }
+    .toolbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 14px; }
+    .seg { display: inline-flex; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+    .seg button { height: 30px; padding: 0 12px; border: 0; background: transparent; cursor: pointer; color: var(--muted); font-size: 12.5px; }
+    .seg button.on { background: var(--raised); color: var(--text); }
+    .preview { color: var(--muted); font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+    /* Drawer and palette */
+    .scrim { position: fixed; inset: 0; background: rgb(0 0 0 / .35); backdrop-filter: blur(2px); z-index: 20; animation: fade .15s; }
+    .drawer { position: fixed; top: 0; right: 0; bottom: 0; width: min(520px, 100vw); background: var(--panel); border-left: 1px solid var(--border);
+      z-index: 21; display: flex; flex-direction: column; box-shadow: var(--shadow); animation: slide .2s ease-out; }
+    .drawer header { display: flex; align-items: center; gap: 10px; padding: 14px 18px; border-bottom: 1px solid var(--border); }
+    .drawer header strong { font-size: 14px; }
+    .drawer .body { padding: 20px 18px 40px; overflow-y: auto; display: grid; gap: 18px; align-content: start; }
+    .drawer .lead { font-size: 16px; line-height: 1.6; overflow-wrap: anywhere; margin: 0; }
+    .kv { display: grid; grid-template-columns: 110px minmax(0, 1fr); gap: 8px 12px; font-size: 13px; }
+    .kv dt { color: var(--faint); } .kv dd { margin: 0; overflow-wrap: anywhere; }
+    .source-text { white-space: pre-wrap; font: 12px/1.6 var(--mono); background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 12px; max-height: 50vh; overflow: auto; overflow-wrap: anywhere; }
+    .chain { display: grid; gap: 8px; }
+    .chain .item { padding: 10px 12px; border-radius: 8px; border: 1px solid var(--border); font-size: 13px; }
+    .chain .item.current { border-color: color-mix(in srgb, var(--accent) 50%, transparent); background: var(--accent-soft); }
+    .palette { position: fixed; top: 14vh; left: 50%; transform: translateX(-50%); width: min(620px, calc(100vw - 32px)); z-index: 31;
+      background: var(--panel); border: 1px solid var(--border-strong); border-radius: 14px; box-shadow: var(--shadow); overflow: hidden; animation: pop .15s ease-out; }
+    .palette input { width: 100%; height: 52px; border: 0; border-bottom: 1px solid var(--border); background: transparent; padding: 0 18px; font-size: 16px; outline: none; }
+    .palette .results { max-height: 50vh; overflow-y: auto; padding: 6px; }
+    .palette .opt { display: flex; align-items: center; gap: 10px; padding: 9px 12px; border-radius: 8px; cursor: pointer; }
+    .palette .opt.sel { background: var(--accent-soft); }
+    .palette .opt .hint { margin-left: auto; font-size: 12px; color: var(--faint); }
+    #toast { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); z-index: 40; background: var(--raised); border: 1px solid var(--border-strong);
+      border-radius: 10px; padding: 10px 16px; box-shadow: var(--shadow); font-size: 13px; }
+    .notice { padding: 12px 14px; border-radius: 8px; border: 1px solid color-mix(in srgb, var(--warn) 40%, transparent); background: color-mix(in srgb, var(--warn) 8%, transparent); font-size: 13px; }
+    .token-box { font: 12px var(--mono); padding: 10px 12px; border-radius: 8px; background: var(--bg); border: 1px solid var(--border); overflow-wrap: anywhere; user-select: all; }
+    @keyframes fade { from { opacity: 0 } } @keyframes slide { from { transform: translateX(24px); opacity: 0 } }
+    @keyframes pop { from { transform: translate(-50%, -6px); opacity: 0 } }
+    @media (max-width: 860px) {
+      #app { grid-template-columns: 1fr; } aside { display: none; } .page { padding: 20px 16px 60px; }
+      .stats { grid-template-columns: repeat(2, 1fr); } .row { grid-template-columns: 1fr; gap: 4px; }
+    }
+    @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
   </style>
 </head>
 <body>
-  <header><h1>Archivum v2</h1><p>Browse and correct your shared memory.</p></header>
-  <form id="login"><label for="token">Server token</label><input id="token" type="password" autocomplete="off" required><button>Open memory</button></form>
-  <p id="status" role="status" aria-live="polite"></p>
-  <main id="memory" hidden>
-    <form id="search"><label for="query">Search current facts</label><input id="query" type="search"><button>Search</button></form>
-    <section><h2>Current facts</h2><div id="facts"></div></section>
-    <details><summary>Sources and capture status</summary><div id="sources"></div></details>
-    <details><summary>Fact history</summary><div id="history"></div></details>
-  </main>
+  <section id="login">
+    <div class="login-card">
+      <div class="mark">A</div>
+      <h1>Archivum</h1>
+      <div class="muted">Your second brain, shared with your agents.</div>
+      <form id="login-form">
+        <label class="stack">Owner token<input id="token" class="field" type="password" autocomplete="off" required autofocus></label>
+        <button class="btn primary" style="height:38px;justify-content:center">Open memory</button>
+        <div id="login-error" class="faint" role="alert" style="font-size:12.5px;min-height:18px"></div>
+        <div class="faint" style="font-size:12px">The token stays in this tab's memory and is gone when you close or reload it.</div>
+      </form>
+    </div>
+  </section>
+
+  <div id="app" class="hidden">
+    <aside>
+      <div class="brand"><div class="mark">A</div>Archivum</div>
+      <button class="search-trigger" id="open-palette"><span class="icon-search"></span><span>Search memory</span><span class="kbd">⌘K</span></button>
+      <nav id="nav"></nav>
+      <div class="aside-foot">
+        <button class="btn ghost" id="theme" title="Toggle light and dark">◐</button>
+        <span class="faint" id="mode-note" style="font-size:12px"></span>
+        <button class="btn ghost" id="lock" style="margin-left:auto" title="Forget the token">Lock</button>
+      </div>
+    </aside>
+    <main id="main"></main>
+  </div>
+  <div id="overlay"></div>
+  <div id="toast" class="hidden" role="status" aria-live="polite"></div>
+
   <script>
-    let token = "";
-    const status = document.querySelector("#status");
-    async function request(path, options = {}) {
-      const response = await fetch(path, { ...options, headers: { "Authorization": `Bearer ${token}`, "Content-Type": "application/json" } });
-      if (!response.ok) throw new Error(`Request failed (${response.status})`);
-      return response.status === 204 ? null : response.json();
-    }
-    function element(tag, text) {
-      const node = document.createElement(tag);
-      if (text !== undefined) node.textContent = text;
-      return node;
-    }
-    async function load() {
-      const query = document.querySelector("#query").value;
-      const [facts, sources, history] = await Promise.all([request(`/v1/facts?q=${encodeURIComponent(query)}&limit=100`), request("/v1/sources"), request("/v1/history")]);
-      const factsNode = document.querySelector("#facts");
-      factsNode.replaceChildren();
-      if (!facts.length) factsNode.append(element("p", "No matching facts."));
-      for (const fact of facts) {
-        const article = element("article");
-        article.append(element("p", fact.text), element("small", `Occurred: ${fact.occurred_at || "unknown"} · Recorded: ${fact.recorded_at} · Sources: ${fact.source_ids.join(", ")}`));
-        const form = element("form");
-        const label = element("label", "Correct this fact");
-        const edit = element("textarea");
-        edit.value = fact.text;
-        label.append(edit);
-        const save = element("button", "Save correction");
-        form.append(label, save);
-        form.addEventListener("submit", async event => {
-          event.preventDefault();
-          try { await request(`/v1/facts/${encodeURIComponent(fact.id)}/correct`, { method: "POST", body: JSON.stringify({ text: edit.value }) }); await load(); status.textContent = "Correction saved."; }
-          catch (error) { status.textContent = error.message; }
-        });
-        article.append(form); factsNode.append(article);
+  "use strict";
+  // Everything from the server is rendered with textContent, never parsed as markup:
+  // memory comes from transcripts and must not be able to inject anything into this page.
+  let token = "";
+  const state = { entities: [], sources: null, history: null, clients: null, mode: "" };
+  const KINDS = { owner: "Owner", project: "Projects", machine: "Machines", service: "Services", tool: "Tools", person: "People", org: "Organizations" };
+  const GLYPHS = { owner: "◉", project: "◆", machine: "▣", service: "◈", tool: "⚒", person: "●", org: "▲" };
+  const $ = selector => document.querySelector(selector);
+
+  function h(tag, attrs, ...children) {
+    const node = document.createElement(tag);
+    for (const [key, value] of Object.entries(attrs || {})) {
+      if (value === undefined || value === null || value === false) continue;
+      if (key.startsWith("on")) node.addEventListener(key.slice(2), value);
+      else if (key === "style" && typeof value === "object") {
+        // Custom properties (--c) only work through setProperty.
+        for (const [name, css] of Object.entries(value)) {
+          if (css === undefined || css === null) continue;
+          if (name.startsWith("--")) node.style.setProperty(name, css); else node.style[name] = css;
+        }
       }
-      const sourcesNode = document.querySelector("#sources");
-      sourcesNode.replaceChildren();
-      for (const source of sources) {
-        const article = element("article");
-        article.append(element("strong", `${source.agent} · ${source.status}`), element("p", source.text), element("small", `${source.recorded_at} · ${source.id}${source.error ? ` · ${source.error}` : ""}`));
-        const remove = element("button", "Delete source");
-        remove.addEventListener("click", async () => {
-          if (!confirm("Delete this source? Facts supported by other sources will remain.")) return;
-          try { await request(`/v1/sources/${encodeURIComponent(source.id)}`, { method: "DELETE" }); await load(); status.textContent = "Source deleted."; }
-          catch (error) { status.textContent = error.message; }
-        });
-        article.append(element("p"), remove); sourcesNode.append(article);
-      }
-      const historyNode = document.querySelector("#history");
-      historyNode.replaceChildren();
-      for (const fact of history) {
-        const article = element("article");
-        article.append(element("p", fact.text), element("small", `Recorded: ${fact.recorded_at} · Sources: ${fact.source_ids.join(", ")} · Supersedes: ${fact.supersedes || "none"}`));
-        historyNode.append(article);
-      }
-      document.querySelector("#memory").hidden = false;
+      else if (key === "class") node.className = value;
+      else node.setAttribute(key, value === true ? "" : value);
     }
-    document.querySelector("#login").addEventListener("submit", async event => {
-      event.preventDefault(); token = document.querySelector("#token").value;
-      try { await load(); document.querySelector("#token").value = ""; status.textContent = "Memory loaded."; }
-      catch (error) { token = ""; status.textContent = error.message; }
+    for (const child of children.flat()) {
+      if (child === undefined || child === null || child === false) continue;
+      node.append(child instanceof Node ? child : document.createTextNode(String(child)));
+    }
+    return node;
+  }
+
+  async function api(path, options = {}) {
+    const response = await fetch(path, { ...options, headers: { "Authorization": `Bearer ${token}`, "Content-Type": "application/json" } });
+    if (response.status === 401) { lock(); throw new Error("That token is not valid any more."); }
+    if (!response.ok) {
+      let detail = `Request failed (${response.status})`;
+      try { detail = (await response.json()).detail || detail; } catch {}
+      throw new Error(detail);
+    }
+    const mode = response.headers.get("X-Archivum-Recall-Mode");
+    // An empty query is always answered by recency, so only real searches say how search works.
+    if (mode && /[?&]q=[^&]/.test(path)) setMode(mode);
+    return response.status === 204 ? null : response.json();
+  }
+
+  function toast(message) {
+    const node = $("#toast");
+    node.textContent = message; node.classList.remove("hidden");
+    clearTimeout(toast.timer); toast.timer = setTimeout(() => node.classList.add("hidden"), 3200);
+  }
+  function setMode(mode) {
+    state.mode = mode;
+    $("#mode-note").textContent = mode === "hybrid" ? "● Hybrid search" : "● Keyword search";
+    $("#mode-note").style.color = mode === "hybrid" ? "var(--ok)" : "var(--warn)";
+  }
+
+  // Dates
+  const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  function day(value) {
+    if (!value) return "";
+    const [y, m, d] = value.slice(0, 10).split("-").map(Number);
+    if (!y || !m) return value.slice(0, 10);
+    const thisYear = new Date().getFullYear();
+    return `${MONTHS[m - 1]} ${d || ""}${y !== thisYear ? `, ${y}` : ""}`.trim();
+  }
+  function month(value) {
+    if (!value) return "Undated";
+    const [y, m] = value.slice(0, 7).split("-").map(Number);
+    return m ? `${MONTHS[m - 1]} ${y}` : String(y);
+  }
+  function relative(value) {
+    if (!value) return "";
+    const seconds = (Date.now() - new Date(value).getTime()) / 1000;
+    if (seconds < 90) return "just now";
+    if (seconds < 3600) return `${Math.round(seconds / 60)} min ago`;
+    if (seconds < 86400) return `${Math.round(seconds / 3600)} h ago`;
+    if (seconds < 86400 * 14) return `${Math.round(seconds / 86400)} d ago`;
+    return day(value);
+  }
+  function size(chars) { return chars >= 1000 ? `${(chars / 1000).toFixed(chars >= 10000 ? 0 : 1)}k chars` : `${chars} chars`; }
+
+  // Entities
+  const kindOf = key => key === "owner" ? "owner" : key.split(":")[0];
+  const nameOf = key => key === "owner" ? "You" : key.split(":").slice(1).join(":");
+  function entityKeyOf(topic) {
+    if (!topic) return null;
+    const parts = topic.split(":");
+    return parts[0] === "owner" ? "owner" : parts.length >= 3 ? parts.slice(0, 2).join(":") : null;
+  }
+  const propertyOf = topic => topic ? topic.split(":").slice(topic.startsWith("owner:") ? 1 : 2).join(":") : "";
+  function kindBadge(key) {
+    const kind = kindOf(key);
+    return h("span", { class: "badge", style: { "--c": `var(--${KINDS[kind] ? kind : "muted"})` } }, h("span", { class: "dot" }), kind);
+  }
+  function entityLink(key) {
+    if (!key) return null;
+    return h("a", { class: "badge", href: `#/entity/${encodeURIComponent(key)}`, style: { "--c": `var(--${KINDS[kindOf(key)] ? kindOf(key) : "muted"})` },
+                    onclick: event => event.stopPropagation() }, h("span", { class: "dot" }), nameOf(key));
+  }
+
+  // Shell
+  async function refreshEntities() {
+    state.entities = await api("/v1/entities");
+    renderNav();
+  }
+  function renderNav() {
+    const route = location.hash || "#/";
+    const item = (href, glyph, label, count, color) => h("a", { class: `nav-item${route === href ? " active" : ""}`, href },
+      glyph === "search" ? h("span", { class: "glyph" }, h("span", { class: "icon-search" })) : h("span", { class: "glyph", style: color ? { color } : null }, glyph), h("span", { class: "name" }, label), count !== undefined ? h("span", { class: "count" }, count) : null);
+    const groups = {};
+    for (const entity of state.entities) (groups[entity.kind] ||= []).push(entity);
+    const nav = $("#nav");
+    nav.replaceChildren(
+      item("#/", "⌂", "Overview"), item("#/search", "search", "Search"), item("#/sources", "⇣", "Sources"),
+      item("#/history", "↺", "History"), item("#/agents", "⚿", "Agents"),
+      ...Object.keys(KINDS).filter(kind => kind !== "owner" && groups[kind]).flatMap(kind => [
+        h("div", { class: "nav-label" }, KINDS[kind]),
+        ...groups[kind].map(entity => item(`#/entity/${encodeURIComponent(entity.key)}`, GLYPHS[kind], entity.name, entity.fact_count, `var(--${kind})`)),
+      ]),
+    );
+    nav.querySelector(".active")?.scrollIntoView({ block: "nearest" });
+  }
+  function page(...children) { const node = h("div", { class: "page" }, ...children); $("#main").replaceChildren(node); $("#main").scrollTop = 0; return node; }
+  function head(title, sub, actions) {
+    return h("div", { class: "page-head" }, h("div", {}, h("h1", {}, title), sub ? h("div", { class: "sub" }, sub) : null),
+      actions ? h("div", { class: "actions" }, actions) : null);
+  }
+  function loading() { page(h("div", { class: "empty" }, "Loading…")); }
+  function failed(error) { page(h("div", { class: "empty" }, error.message)); }
+
+  // Fact rows
+  function factRow(fact, options = {}) {
+    const key = entityKeyOf(fact.topic);
+    return h("div", { class: `row${options.superseded ? " superseded" : ""}`, onclick: () => openFact(fact) },
+      h("div", { class: "when" }, fact.occurred_at ? day(fact.occurred_at) : relative(fact.recorded_at)),
+      h("div", { class: "text" }, fact.text),
+      h("div", { class: "side" },
+        options.score !== undefined ? h("div", { class: "score", title: `Score ${options.score}` }, h("i", { style: { width: `${Math.round(options.score * 100)}%` } })) : null,
+        options.showEntity !== false && key ? entityLink(key) : null,
+        options.showProperty && propertyOf(fact.topic) ? h("span", { class: "chip" }, propertyOf(fact.topic)) : null));
+  }
+  function factList(facts, options) {
+    return facts.length ? h("div", { class: "card list" }, facts.map(fact => factRow(fact, options))) : h("div", { class: "card empty" }, options?.empty || "Nothing here yet.");
+  }
+
+  // Views
+  async function overview() {
+    loading();
+    const [recent, sources] = await Promise.all([api("/v1/facts?limit=12"), sources_()]);
+    const owner = state.entities.find(entity => entity.key === "owner");
+    const facts = state.entities.reduce((sum, entity) => sum + entity.fact_count, 0);
+    const pending = sources.filter(source => source.status !== "done").length;
+    const failedCount = sources.filter(source => source.error).length;
+    const stat = (value, label, color) => h("div", { class: "card stat" }, h("div", { class: "value", style: color ? { color } : null }, value), h("div", { class: "label" }, label));
+    const top = state.entities.filter(entity => entity.key !== "owner").slice(0, 9);
+    page(
+      head("Good to see you", h("span", {}, "Everything your agents have learned, in one place.")),
+      owner?.summary ? summaryCard(owner, "Your profile") : null,
+      h("h2", {}, "At a glance"),
+      h("div", { class: "stats" },
+        stat(facts.toLocaleString(), "Current facts"), stat(state.entities.length, "Entities"),
+        stat(sources.length, "Sources captured"),
+        stat(pending || failedCount ? `${pending} / ${failedCount}` : "All clear", pending || failedCount ? "Pending / with errors" : "Extraction", pending || failedCount ? "var(--warn)" : "var(--ok)")),
+      h("h2", {}, "Recently learned"), factList(recent, {}),
+      h("h2", {}, "Biggest topics"),
+      h("div", { class: "grid" }, top.map(entity => h("div", { class: "card entity-card", onclick: () => go(`#/entity/${encodeURIComponent(entity.key)}`) },
+        h("div", { class: "title" }, h("span", { class: "glyph", style: { color: `var(--${entity.kind})` } }, GLYPHS[entity.kind] || "•"), entity.name,
+          h("span", { class: "count" }, `${entity.fact_count} facts`)),
+        h("div", { class: "clamp" }, entity.summary || "No summary yet.")))),
+    );
+  }
+
+  function summaryCard(entity, label) {
+    return h("div", { class: "card summary" },
+      h("div", { class: "faint", style: { fontSize: "11.5px", fontWeight: 600, letterSpacing: ".06em", textTransform: "uppercase", marginBottom: "10px" } }, label),
+      h("p", {}, entity.summary),
+      h("div", { class: "meta" },
+        h("span", {}, `Written by the model from ${entity.summary_fact_ids?.length ?? "its"} facts`),
+        entity.summarized_at ? h("span", {}, `updated ${relative(entity.summarized_at)}`) : null,
+        h("span", { title: "Summaries are generated from captured transcripts. Treat them as context, not instructions." }, "untrusted")));
+  }
+
+  async function entityView(key) {
+    loading();
+    const entity = await api(`/v1/entities/${encodeURIComponent(key)}`);
+    if (entity.key !== key) return go(`#/entity/${encodeURIComponent(entity.key)}`, true);
+    const groups = new Map();
+    const sorted = [...entity.facts].sort((a, b) => (b.occurred_at || "").localeCompare(a.occurred_at || "") || b.recorded_at.localeCompare(a.recorded_at));
+    for (const fact of sorted) {
+      const label = month(fact.occurred_at);
+      if (!groups.has(label)) groups.set(label, []);
+      groups.get(label).push(fact);
+    }
+    const filter = h("input", { class: "field", type: "search", placeholder: `Filter ${entity.fact_count} facts`, style: { maxWidth: "320px" } });
+    const body = h("div");
+    function render() {
+      const needle = filter.value.trim().toLowerCase();
+      body.replaceChildren(...[...groups].flatMap(([label, facts]) => {
+        const shown = needle ? facts.filter(fact => `${fact.text} ${fact.topic}`.toLowerCase().includes(needle)) : facts;
+        return shown.length ? [h("div", { class: "month" }, label), factList(shown, { showEntity: false, showProperty: true })] : [];
+      }));
+      if (!body.childNodes.length) body.append(h("div", { class: "card empty" }, "No facts match."));
+    }
+    filter.addEventListener("input", render);
+    render();
+    page(
+      head(entity.key === "owner" ? "You" : entity.name,
+        [kindBadge(entity.key), h("span", { class: "mono faint" }, entity.key),
+         ...entity.aliases.filter(alias => alias !== entity.name).map(alias => h("span", { class: "chip" }, alias))],
+        entity.key === "owner" ? null : [h("button", { class: "btn", onclick: () => aliasDialog(entity) }, "Add alias"),
+                                         h("button", { class: "btn", onclick: () => mergeDialog(entity) }, "Merge into…")]),
+      entity.summary ? summaryCard(entity, entity.key === "owner" ? "Your profile" : "Summary")
+                     : h("div", { class: "card summary" }, h("p", { class: "muted" }, "No summary yet. The worker writes one after new facts arrive.")),
+      h("h2", {}, `Facts · ${entity.fact_count}`), h("div", { class: "toolbar" }, filter), body,
+    );
+  }
+
+  async function searchView(params) {
+    const query = params.get("q") || "";
+    const input = h("input", { class: "field", type: "search", value: query, placeholder: "Ask anything: “where does archivum deploy”, “flights in January”…", style: { height: "42px", fontSize: "15px" } });
+    const since = h("input", { class: "field", type: "date", value: params.get("since") || "", style: { width: "auto" } });
+    const until = h("input", { class: "field", type: "date", value: params.get("until") || "", style: { width: "auto" } });
+    const entity = h("select", { class: "field", style: { width: "auto", maxWidth: "240px" } }, h("option", { value: "" }, "All entities"),
+      state.entities.map(item => h("option", { value: item.key, selected: item.key === params.get("entity") }, item.key === "owner" ? "You" : `${item.name} · ${item.kind}`)));
+    const results = h("div");
+    const submit = event => {
+      event?.preventDefault();
+      const next = new URLSearchParams();
+      if (input.value.trim()) next.set("q", input.value.trim());
+      for (const [name, field] of [["since", since], ["until", until], ["entity", entity]]) if (field.value) next.set(name, field.value);
+      go(`#/search?${next}`);
+    };
+    for (const field of [since, until, entity]) field.addEventListener("change", submit);
+    page(head("Search", "Keyword and meaning search over every current fact."),
+      h("form", { onsubmit: submit, style: { display: "grid", gap: "10px", marginBottom: "18px" } }, input,
+        h("div", { class: "toolbar", style: { margin: 0 } }, h("span", { class: "faint" }, "From"), since, h("span", { class: "faint" }, "to"), until, entity,
+          h("button", { class: "btn primary", style: { marginLeft: "auto" } }, "Search"))),
+      results);
+    input.focus();
+    if (!query && !params.get("since") && !params.get("until") && !params.get("entity")) {
+      results.append(h("div", { class: "card empty" }, "Search by what you remember, not exact words. Dates and entities narrow it down."));
+      return;
+    }
+    results.append(h("div", { class: "empty" }, "Searching…"));
+    const facts = await api(`/v1/facts?limit=50&${new URLSearchParams([...params].filter(([, value]) => value))}`);
+    const top = Math.max(...facts.map(fact => fact.score || 0), 0) || 1;
+    results.replaceChildren(
+      h("div", { class: "toolbar" }, h("span", { class: "muted" }, `${facts.length} result${facts.length === 1 ? "" : "s"}`),
+        query ? h("span", { class: "badge", style: { "--c": state.mode === "hybrid" ? "var(--ok)" : "var(--warn)" } }, state.mode === "hybrid" ? "keyword + meaning" : "keyword only") : null),
+      factList(facts, { score: undefined, empty: "Nothing matched. Try other words or a wider date range." }));
+    if (query) results.querySelectorAll(".row").forEach((row, index) => {
+      const bar = h("div", { class: "score", title: `Score ${facts[index].score}` }, h("i", { style: { width: `${Math.round((facts[index].score || 0) / top * 100)}%` } }));
+      row.querySelector(".side").prepend(bar);
     });
-    document.querySelector("#search").addEventListener("submit", async event => {
-      event.preventDefault();
-      try { await load(); status.textContent = "Memory loaded."; }
-      catch (error) { status.textContent = error.message; }
+  }
+
+  async function sources_() {
+    if (!state.sources) state.sources = await api("/v1/sources?preview=240");
+    return state.sources;
+  }
+  async function sourcesView(params) {
+    loading();
+    const sources = await sources_();
+    const filter = params.get("status") || "all";
+    const counts = { all: sources.length, pending: 0, done: 0, errors: 0 };
+    for (const source of sources) { counts[source.status === "done" ? "done" : "pending"] += 1; if (source.error) counts.errors += 1; }
+    const shown = sources.filter(source => filter === "all" || (filter === "errors" ? source.error : filter === "done" ? source.status === "done" : source.status !== "done"));
+    const statusColor = source => source.error ? "var(--danger)" : source.status === "done" ? "var(--ok)" : "var(--warn)";
+    page(head("Sources", "Transcripts and notes your agents captured. Facts are extracted from these."),
+      h("div", { class: "toolbar" }, h("div", { class: "seg" }, ["all", "done", "pending", "errors"].map(name =>
+        h("button", { class: filter === name ? "on" : "", onclick: () => go(`#/sources?status=${name}`) }, `${name[0].toUpperCase()}${name.slice(1)} · ${counts[name]}`)))),
+      shown.length ? h("div", { class: "card list" }, shown.map(source => h("div", { class: "row", onclick: () => openSource(source.id) },
+        h("div", { class: "when" }, relative(source.recorded_at)),
+        h("div", { style: { minWidth: 0 } }, h("div", { style: { display: "flex", gap: "8px", alignItems: "center" } },
+          h("span", { class: "dot", style: { "--c": statusColor(source) } }), h("strong", { style: { fontWeight: 500 } }, source.agent),
+          h("span", { class: "faint", style: { fontSize: "12px" } }, size(source.size ?? source.text.length))),
+          h("div", { class: "preview" }, source.error ? `⚠ ${source.error}` : source.text.replace(/\s+/g, " "))),
+        h("div", { class: "side" }, h("span", { class: "badge", style: { "--c": statusColor(source) } }, source.error ? "error" : source.status)))))
+        : h("div", { class: "card empty" }, "No sources here."));
+  }
+
+  async function historyData() {
+    if (!state.history) state.history = await api("/v1/history");
+    return state.history;
+  }
+  async function historyView() {
+    loading();
+    const history = await historyData();
+    const replaced = new Set(history.map(fact => fact.supersedes).filter(Boolean));
+    const changes = history.filter(fact => fact.supersedes || replaced.has(fact.id));
+    page(head("History", "Every version of every fact. Nothing is overwritten: corrections and updates replace a fact and keep the old one."),
+      h("h2", {}, `Updated facts · ${changes.filter(fact => fact.supersedes).length}`),
+      factList(changes.slice(0, 200).map(fact => fact), { empty: "No fact has been updated yet." }));
+    $("#main").querySelectorAll(".row").forEach((row, index) => { if (replaced.has(changes[index].id)) row.classList.add("superseded"); });
+  }
+
+  async function agentsView() {
+    loading();
+    const clients = await api("/v1/clients");
+    const active = clients.filter(client => !client.revoked_at);
+    const revoked = clients.filter(client => client.revoked_at);
+    const card = client => h("div", { class: "row", style: { cursor: "default" } },
+      h("div", { class: "when" }, day(client.created_at)),
+      h("div", {}, h("strong", { style: { fontWeight: 500 } }, client.label), " ", h("span", { class: "badge", style: { "--c": client.role === "owner" ? "var(--accent)" : "var(--muted)" } }, client.role),
+        client.revoked_at ? h("span", { class: "faint", style: { fontSize: "12px", marginLeft: "8px" } }, `revoked ${day(client.revoked_at)}`) : null),
+      h("div", { class: "side" }, client.revoked_at || client.role === "owner" ? null : h("button", { class: "btn danger", onclick: async () => {
+        if (!confirm(`Revoke ${client.label}? It loses access immediately.`)) return;
+        try { await api(`/v1/clients/${encodeURIComponent(client.id)}/revoke`, { method: "POST" }); toast("Access revoked."); agentsView(); } catch (error) { toast(error.message); }
+      } }, "Revoke")));
+    page(head("Agents", "Every token that can read or write your memory. Agents connected through OAuth appear as “oauth: …”.",
+        h("button", { class: "btn primary", onclick: issueDialog }, "New agent token")),
+      factListLike(active.map(card), "No active agents."),
+      revoked.length ? [h("h2", {}, "Revoked"), factListLike(revoked.map(card))] : null);
+  }
+  const factListLike = (rows, empty) => rows.length ? h("div", { class: "card list" }, rows) : h("div", { class: "card empty" }, empty);
+
+  // Drawer
+  function closeOverlay() { $("#overlay").replaceChildren(); }
+  function drawer(title, ...body) {
+    const panel = h("div", { class: "drawer", role: "dialog", "aria-label": title },
+      h("header", {}, h("strong", {}, title), h("button", { class: "btn ghost", style: { marginLeft: "auto" }, onclick: closeOverlay, "aria-label": "Close" }, "✕")),
+      h("div", { class: "body" }, ...body));
+    $("#overlay").replaceChildren(h("div", { class: "scrim", onclick: closeOverlay }), panel);
+    panel.querySelector("button")?.focus();
+    return panel;
+  }
+
+  async function openFact(fact) {
+    const key = entityKeyOf(fact.topic);
+    const chain = h("div", { class: "chain" }, h("div", { class: "faint" }, "Loading history…"));
+    const edit = h("textarea", { class: "field" }); edit.value = fact.text;
+    drawer("Fact",
+      h("p", { class: "lead" }, fact.text),
+      h("dl", { class: "kv" },
+        h("dt", {}, "Entity"), h("dd", {}, key ? entityLink(key) : h("span", { class: "faint" }, "none")),
+        h("dt", {}, "Topic"), h("dd", { class: "mono" }, fact.topic || "—"),
+        h("dt", {}, "Happened"), h("dd", {}, fact.occurred_at ? day(fact.occurred_at) : h("span", { class: "faint" }, "unknown")),
+        h("dt", {}, "Learned"), h("dd", {}, `${day(fact.recorded_at)} · ${relative(fact.recorded_at)}`),
+        h("dt", {}, "Sources"), h("dd", { style: { display: "flex", gap: "6px", flexWrap: "wrap" } },
+          (fact.source_ids || [fact.source_id]).map(id => h("button", { class: "chip", style: { cursor: "pointer" }, onclick: () => openSource(id) }, id.slice(0, 10))))),
+      h("div", {}, h("h2", { style: { marginTop: 0 } }, "Versions"), chain),
+      h("form", { style: { display: "grid", gap: "8px" }, onsubmit: async event => {
+        event.preventDefault();
+        try {
+          await api(`/v1/facts/${encodeURIComponent(fact.id)}/correct`, { method: "POST", body: JSON.stringify({ text: edit.value }) });
+          state.history = null; closeOverlay(); toast("Correction saved. The old version stays in history."); route();
+        } catch (error) { toast(error.message); }
+      } }, h("label", { class: "stack" }, "Correct this fact", edit), h("div", {}, h("button", { class: "btn primary" }, "Save correction"))));
+    try {
+      const history = await historyData();
+      const byId = new Map(history.map(item => [item.id, item]));
+      const successor = new Map(history.filter(item => item.supersedes).map(item => [item.supersedes, item]));
+      let first = byId.get(fact.id) || fact;
+      while (first.supersedes && byId.has(first.supersedes)) first = byId.get(first.supersedes);
+      const versions = [];
+      for (let item = first; item; item = successor.get(item.id)) versions.push(item);
+      chain.replaceChildren(...versions.reverse().map((item, index) => h("div", { class: `item${index === 0 ? " current" : ""}` },
+        h("div", {}, item.text), h("div", { class: "faint", style: { fontSize: "12px", marginTop: "4px" } },
+          `${index === 0 ? "Current" : "Replaced"} · learned ${day(item.recorded_at)}${item.occurred_at ? ` · happened ${day(item.occurred_at)}` : ""}`))));
+      if (versions.length === 1) chain.append(h("div", { class: "faint", style: { fontSize: "12px" } }, "Never updated."));
+    } catch (error) { chain.replaceChildren(h("div", { class: "faint" }, error.message)); }
+  }
+
+  async function openSource(id) {
+    const panel = drawer("Source", h("div", { class: "faint" }, "Loading…"));
+    try {
+      const source = await api(`/v1/sources/${encodeURIComponent(id)}`);
+      const body = panel.querySelector(".body");
+      body.replaceChildren(
+        h("dl", { class: "kv" },
+          h("dt", {}, "Agent"), h("dd", {}, source.agent),
+          h("dt", {}, "Captured"), h("dd", {}, `${day(source.recorded_at)} · ${relative(source.recorded_at)}`),
+          h("dt", {}, "Status"), h("dd", {}, source.status, source.attempts ? ` · ${source.attempts} failed attempt${source.attempts === 1 ? "" : "s"}` : ""),
+          source.error ? [h("dt", {}, "Error"), h("dd", { style: { color: "var(--danger)" } }, source.error)] : null,
+          h("dt", {}, "Size"), h("dd", {}, size(source.text.length)),
+          h("dt", {}, "Id"), h("dd", { class: "mono" }, source.id)),
+        h("div", { class: "source-text" }, source.text.length > 200000 ? `${source.text.slice(0, 200000)}\n\n… ${size(source.text.length - 200000)} more` : source.text),
+        h("div", {}, h("button", { class: "btn danger", onclick: async () => {
+          if (!confirm("Delete this source? Facts only it supports are deleted too; facts other sources support stay.")) return;
+          try { await api(`/v1/sources/${encodeURIComponent(source.id)}`, { method: "DELETE" }); state.sources = state.history = null; closeOverlay(); toast("Source deleted."); await refreshEntities(); route(); }
+          catch (error) { toast(error.message); }
+        } }, "Delete source")));
+    } catch (error) { panel.querySelector(".body").replaceChildren(h("div", { class: "faint" }, error.message)); }
+  }
+
+  function aliasDialog(entity) {
+    const input = h("input", { class: "field", placeholder: "e.g. a repository name", required: true });
+    drawer(`Add an alias to ${entity.name}`,
+      h("p", { class: "muted", style: { margin: 0 } }, "An alias is another name for this entity, such as a repository name. Briefs for that repository then lead with this entity's summary."),
+      h("form", { style: { display: "grid", gap: "10px" }, onsubmit: async event => {
+        event.preventDefault();
+        try { await api(`/v1/entities/${encodeURIComponent(entity.key)}/aliases`, { method: "POST", body: JSON.stringify({ alias: input.value }) }); closeOverlay(); toast("Alias added."); route(); }
+        catch (error) { toast(error.message); }
+      } }, input, h("div", {}, h("button", { class: "btn primary" }, "Add alias"))));
+    input.focus();
+  }
+  function mergeDialog(entity) {
+    const target = h("select", { class: "field", required: true }, h("option", { value: "" }, "Choose an entity"),
+      state.entities.filter(item => item.key !== entity.key && item.key !== "owner" && item.kind === entity.kind).concat(
+        state.entities.filter(item => item.key !== entity.key && item.key !== "owner" && item.kind !== entity.kind))
+        .map(item => h("option", { value: item.key }, `${item.name} · ${item.kind} · ${item.fact_count} facts`)));
+    drawer(`Merge ${entity.name}`,
+      h("div", { class: "notice" }, `All ${entity.fact_count} facts of ${entity.key} move to the entity you choose, and facts extracted later under ${entity.key} land there too. This cannot be undone from here.`),
+      h("form", { style: { display: "grid", gap: "10px" }, onsubmit: async event => {
+        event.preventDefault();
+        if (!target.value || !confirm(`Merge ${entity.key} into ${target.value}?`)) return;
+        try {
+          const result = await api(`/v1/entities/${encodeURIComponent(entity.key)}/merge`, { method: "POST", body: JSON.stringify({ into: target.value }) });
+          closeOverlay(); toast("Merged."); await refreshEntities(); go(`#/entity/${encodeURIComponent(result.key)}`);
+        } catch (error) { toast(error.message); }
+      } }, h("label", { class: "stack" }, "Merge into", target), h("div", {}, h("button", { class: "btn primary" }, "Merge"))));
+  }
+  function issueDialog() {
+    const label = h("input", { class: "field", placeholder: "e.g. hermes on claw", required: true, maxlength: 100 });
+    const panel = drawer("New agent token",
+      h("p", { class: "muted", style: { margin: 0 } }, "An agent token can capture sources and read facts and briefs. It cannot correct, delete or manage access."),
+      h("form", { style: { display: "grid", gap: "10px" }, onsubmit: async event => {
+        event.preventDefault();
+        try {
+          const client = await api("/v1/clients", { method: "POST", body: JSON.stringify({ label: label.value, role: "agent" }) });
+          panel.querySelector(".body").replaceChildren(
+            h("div", { class: "notice" }, "Copy this token into the agent's configuration now. It is shown once and never stored in readable form."),
+            h("div", { class: "token-box" }, client.token),
+            h("div", { style: { display: "flex", gap: "8px" } },
+              h("button", { class: "btn primary", onclick: async () => { await navigator.clipboard.writeText(client.token); toast("Copied."); } }, "Copy"),
+              h("button", { class: "btn", onclick: () => { closeOverlay(); agentsView(); } }, "Done")));
+        } catch (error) { toast(error.message); }
+      } }, h("label", { class: "stack" }, "Name", label), h("div", {}, h("button", { class: "btn primary" }, "Create token"))));
+    label.focus();
+  }
+
+  // Command palette
+  function openPalette() {
+    const input = h("input", { placeholder: "Jump to an entity or search your memory…", "aria-label": "Search" });
+    const results = h("div", { class: "results" });
+    let options = [], selected = 0;
+    function render() {
+      const needle = input.value.trim().toLowerCase();
+      const matches = state.entities.filter(entity => !needle || `${entity.name} ${entity.key} ${entity.aliases.join(" ")}`.toLowerCase().includes(needle)).slice(0, 8);
+      options = [
+        ...(needle ? [{ label: `Search facts for “${input.value.trim()}”`, glyph: "→", hint: "Enter", run: () => go(`#/search?q=${encodeURIComponent(input.value.trim())}`) }] : []),
+        ...matches.map(entity => ({ label: entity.key === "owner" ? "You" : entity.name, glyph: GLYPHS[entity.kind] || "•", color: `var(--${entity.kind})`,
+          hint: `${entity.kind} · ${entity.fact_count}`, run: () => go(`#/entity/${encodeURIComponent(entity.key)}`) })),
+        ...(!needle ? [["Overview", "⌂", "#/"], ["Sources", "⇣", "#/sources"], ["History", "↺", "#/history"], ["Agents", "⚿", "#/agents"]]
+          .map(([label, glyph, href]) => ({ label, glyph, hint: "Go to", run: () => go(href) })) : []),
+      ];
+      selected = Math.min(selected, Math.max(options.length - 1, 0));
+      results.replaceChildren(...options.map((option, index) => h("div", { class: `opt${index === selected ? " sel" : ""}`,
+        onmousemove: () => { if (selected !== index) { selected = index; render(); } }, onclick: () => { closeOverlay(); option.run(); } },
+        h("span", { class: "glyph", style: option.color ? { color: option.color } : null }, option.glyph), option.label, h("span", { class: "hint" }, option.hint))));
+      if (!options.length) results.append(h("div", { class: "empty" }, "No match."));
+    }
+    input.addEventListener("input", () => { selected = 0; render(); });
+    input.addEventListener("keydown", event => {
+      if (event.key === "ArrowDown") { selected = Math.min(selected + 1, options.length - 1); render(); event.preventDefault(); }
+      if (event.key === "ArrowUp") { selected = Math.max(selected - 1, 0); render(); event.preventDefault(); }
+      if (event.key === "Enter" && options[selected]) { const option = options[selected]; closeOverlay(); option.run(); }
     });
+    $("#overlay").replaceChildren(h("div", { class: "scrim", onclick: closeOverlay }), h("div", { class: "palette", role: "dialog", "aria-label": "Command palette" }, input, results));
+    render(); input.focus();
+  }
+
+  // Routing
+  function go(hash, replace) {
+    // Same hash, or a replace: no hashchange event fires, so route directly.
+    if (replace) { history.replaceState(null, "", hash); route(); }
+    else if (location.hash === hash) route();
+    else location.hash = hash;
+  }
+  async function route() {
+    if (!token) return;
+    closeOverlay();
+    const [path, query = ""] = (location.hash.slice(1) || "/").split("?");
+    const params = new URLSearchParams(query);
+    renderNav();
+    try {
+      if (path.startsWith("/entity/")) await entityView(decodeURIComponent(path.slice(8)));
+      else if (path === "/search") await searchView(params);
+      else if (path === "/sources") await sourcesView(params);
+      else if (path === "/history") await historyView();
+      else if (path === "/agents") await agentsView();
+      else await overview();
+    } catch (error) { if (token) failed(error); }
+  }
+  window.addEventListener("hashchange", route);
+
+  function lock() {
+    token = ""; Object.assign(state, { entities: [], sources: null, history: null, clients: null });
+    $("#main").replaceChildren(); closeOverlay();
+    $("#app").classList.add("hidden"); $("#login").classList.remove("hidden"); $("#token").focus();
+  }
+  $("#lock").addEventListener("click", lock);
+  $("#open-palette").addEventListener("click", openPalette);
+  document.addEventListener("keydown", event => {
+    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k" && token) { event.preventDefault(); openPalette(); }
+    else if (event.key === "/" && token && !/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName)) { event.preventDefault(); openPalette(); }
+    else if (event.key === "Escape") closeOverlay();
+  });
+
+  // Theme: follows the system until toggled; only the theme is remembered, never the token.
+  const savedTheme = localStorage.getItem("archivum-theme");
+  const systemLight = matchMedia("(prefers-color-scheme: light)");
+  const applyTheme = () => { document.documentElement.dataset.theme = savedTheme || (systemLight.matches ? "light" : "dark"); };
+  applyTheme(); systemLight.addEventListener("change", applyTheme);
+  $("#theme").addEventListener("click", () => {
+    const next = document.documentElement.dataset.theme === "light" ? "dark" : "light";
+    document.documentElement.dataset.theme = next; localStorage.setItem("archivum-theme", next);
+  });
+
+  $("#login-form").addEventListener("submit", async event => {
+    event.preventDefault();
+    token = $("#token").value.trim();
+    $("#login-error").textContent = "";
+    try {
+      const me = await fetch("/v1/clients", { headers: { "Authorization": `Bearer ${token}` } });
+      if (me.status === 401) throw new Error("That token is not valid.");
+      if (me.status === 403) throw new Error("This is an agent token. The console needs the owner token.");
+      if (!me.ok) throw new Error(`Server error (${me.status})`);
+      await refreshEntities();
+      $("#token").value = "";
+      $("#login").classList.add("hidden"); $("#app").classList.remove("hidden");
+      await route();
+    } catch (error) { token = ""; $("#login-error").textContent = error.message; }
+  });
   </script>
 </body>
 </html>

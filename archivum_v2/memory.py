@@ -196,6 +196,11 @@ class Memory:
             row = database.execute("SELECT status FROM sources WHERE id = ?", (source_id,)).fetchone()
             return row["status"] if row else None
 
+    def source(self, source_id):
+        with self.connect() as database:
+            row = database.execute("SELECT * FROM sources WHERE id = ?", (source_id,)).fetchone()
+        return dict(row) if row else None
+
     def sources(self):
         with self.connect() as database:
             return [dict(row) for row in database.execute("SELECT * FROM sources ORDER BY recorded_at DESC")]

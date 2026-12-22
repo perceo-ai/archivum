@@ -256,8 +256,20 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None)
         return capture(Capture(agent=f"ingest:{payload.source}", external_id=payload.event_id, text=payload.text), principal)
 
     @app.get("/v1/sources", dependencies=[Depends(owner)])
-    def sources():
-        return memory.sources()
+    def sources(preview: int = 0):
+        """All sources, newest first. `preview` cuts each text to that many characters (and adds
+        `size`), so the console does not download every transcript in full."""
+        listed = memory.sources()
+        if preview > 0:
+            listed = [{**source, "size": len(source["text"]), "text": source["text"][:preview]} for source in listed]
+        return listed
+
+    @app.get("/v1/sources/{source_id}", dependencies=[Depends(owner)])
+    def source(source_id: str):
+        found = memory.source(source_id)
+        if not found:
+            raise HTTPException(status_code=404, detail="Source not found")
+        return found
 
     @app.delete("/v1/sources/{source_id}", status_code=204, dependencies=[Depends(owner)])
     def delete_source(source_id: str):
