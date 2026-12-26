@@ -430,8 +430,11 @@ class Memory:
     def authenticate(self, token):
         with self.connect() as database:
             row = database.execute(
-                "SELECT id, label, role, scope_id, user_id, permitted_audiences, purpose FROM clients WHERE token_hash = ? AND revoked_at IS NULL",
-                                   (hashlib.sha256(token.encode()).hexdigest(),)).fetchone()
+                "SELECT c.id, c.label, c.role, c.scope_id, c.user_id, c.permitted_audiences, c.purpose "
+                "FROM clients c JOIN users u ON u.id = c.user_id "
+                "WHERE c.token_hash = ? AND c.revoked_at IS NULL AND u.state = 'active'",
+                (hashlib.sha256(token.encode()).hexdigest(),),
+            ).fetchone()
             return self._client_dict(row) if row else None
 
     def clients(self, scope_id=DEFAULT_SCOPE):
@@ -551,12 +554,15 @@ class Memory:
                         continue
                 predecessor_id = fact.get("supersedes")
                 predecessor = database.execute(
-                    "SELECT * FROM facts f WHERE f.scope_id = ? AND f.id = ? "
+                    "SELECT * FROM facts f WHERE f.scope_id = ? AND f.project_id IS ? AND f.id = ? "
                     "AND NOT EXISTS (SELECT 1 FROM facts child WHERE child.scope_id = f.scope_id AND child.supersedes = f.id)",
-                    (source_scope, predecessor_id),
+                    (source_scope, source["project_id"], predecessor_id),
                 ).fetchone() if predecessor_id else None
                 old_time = event_time(predecessor["occurred_at"]) if predecessor else None
-                topic = self._redirect(database, normalize_topic(redact(fact["topic"])) if isinstance(fact.get("topic"), str) else None, source_scope)
+                topic = normalize_topic(redact(fact["topic"])) if isinstance(fact.get("topic"), str) else None
+                if topic and topic.startswith("owner:") and source["author_id"] != DEFAULT_USER:
+                    topic = normalize_topic(f"person:{source['author_id']}:{topic.removeprefix('owner:')}")
+                topic = self._redirect(database, topic, source_scope)
                 # Stored keys may predate normalization, so compare normalized forms.
                 if not predecessor or not topic or topic != normalize_topic(predecessor["topic"]) or not new_time or not old_time or new_time <= old_time:
                     predecessor_id = None

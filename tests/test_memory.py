@@ -90,6 +90,51 @@ def test_company_projects_keep_authorship_and_project_boundaries(memory):
     assert [fact["project_id"] for fact in memory.recall("retry timeout", scope_id="company", project_id=project_b)] == [project_b]
 
 
+def test_supersession_does_not_cross_project_boundaries(memory):
+    memory.upsert_user("alice", "Alice", workspace_role="member")
+    memory.upsert_user("bob", "Bob", workspace_role="member")
+    project_a = memory.upsert_project("project-a", "Project A")["id"]
+    project_b = memory.upsert_project("project-b", "Project B")["id"]
+    a_source = memory.capture("manual", "a", "A setting", scope_id="company", author_id="alice", project_id=project_a)
+    memory.apply(a_source, [{"text": "Retry limit is 3", "topic": "project:retry:limit", "occurred_at": "2026-01-01"}], scope_id="company")
+    a_fact = memory.recall("retry", scope_id="company", project_id=project_a)[0]
+    b_source = memory.capture("manual", "b", "B setting", scope_id="company", author_id="bob", project_id=project_b)
+    memory.apply(
+        b_source,
+        [{"text": "Retry limit is 9", "topic": "project:retry:limit", "occurred_at": "2026-02-01", "supersedes": a_fact["id"]}],
+        scope_id="company",
+    )
+
+    assert [fact["text"] for fact in memory.recall("retry", scope_id="company", project_id=project_a)] == ["Retry limit is 3"]
+    assert [fact["text"] for fact in memory.recall("retry", scope_id="company", project_id=project_b)] == ["Retry limit is 9"]
+
+
+def test_owner_topics_are_normalized_to_the_authenticated_author(memory):
+    memory.upsert_user("alice", "Alice", workspace_role="member")
+    memory.upsert_user("bob", "Bob", workspace_role="member")
+    alice = memory.capture("manual", "alice", "Alice editor", scope_id="company", author_id="alice")
+    memory.apply(alice, [{"text": "Alice prefers vim", "topic": "owner:editor", "occurred_at": "2026-01-01"}], scope_id="company")
+    alice_fact = memory.recall("vim", scope_id="company")[0]
+    bob = memory.capture("manual", "bob", "Bob editor", scope_id="company", author_id="bob")
+    memory.apply(
+        bob,
+        [{"text": "Bob prefers emacs", "topic": "owner:editor", "occurred_at": "2026-02-01", "supersedes": alice_fact["id"]}],
+        scope_id="company",
+    )
+
+    results = memory.recall("prefers", scope_id="company")
+    assert {fact["text"] for fact in results} == {"Alice prefers vim", "Bob prefers emacs"}
+    assert {fact["topic"] for fact in results} == {"person:alice:editor", "person:bob:editor"}
+
+
+def test_disabled_users_cannot_authenticate_clients(memory):
+    memory.upsert_user("bob", "Bob", workspace_role="member")
+    client = memory.issue_client("bob laptop", "agent", user_id="bob")
+    assert memory.authenticate(client["token"]) is not None
+    memory.upsert_user("bob", "Bob", state="disabled", workspace_role="member")
+    assert memory.authenticate(client["token"]) is None
+
+
 def test_private_entity_redirect_does_not_rewrite_company_topics(memory):
     private = memory.capture("manual", "private", "Private old project")
     memory.apply(private, [{"text": "Private old project fact", "topic": "project:old:name"}])
