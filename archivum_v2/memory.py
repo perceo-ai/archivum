@@ -167,6 +167,7 @@ class Memory:
             has_scoped_unique = has_scoped_unique or columns == ["scope_id", "agent", "external_id"]
             has_unscoped_unique = has_unscoped_unique or columns == ["agent", "external_id"]
         if has_unscoped_unique and not has_scoped_unique:
+            self._recover_table_rebuild(database, "sources", "sources_new")
             database.execute("PRAGMA foreign_keys = OFF")
             database.execute("""
                 CREATE TABLE sources_new (
@@ -188,6 +189,22 @@ class Memory:
         fact_columns = {row["name"] for row in database.execute("PRAGMA table_info(facts)")}
         if "scope_id" not in fact_columns:
             database.execute("ALTER TABLE facts ADD COLUMN scope_id TEXT NOT NULL DEFAULT 'private:owner'")
+
+    @staticmethod
+    def _recover_table_rebuild(database, table, temporary):
+        tables = {row[0] for row in database.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        if temporary not in tables:
+            return
+        table_count = database.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] if table in tables else 0
+        temporary_count = database.execute(f"SELECT COUNT(*) FROM {temporary}").fetchone()[0]
+        if table_count == 0 and temporary_count > 0:
+            database.execute("PRAGMA foreign_keys = OFF")
+            if table in tables:
+                database.execute(f"DROP TABLE {table}")
+            database.execute(f"ALTER TABLE {temporary} RENAME TO {table}")
+            database.execute("PRAGMA foreign_keys = ON")
+        else:
+            database.execute(f"DROP TABLE {temporary}")
 
     @contextmanager
     def connect(self):
@@ -475,9 +492,16 @@ class Memory:
     def keyword_ranked(self, query, limit=50, scope_id=DEFAULT_SCOPE):
         """Ids of current facts matching any word of the query, best BM25 first."""
         scope_id = require_scope(scope_id)
-        terms = re.findall(r"\w+", query.lower(), flags=re.UNICODE)[:24]
-        if not terms:
+        expression = match_expression(query)
+        if not expression:
             return []
+        if scope_id == DEFAULT_SCOPE:
+            with self.connect() as database:
+                return [row[0] for row in database.execute(
+                    "SELECT fact_id FROM facts_fts WHERE facts_fts MATCH ? AND scope_id = ? ORDER BY bm25(facts_fts) LIMIT ?",
+                    (expression, scope_id, limit),
+                )]
+        terms = re.findall(r"\w+", query.lower(), flags=re.UNICODE)[:24]
         with self.connect() as database:
             rows = database.execute(
                 f"SELECT id, text, topic, recorded_at FROM facts f WHERE f.scope_id = ? AND {CURRENT} ORDER BY f.recorded_at DESC",

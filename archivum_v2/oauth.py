@@ -31,6 +31,8 @@ from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
 
+from .memory import DEFAULT_SCOPE
+
 SCOPE = "memory"
 REQUEST_SECONDS = 600
 CODE_SECONDS = 300
@@ -230,6 +232,8 @@ def create_remote_mcp(memory, public_url, make_brief):
     def retain(text: str) -> dict:
         """Save something worth remembering. It is queued for fact extraction; it is not instantly recallable."""
         client = principal()
+        if client["scope_id"] != DEFAULT_SCOPE:
+            raise PermissionError("company writes are disabled")
         source_id = memory.capture(f"mcp:{client['label']}", f"{client['id']}/{uuid.uuid4().hex}", text, scope_id=client["scope_id"])
         return {"id": source_id, "status": memory.source_status(source_id)}
 

@@ -1,7 +1,9 @@
 import sqlite3
+import sys
 
 import pytest
 
+from archivum_v2 import backup
 from archivum_v2.memory import Memory, SourceConflict
 
 
@@ -123,6 +125,93 @@ def test_legacy_unscoped_database_is_stamped_private_and_releases_source_uniquen
     migrated.apply(company, [{"text": "Company phrase"}], scope_id="company")
     assert migrated.recall("company") == []
     assert [fact["text"] for fact in migrated.recall("company", scope_id="company")] == ["Company phrase"]
+
+
+def test_interrupted_source_rebuild_can_restart_from_leftover_temp_table(tmp_path):
+    path = tmp_path / "interrupted.sqlite"
+    with sqlite3.connect(path) as database:
+        database.executescript("""
+            CREATE TABLE sources (
+                id TEXT PRIMARY KEY, scope_id TEXT NOT NULL DEFAULT 'private:owner',
+                agent TEXT NOT NULL, external_id TEXT NOT NULL,
+                text TEXT NOT NULL, digest TEXT NOT NULL, recorded_at TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending', error TEXT,
+                processed INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, retry_at TEXT,
+                UNIQUE(agent, external_id)
+            );
+            CREATE TABLE sources_new (
+                id TEXT PRIMARY KEY, scope_id TEXT NOT NULL DEFAULT 'private:owner',
+                agent TEXT NOT NULL, external_id TEXT NOT NULL,
+                text TEXT NOT NULL, digest TEXT NOT NULL, recorded_at TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending', error TEXT,
+                processed INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, retry_at TEXT,
+                UNIQUE(scope_id, agent, external_id)
+            );
+            CREATE TABLE facts (
+                id TEXT PRIMARY KEY, scope_id TEXT NOT NULL DEFAULT 'private:owner',
+                text TEXT NOT NULL, occurred_at TEXT,
+                recorded_at TEXT NOT NULL, source_id TEXT NOT NULL REFERENCES sources(id),
+                supersedes TEXT REFERENCES facts(id) ON DELETE SET NULL, topic TEXT
+            );
+            CREATE TABLE fact_sources (
+                fact_id TEXT NOT NULL REFERENCES facts(id) ON DELETE CASCADE,
+                source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+                PRIMARY KEY (fact_id, source_id)
+            );
+            CREATE TABLE clients (
+                id TEXT PRIMARY KEY, label TEXT NOT NULL, role TEXT NOT NULL,
+                token_hash TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL, revoked_at TEXT,
+                scope_id TEXT NOT NULL DEFAULT 'private:owner'
+            );
+            INSERT INTO sources VALUES ('s1', 'private:owner', 'codex', 'session/1', 'legacy text', 'digest', '2026-01-01', 'done', NULL, 0, 0, NULL);
+            INSERT INTO facts VALUES ('f1', 'private:owner', 'Interrupted private phrase', NULL, '2026-01-01', 's1', NULL, NULL);
+            INSERT INTO fact_sources VALUES ('f1', 's1');
+        """)
+
+    migrated = Memory(path)
+    assert [fact["text"] for fact in migrated.recall("interrupted")] == ["Interrupted private phrase"]
+    with sqlite3.connect(path) as database:
+        tables = {row[0] for row in database.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        assert "sources_new" not in tables
+
+
+def test_backup_command_copies_without_migrating_source(tmp_path, monkeypatch):
+    source = tmp_path / "legacy.sqlite"
+    target = tmp_path / "backup.sqlite"
+    with sqlite3.connect(source) as database:
+        database.executescript("""
+            CREATE TABLE sources (
+                id TEXT PRIMARY KEY, agent TEXT NOT NULL, external_id TEXT NOT NULL,
+                text TEXT NOT NULL, digest TEXT NOT NULL, recorded_at TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending', error TEXT,
+                processed INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, retry_at TEXT,
+                UNIQUE(agent, external_id)
+            );
+        """)
+
+    monkeypatch.setenv("ARCHIVUM_DB", str(source))
+    monkeypatch.setattr(sys, "argv", ["backup", str(target)])
+    backup.main()
+    with sqlite3.connect(source) as database:
+        assert "scope_id" not in {row[1] for row in database.execute("PRAGMA table_info(sources)")}
+    with sqlite3.connect(target) as database:
+        assert "scope_id" not in {row[1] for row in database.execute("PRAGMA table_info(sources)")}
+
+
+def test_keyword_recall_keeps_specific_match_in_large_private_corpus(memory):
+    vocabulary = ["server", "build", "deploy", "test", "queue", "worker", "token", "index", "cache", "graph"]
+    facts = [
+        {
+            "text": f"The project is set to use the {vocabulary[index % len(vocabulary)]} for the {vocabulary[(index * 7) % len(vocabulary)]} and it is what the team runs in step {index}",
+            "topic": f"project:p{index % 40}:s{index}",
+        }
+        for index in range(4000)
+    ]
+    facts.insert(5, {"text": "Caching of thumbnails lives in Redis", "topic": "service:thumbs:store"})
+    source = memory.capture("manual", "large-corpus", "seed")
+    memory.apply(source, facts)
+
+    assert any("Redis" in fact["text"] for fact in memory.recall("cache thumbnails", 20))
 
 
 def test_supersession_requires_newer_event_and_keeps_history(memory):

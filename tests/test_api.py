@@ -43,8 +43,9 @@ def test_api_reads_and_writes_use_the_authenticated_clients_scope(tmp_path):
             headers=company_headers,
             json={"agent": "codex", "external_id": "session/1", "text": "Company launch code"},
         )
-        assert response.status_code == 202
-        process_pending(memory, app.state.extractor)
+        assert response.status_code == 403
+        company = memory.capture("manual", "company", "Company launch code", scope_id="company")
+        memory.apply(company, [{"text": "Company launch phrase is falcon"}], scope_id="company")
 
         assert client.get("/v1/facts?q=bluebird", headers=company_headers).json() == []
         assert client.get("/v1/facts?q=falcon", headers=private_headers).json() == []

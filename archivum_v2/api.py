@@ -246,6 +246,8 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None)
 
     @app.post("/v1/sources", status_code=202)
     def capture(payload: Capture, principal=Depends(authenticate)):
+        if principal["scope_id"] != DEFAULT_SCOPE:
+            raise HTTPException(status_code=403, detail="Company writes are disabled")
         try:
             source_id = memory.capture(payload.agent, f"{principal['id']}/{payload.external_id}", payload.text, scope_id=principal["scope_id"])
         except SourceConflict as error:
