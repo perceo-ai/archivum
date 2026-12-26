@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from archivum_v2 import backup
+from archivum_v2.migrations import CURRENT_SCHEMA_VERSION, UnsupportedSchemaVersion
 from archivum_v2.memory import Memory, SourceConflict
 
 
@@ -221,12 +222,13 @@ def test_legacy_unscoped_database_is_stamped_private_and_releases_source_uniquen
         """)
 
     migrated = Memory(path)
+    with sqlite3.connect(path) as database:
+        assert database.execute("PRAGMA user_version").fetchone()[0] == CURRENT_SCHEMA_VERSION
     assert [fact["text"] for fact in migrated.recall("legacy")] == ["Legacy private phrase"]
     company = migrated.capture("codex", "session/1", "Company text", scope_id="company")
     migrated.apply(company, [{"text": "Company phrase"}], scope_id="company")
     assert migrated.recall("company") == []
     assert [fact["text"] for fact in migrated.recall("company", scope_id="company")] == ["Company phrase"]
-
 
 def test_interrupted_source_rebuild_can_restart_from_leftover_temp_table(tmp_path):
     path = tmp_path / "interrupted.sqlite"
@@ -373,6 +375,17 @@ def test_keyword_recall_keeps_specific_match_in_large_private_corpus(memory):
     memory.apply(source, facts)
 
     assert any("Redis" in fact["text"] for fact in memory.recall("cache thumbnails", 20))
+
+
+def test_schema_version_is_recorded_and_newer_versions_are_rejected(tmp_path):
+    path = tmp_path / "versioned.sqlite"
+    Memory(path)
+    with sqlite3.connect(path) as database:
+        assert database.execute("PRAGMA user_version").fetchone()[0] == CURRENT_SCHEMA_VERSION
+        database.execute(f"PRAGMA user_version = {CURRENT_SCHEMA_VERSION + 1}")
+
+    with pytest.raises(UnsupportedSchemaVersion):
+        Memory(path)
 
 
 def test_supersession_requires_newer_event_and_keeps_history(memory):

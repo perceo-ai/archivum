@@ -12,6 +12,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from .entities import entity_key, entity_matches, named_in, normalize_name
+from .migrations import run as run_migrations
 from .redaction import redact
 from .search import VectorIndex, normalized, rrf
 from .topics import normalize_topic
@@ -140,12 +141,7 @@ class Memory:
                 );
             """)
             database.execute("BEGIN EXCLUSIVE")
-            self._ensure_scope_columns(database)
-            self._ensure_metadata_columns(database)
-            database.execute(
-                "INSERT OR IGNORE INTO users(id, handle, display_name, state, workspace_role) VALUES (?, ?, ?, 'active', 'admin')",
-                (DEFAULT_USER, DEFAULT_USER, "Owner"),
-            )
+            self._run_migrations(database)
             if "topic" not in {row["name"] for row in database.execute("PRAGMA table_info(facts)")}:
                 database.execute("ALTER TABLE facts ADD COLUMN topic TEXT")
             client_columns = {row["name"] for row in database.execute("PRAGMA table_info(clients)")}
@@ -174,6 +170,16 @@ class Memory:
                 database.execute(SCOPED_FTS_SCHEMA)
             self._sync_index(database)
         self.path.chmod(0o600)
+
+    def _run_migrations(self, database):
+        run_migrations(database, (
+            (1, self._ensure_scope_columns),
+            (2, self._ensure_metadata_columns),
+        ))
+        database.execute(
+            "INSERT OR IGNORE INTO users(id, handle, display_name, state, workspace_role) VALUES (?, ?, ?, 'active', 'admin')",
+            (DEFAULT_USER, DEFAULT_USER, "Owner"),
+        )
 
     def _ensure_scope_columns(self, database):
         source_columns = {row["name"] for row in database.execute("PRAGMA table_info(sources)")}
