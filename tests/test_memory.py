@@ -19,6 +19,55 @@ def test_capture_idempotence_and_conflict(memory):
     assert memory.capture("claude", "machine/session/1", "Next conversation") != source
 
 
+def test_sources_are_idempotent_within_scope_not_across_scopes(memory):
+    private = memory.capture("codex", "session/1", "Private note")
+    company = memory.capture("codex", "session/1", "Company note", scope_id="company")
+    assert company != private
+    assert memory.capture("codex", "session/1", "Company note", scope_id="company") == company
+    with pytest.raises(SourceConflict):
+        memory.capture("codex", "session/1", "Changed company note", scope_id="company")
+
+
+def test_recall_candidates_and_corrections_stay_in_scope(memory):
+    private = memory.capture("manual", "private", "Private queue retry")
+    memory.apply(private, [{"text": "Private retry setting is three attempts", "topic": "project:private:retry"}])
+    company = memory.capture("manual", "company", "Company queue retry", scope_id="company")
+    memory.apply(company, [{"text": "Company retry setting is five attempts", "topic": "project:company:retry"}], scope_id="company")
+
+    assert [fact["text"] for fact in memory.recall("retry")] == ["Private retry setting is three attempts"]
+    assert [fact["text"] for fact in memory.recall("retry", scope_id="company")] == ["Company retry setting is five attempts"]
+    assert [fact["text"] for fact in memory.recall("", scope_id="company")] == ["Company retry setting is five attempts"]
+    assert [fact["text"] for fact in memory.candidates("retry setting", scope_id="company")] == ["Company retry setting is five attempts"]
+
+    private_id = memory.recall("retry")[0]["id"]
+    with pytest.raises(ValueError):
+        memory.correct(private_id, "Company should not correct private data", scope_id="company")
+
+
+def test_private_entity_redirect_does_not_rewrite_company_topics(memory):
+    private = memory.capture("manual", "private", "Private old project")
+    memory.apply(private, [{"text": "Private old project fact", "topic": "project:old:name"}])
+    memory.merge_entity("project:old", "project:new")
+    company = memory.capture("manual", "company", "Company old project", scope_id="company")
+    memory.apply(company, [{"text": "Company old project fact", "topic": "project:old:name"}], scope_id="company")
+
+    assert memory.recall("company", entity="project:old", scope_id="company")[0]["topic"] == "project:old:name"
+    assert memory.recall("company", entity="project:new", scope_id="company") == []
+
+
+def test_private_entity_merge_does_not_rewrite_existing_company_topics(memory):
+    private = memory.capture("manual", "private", "Private old project")
+    memory.apply(private, [{"text": "Private old project fact", "topic": "project:old:name"}])
+    company = memory.capture("manual", "company", "Company old project", scope_id="company")
+    memory.apply(company, [{"text": "Company old project fact", "topic": "project:old:name"}], scope_id="company")
+
+    memory.merge_entity("project:old", "project:new")
+
+    assert memory.recall("private", entity="project:new")[0]["topic"] == "project:new:name"
+    assert memory.recall("company", entity="project:old", scope_id="company")[0]["topic"] == "project:old:name"
+    assert memory.recall("company", entity="project:new", scope_id="company") == []
+
+
 def test_api_sources_redact_known_secret_shapes_before_storage(memory):
     secret = "ghp_" + "a" * 30
     memory.capture("manual", "secret-test", f"Here is my token: {secret}")
@@ -36,6 +85,44 @@ def test_facts_persist_with_provenance_and_current_recall(memory, tmp_path):
     assert fact["recorded_at"]
     assert restarted.recall("unrelated") == []
     assert restarted.pending() == []
+
+
+def test_legacy_unscoped_database_is_stamped_private_and_releases_source_uniqueness(tmp_path):
+    path = tmp_path / "legacy.sqlite"
+    with sqlite3.connect(path) as database:
+        database.executescript("""
+            CREATE TABLE sources (
+                id TEXT PRIMARY KEY, agent TEXT NOT NULL, external_id TEXT NOT NULL,
+                text TEXT NOT NULL, digest TEXT NOT NULL, recorded_at TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending', error TEXT,
+                processed INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, retry_at TEXT,
+                UNIQUE(agent, external_id)
+            );
+            CREATE TABLE facts (
+                id TEXT PRIMARY KEY, text TEXT NOT NULL, occurred_at TEXT,
+                recorded_at TEXT NOT NULL, source_id TEXT NOT NULL REFERENCES sources(id),
+                supersedes TEXT REFERENCES facts(id) ON DELETE SET NULL, topic TEXT
+            );
+            CREATE TABLE fact_sources (
+                fact_id TEXT NOT NULL REFERENCES facts(id) ON DELETE CASCADE,
+                source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+                PRIMARY KEY (fact_id, source_id)
+            );
+            CREATE TABLE clients (
+                id TEXT PRIMARY KEY, label TEXT NOT NULL, role TEXT NOT NULL,
+                token_hash TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL, revoked_at TEXT
+            );
+            INSERT INTO sources VALUES ('s1', 'codex', 'session/1', 'legacy text', 'digest', '2026-01-01', 'done', NULL, 0, 0, NULL);
+            INSERT INTO facts VALUES ('f1', 'Legacy private phrase', NULL, '2026-01-01', 's1', NULL, NULL);
+            INSERT INTO fact_sources VALUES ('f1', 's1');
+        """)
+
+    migrated = Memory(path)
+    assert [fact["text"] for fact in migrated.recall("legacy")] == ["Legacy private phrase"]
+    company = migrated.capture("codex", "session/1", "Company text", scope_id="company")
+    migrated.apply(company, [{"text": "Company phrase"}], scope_id="company")
+    assert migrated.recall("company") == []
+    assert [fact["text"] for fact in migrated.recall("company", scope_id="company")] == ["Company phrase"]
 
 
 def test_supersession_requires_newer_event_and_keeps_history(memory):

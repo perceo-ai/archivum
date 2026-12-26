@@ -87,7 +87,7 @@ def test_remote_tools_run_off_the_event_loop(tmp_path, monkeypatch):
     slow.model = "fake"
     memory.attach_embedder(slow)
     monkeypatch.setattr(oauth, "get_access_token", lambda: SimpleNamespace(subject=client["id"]))
-    server, _ = oauth.create_remote_mcp(memory, "http://localhost", lambda q, repo="": "brief")
+    server, _ = oauth.create_remote_mcp(memory, "http://localhost", lambda q, repo="", scope_id="private:owner": "brief")
 
     async def both():
         started = time.monotonic()

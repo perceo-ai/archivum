@@ -100,6 +100,22 @@ def test_approved_agent_retains_recalls_and_briefs_but_cannot_correct(tmp_path):
         assert any(c["label"] == "oauth: Instinct" and c["role"] == "agent" for c in memory.clients())
 
 
+def test_oauth_approval_preserves_the_approving_owner_scope(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    company_owner = memory.issue_client("company owner", "owner", scope_id="company")["token"]
+    private = memory.capture("manual", "private", "Private Tokyo note")
+    memory.apply(private, [{"text": "Private Tokyo phrase"}])
+    company = memory.capture("manual", "company", "Company Tokyo note", scope_id="company")
+    memory.apply(company, [{"text": "Company Tokyo phrase"}], scope_id="company")
+    app = create_app(memory, lambda text, candidates: [], worker=False, public_url=PUBLIC)
+    with TestClient(app, base_url=PUBLIC) as client:
+        tokens = approve(client, company_owner, register(client))
+        agent = next(c for c in memory.clients(scope_id="company") if c["label"] == "oauth: Instinct")
+        assert agent["scope_id"] == "company"
+        recalled = payload(call(client, tokens["access_token"], "recall", {"query": "Tokyo"}))
+        assert [fact["text"] for fact in recalled["facts"]] == ["Company Tokyo phrase"]
+
+
 def test_refresh_rotates_and_owner_revocation_cuts_access(tmp_path):
     memory, owner, app = setup(tmp_path)
     with TestClient(app, base_url=PUBLIC) as client:

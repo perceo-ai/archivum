@@ -66,11 +66,18 @@ class VectorIndex:
         # (key, ids, matrix), replaced as one value so concurrent searches never see a mix.
         self.state = (None, [], np.zeros((0, 0), dtype="<f4"))
 
-    def load(self, memory):
-        key = memory.vector_state()
+    def load(self, memory, scope_id="private:owner"):
+        try:
+            key = memory.vector_state(scope_id=scope_id)
+        except TypeError:  # Compatibility for tiny test doubles that predate scoped vectors.
+            key = memory.vector_state()
         if key == self.state[0]:
             return self
-        rows = memory.vectors_for(key[-1])
+        model = key[-2] if len(key) > 4 else key[-1]
+        try:
+            rows = memory.vectors_for(model, scope_id=scope_id)
+        except TypeError:
+            rows = memory.vectors_for(model)
         matrix = np.vstack([np.frombuffer(blob, dtype="<f4") for _, blob in rows]) if rows else np.zeros((0, 0), dtype="<f4")
         self.state = (key, [fact_id for fact_id, _ in rows], matrix)
         return self

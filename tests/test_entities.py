@@ -103,7 +103,7 @@ def test_existing_databases_get_entities_backfilled(tmp_path):
     assert dirty(reopened) == {"project:archivum"}
 
 
-def test_entity_routes_need_agent_access_and_merge_needs_owner(tmp_path):
+def test_entity_routes_are_read_only_until_entity_scopes_are_migrated(tmp_path):
     memory = Memory(tmp_path / "brain.sqlite")
     store(memory, "a", {"text": "Archivum deploys with rsync", "topic": "project:archivum:deploy"},
           {"text": "Old name fact", "topic": "project:archivum-v2:deploy-host"})
@@ -118,11 +118,9 @@ def test_entity_routes_need_agent_access_and_merge_needs_owner(tmp_path):
         assert client.get("/v1/entities/project:nothing", headers=agent).status_code == 404
         assert client.post("/v1/entities/project:archivum-v2/merge", headers=agent, json={"into": "project:archivum"}).status_code == 403
         assert client.post("/v1/entities/project:archivum/aliases", headers=agent, json={"alias": "brain"}).status_code == 403
-        assert client.post("/v1/entities/project:archivum-v2/merge", headers=owner, json={"into": "project:archivum"}).status_code == 200
-        assert client.post("/v1/entities/project:archivum/merge", headers=owner, json={"into": "project:archivum"}).status_code == 422
-        assert client.post("/v1/entities/project:archivum/aliases", headers=owner, json={"alias": "brain"}).status_code == 200
-        assert {entity["key"] for entity in client.get("/v1/entities", headers=agent).json()} == {"project:archivum"}
-        assert len(client.get("/v1/entities/project:archivum-v2", headers=agent).json()["facts"]) == 2  # follows the redirect
+        assert client.post("/v1/entities/project:archivum-v2/merge", headers=owner, json={"into": "project:archivum"}).status_code == 403
+        assert client.post("/v1/entities/project:archivum/aliases", headers=owner, json={"alias": "brain"}).status_code == 403
+        assert {entity["key"] for entity in client.get("/v1/entities", headers=agent).json()} == {"project:archivum", "project:archivum-v2"}
 
 
 # Summaries and the brief.

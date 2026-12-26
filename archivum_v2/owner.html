@@ -406,8 +406,7 @@
       head(entity.key === "owner" ? "You" : entity.name,
         [kindBadge(entity.key), h("span", { class: "mono faint" }, entity.key),
          ...entity.aliases.filter(alias => alias !== entity.name).map(alias => h("span", { class: "chip" }, alias))],
-        entity.key === "owner" ? null : [h("button", { class: "btn", onclick: () => aliasDialog(entity) }, "Add alias"),
-                                         h("button", { class: "btn", onclick: () => mergeDialog(entity) }, "Merge into…")]),
+        null),
       entity.summary ? summaryCard(entity, entity.key === "owner" ? "Your profile" : "Summary")
                      : h("div", { class: "card summary" }, h("p", { class: "muted" }, "No summary yet. The worker writes one after new facts arrive.")),
       h("h2", {}, `Facts · ${entity.fact_count}`), h("div", { class: "toolbar" }, filter), body,

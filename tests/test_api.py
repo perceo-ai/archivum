@@ -27,6 +27,98 @@ def test_authenticated_capture_extraction_and_brief(tmp_path):
         assert len(client.get("/v1/history", headers=headers).json()) == 2
 
 
+def test_api_reads_and_writes_use_the_authenticated_clients_scope(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    private_token = memory.issue_client("private owner", "owner")["token"]
+    company_token = memory.issue_client("company agent", "agent", scope_id="company")["token"]
+    private_headers = {"Authorization": f"Bearer {private_token}"}
+    company_headers = {"Authorization": f"Bearer {company_token}"}
+
+    private = memory.capture("manual", "private", "Private launch code")
+    memory.apply(private, [{"text": "Private launch phrase is bluebird"}])
+    app = create_app(memory, lambda text, candidates: [{"text": "Company launch phrase is falcon"}], worker=False)
+    with TestClient(app) as client:
+        response = client.post(
+            "/v1/sources",
+            headers=company_headers,
+            json={"agent": "codex", "external_id": "session/1", "text": "Company launch code"},
+        )
+        assert response.status_code == 202
+        process_pending(memory, app.state.extractor)
+
+        assert client.get("/v1/facts?q=bluebird", headers=company_headers).json() == []
+        assert client.get("/v1/facts?q=falcon", headers=private_headers).json() == []
+        assert client.get("/v1/facts?q=falcon", headers=company_headers).json()[0]["text"] == "Company launch phrase is falcon"
+        assert "bluebird" not in client.get("/v1/brief?q=launch", headers=company_headers).json()["text"]
+
+
+def test_company_brief_does_not_reuse_private_entity_summary(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    company_token = memory.issue_client("company agent", "agent", scope_id="company")["token"]
+    company_headers = {"Authorization": f"Bearer {company_token}"}
+
+    private = memory.capture("manual", "private", "Private Archivum note")
+    memory.apply(private, [{"text": "Private Archivum codename is bluebird", "topic": "project:archivum:name"}])
+    private_fact = memory.recall("bluebird")[0]["id"]
+    memory.store_summary("project:archivum", "Private summary mentions bluebird", [private_fact])
+    company = memory.capture("manual", "company", "Company Archivum note", scope_id="company")
+    memory.apply(company, [{"text": "Company Archivum codename is falcon", "topic": "project:archivum:name"}], scope_id="company")
+
+    app = create_app(memory, lambda text, candidates: [], worker=False)
+    with TestClient(app) as client:
+        text = client.get("/v1/brief?repo=archivum", headers=company_headers).json()["text"]
+        assert "falcon" in text
+        assert "bluebird" not in text
+
+
+def test_company_scope_cannot_mutate_global_entities(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    company_owner = memory.issue_client("company owner", "owner", scope_id="company")["token"]
+    company_headers = {"Authorization": f"Bearer {company_owner}"}
+    private = memory.capture("manual", "private", "Private Archivum note")
+    memory.apply(private, [{"text": "Private Archivum codename is bluebird", "topic": "project:archivum:name"}])
+    company = memory.capture("manual", "company", "Company Archivum note", scope_id="company")
+    memory.apply(company, [{"text": "Company Archivum codename is falcon", "topic": "project:archivum:name"}], scope_id="company")
+
+    app = create_app(memory, lambda text, candidates: [], worker=False)
+    with TestClient(app) as client:
+        assert client.post("/v1/entities/project:archivum/merge", headers=company_headers, json={"into": "project:other"}).status_code == 403
+        assert client.post("/v1/entities/project:archivum/aliases", headers=company_headers, json={"alias": "private-alias"}).status_code == 403
+    assert memory.recall("bluebird", entity="project:archivum")
+    assert memory.recall("falcon", entity="project:archivum", scope_id="company")
+
+
+def test_company_owner_cannot_manage_private_clients(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    private_owner = memory.issue_client("private owner", "owner")
+    company_owner = memory.issue_client("company owner", "owner", scope_id="company")
+    company_headers = {"Authorization": f"Bearer {company_owner['token']}"}
+    app = create_app(memory, lambda text, candidates: [], worker=False)
+    with TestClient(app) as client:
+        assert client.post("/v1/clients", headers=company_headers, json={"label": "company agent", "role": "agent"}).status_code == 403
+        labels = [row["label"] for row in client.get("/v1/clients", headers=company_headers).json()]
+        assert labels == ["company owner"]
+        assert client.post(f"/v1/clients/{private_owner['id']}/revoke", headers=company_headers).status_code == 404
+    assert memory.authenticate(private_owner["token"]) is not None
+
+
+def test_company_entities_do_not_expose_private_aliases(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    company_token = memory.issue_client("company agent", "agent", scope_id="company")["token"]
+    company_headers = {"Authorization": f"Bearer {company_token}"}
+    private = memory.capture("manual", "private", "Private Archivum note")
+    memory.apply(private, [{"text": "Private Archivum codename is bluebird", "topic": "project:archivum:name"}])
+    memory.add_alias("project:archivum", "secret-brain")
+    company = memory.capture("manual", "company", "Company Archivum note", scope_id="company")
+    memory.apply(company, [{"text": "Company Archivum codename is falcon", "topic": "project:archivum:name"}], scope_id="company")
+    app = create_app(memory, lambda text, candidates: [], worker=False)
+    with TestClient(app) as client:
+        detail = client.get("/v1/entities/project:archivum", headers=company_headers).json()
+        assert detail["aliases"] == ["archivum"]
+        assert client.get("/v1/entities/secret-brain", headers=company_headers).status_code == 404
+        assert memory.recall("secret brain", scope_id="company") == []
+
+
 def test_failed_extraction_is_visible_and_retried(tmp_path):
     memory = Memory(tmp_path / "brain.sqlite")
     source = memory.capture("claude", "device/1", "Meaningful text")
