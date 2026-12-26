@@ -258,6 +258,35 @@ def test_project_brief_also_includes_general_personal_context(tmp_path):
         assert "owner likes coffee" in text
 
 
+def test_company_project_brief_and_project_filter_include_attribution(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    memory.upsert_user("alice", "Alice", workspace_role="member")
+    memory.upsert_user("bob", "Bob", workspace_role="member")
+    project_a = memory.upsert_project("project-a", "Project A")
+    project_b = memory.upsert_project("project-b", "Project B")
+    memory.map_repo("github.com/hexera/project-a", "project-a")
+    memory.map_repo("github.com/hexera/project-b", "project-b")
+    company = memory.issue_client("company", "agent", scope_id="company", user_id="bob")
+    headers = {"Authorization": f"Bearer {company['token']}"}
+
+    a_source = memory.capture("manual", "a", "Project A retry", scope_id="company", author_id="alice", project_id=project_a["id"])
+    memory.apply(a_source, [{"text": "Project A fix: queue retries use capped jitter", "topic": "project:queue:retry", "kind": "fix"}], scope_id="company")
+    b_source = memory.capture("manual", "b", "Project B retry", scope_id="company", author_id="bob", project_id=project_b["id"])
+    memory.apply(b_source, [{"text": "Project B has an open retry timeout problem", "topic": "project:queue:retry", "kind": "problem", "status": "open"}], scope_id="company")
+
+    app = create_app(memory, lambda text, candidates: [], worker=False)
+    with TestClient(app) as client:
+        narrowed = client.get(f"/v1/facts?q=retry&project={project_b['slug']}", headers=headers).json()
+        text = client.get("/v1/brief?q=retry&repo=github.com/hexera/project-b", headers=headers).json()["text"]
+
+    assert [fact["project_id"] for fact in narrowed] == [project_b["id"]]
+    assert "Project B has an open retry timeout problem" in text
+    assert "Project A fix: queue retries use capped jitter" in text
+    assert "alice" in text
+    assert "project-a" in text
+    assert "Owner profile" not in text
+
+
 def test_owner_page_is_served_without_exposing_memory(tmp_path):
     app, headers = setup_app(Memory(tmp_path / "brain.sqlite"), lambda text, candidates: [])
     with TestClient(app) as client:
