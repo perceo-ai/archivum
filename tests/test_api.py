@@ -53,6 +53,35 @@ def test_api_reads_and_writes_use_the_authenticated_clients_scope(tmp_path):
         assert "bluebird" not in client.get("/v1/brief?q=launch", headers=company_headers).json()["text"]
 
 
+def test_capture_scope_metadata_comes_from_credential(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    memory.upsert_user("alice", "Alice", workspace_role="member")
+    project = memory.upsert_project("project-a", "Project A")
+    company = memory.issue_client("company", "owner", scope_id="company", user_id="alice")
+    headers = {"Authorization": f"Bearer {company['token']}"}
+    payload = {
+        "agent": "codex",
+        "external_id": "session",
+        "text": "Company-scoped fact",
+        "scope_id": "company",
+        "project_id": project["id"],
+        "repo_id": "github.com/hexera/project-a",
+        "session_id": "session",
+        "branch": "main",
+    }
+    app = create_app(memory, lambda text, candidates: [], worker=False)
+    with TestClient(app) as client:
+        assert client.post("/v1/sources", headers=headers, json={**payload, "scope_id": "private:owner"}).status_code == 403
+        response = client.post("/v1/sources", headers=headers, json=payload)
+        assert response.status_code == 202
+
+    source = memory.source(response.json()["id"], scope_id="company")
+    assert source["scope_id"] == "company"
+    assert source["author_id"] == "alice"
+    assert source["client_id"] == company["id"]
+    assert source["project_id"] == project["id"]
+
+
 def test_company_brief_does_not_reuse_private_entity_summary(tmp_path):
     memory = Memory(tmp_path / "brain.sqlite")
     company_token = memory.issue_client("company agent", "agent", scope_id="company")["token"]

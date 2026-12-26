@@ -134,7 +134,7 @@ def test_hook_does_not_wait_long_for_git(monkeypatch, tmp_path, capsys):
         return httpx.Response(200, json={"text": "brief"}, request=httpx.Request("GET", url))
 
     monkeypatch.setattr(hooks, "repo_name", slow_repo)
-    monkeypatch.setattr(hooks, "send_pending", lambda *args: None)
+    monkeypatch.setattr(hooks, "send_pending", lambda *args, **kwargs: None)
     monkeypatch.setattr(hooks.httpx, "get", get)
     monkeypatch.setenv("ARCHIVUM_URL", "http://server")
     monkeypatch.setenv("ARCHIVUM_TOKEN", "t")

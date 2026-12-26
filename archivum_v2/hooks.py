@@ -39,6 +39,13 @@ def extract_line(line, redact_content=True):
 
 # How long the start hook waits for git to name the repository.
 REPO_LOOKUP_SECONDS = 1.0
+DEFAULT_SCOPE = "private:owner"
+
+
+def require_capture_scope(scope_id):
+    if scope_id != "company" and not scope_id.startswith("private:"):
+        raise ValueError("scope_id must be company or private:<user_id>")
+    return scope_id
 
 
 class Spool:
@@ -48,25 +55,75 @@ class Spool:
         with sqlite3.connect(self.path) as database:
             database.executescript("""
                 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-                CREATE TABLE IF NOT EXISTS cursors (key TEXT PRIMARY KEY, offset INTEGER NOT NULL);
-                CREATE TABLE IF NOT EXISTS queue (external_id TEXT PRIMARY KEY, agent TEXT NOT NULL, text TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS cursors (
+                    key TEXT PRIMARY KEY, offset INTEGER NOT NULL,
+                    scope_id TEXT NOT NULL DEFAULT 'private:owner',
+                    destination TEXT, session_id TEXT,
+                    private_key_open INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS queue (
+                    external_id TEXT PRIMARY KEY, agent TEXT NOT NULL, text TEXT NOT NULL,
+                    scope_id TEXT NOT NULL DEFAULT 'private:owner',
+                    project_id TEXT, repo_id TEXT, client_id TEXT, session_id TEXT,
+                    branch TEXT, kind TEXT NOT NULL DEFAULT 'session'
+                );
                 CREATE TABLE IF NOT EXISTS queue_destinations (external_id TEXT PRIMARY KEY, destination TEXT NOT NULL);
             """)
-            if "private_key_open" not in {row[1] for row in database.execute("PRAGMA table_info(cursors)")}:
-                database.execute("ALTER TABLE cursors ADD COLUMN private_key_open INTEGER NOT NULL DEFAULT 0")
+            for table, additions in {
+                "cursors": (
+                    ("scope_id", "TEXT NOT NULL DEFAULT 'private:owner'"),
+                    ("destination", "TEXT"),
+                    ("session_id", "TEXT"),
+                    ("private_key_open", "INTEGER NOT NULL DEFAULT 0"),
+                ),
+                "queue": (
+                    ("scope_id", "TEXT NOT NULL DEFAULT 'private:owner'"),
+                    ("project_id", "TEXT"),
+                    ("repo_id", "TEXT"),
+                    ("client_id", "TEXT"),
+                    ("session_id", "TEXT"),
+                    ("branch", "TEXT"),
+                    ("kind", "TEXT NOT NULL DEFAULT 'session'"),
+                ),
+            }.items():
+                columns = {row[1] for row in database.execute(f"PRAGMA table_info({table})")}
+                for name, kind in additions:
+                    if name not in columns:
+                        database.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
             database.execute("INSERT OR IGNORE INTO settings VALUES ('machine', ?)", (uuid.uuid4().hex,))
         self.path.chmod(0o600)
 
-    def capture(self, agent, session_id, path, destination=None):
+    def capture(
+        self,
+        agent,
+        session_id,
+        path,
+        destination=None,
+        *,
+        scope_id=DEFAULT_SCOPE,
+        project_id=None,
+        repo_id=None,
+        credential_id=None,
+        branch=None,
+        kind="session",
+        enabled=True,
+    ):
+        scope_id = require_capture_scope(scope_id)
+        if kind not in ("session", "manual", "page"):
+            raise ValueError("source kind must be session, manual or page")
+        if scope_id == "company" and (not destination or not project_id or not repo_id or not credential_id):
+            raise ValueError("company capture requires destination, project, repo and credential policy")
         path = Path(path)
         stat = path.stat()
         key = hashlib.sha256(f"{agent}:{session_id}:{path.resolve()}:{stat.st_dev}:{stat.st_ino}".encode()).hexdigest()
         with sqlite3.connect(self.path, timeout=5) as database:
             database.execute("BEGIN IMMEDIATE")
             machine = database.execute("SELECT value FROM settings WHERE key = 'machine'").fetchone()[0]
-            row = database.execute("SELECT offset, private_key_open FROM cursors WHERE key = ?", (key,)).fetchone()
+            row = database.execute("SELECT offset, private_key_open, scope_id, destination, session_id FROM cursors WHERE key = ?", (key,)).fetchone()
             offset = row[0] if row else 0
             private_key_open = bool(row[1]) if row else False
+            if row and (row[2] != scope_id or row[3] != destination or row[4] != session_id):
+                raise ValueError("session scope changed; cursor not advanced")
             if stat.st_size < offset:
                 raise ValueError("transcript shrank; cursor not advanced")
             with path.open("rb") as transcript:
@@ -96,25 +153,47 @@ class Spool:
                 end = transcript.tell()
             if offset == 0 and end > 0 and not texts:
                 raise ValueError("no supported conversation records; cursor not advanced")
-            if texts:
+            if texts and enabled:
                 content = "\n\n".join(texts)
                 if len(content) > 1000000:
                     raise ValueError("capture chunk too large; cursor not advanced")
                 external_id = f"{machine}/{key}/{offset}-{end}"
-                database.execute("INSERT OR IGNORE INTO queue VALUES (?, ?, ?)", (external_id, agent, content))
+                database.execute(
+                    "INSERT OR IGNORE INTO queue(external_id, agent, text, scope_id, project_id, repo_id, client_id, session_id, branch, kind) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (external_id, agent, content, scope_id, project_id, repo_id, credential_id, session_id, branch, kind),
+                )
                 if destination:
                     database.execute("INSERT OR IGNORE INTO queue_destinations VALUES (?, ?)", (external_id, destination))
-            database.execute("INSERT INTO cursors(key, offset, private_key_open) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET offset = excluded.offset, private_key_open = excluded.private_key_open", (key, end, int(private_key_open)))
+            database.execute(
+                "INSERT INTO cursors(key, offset, scope_id, destination, session_id, private_key_open) VALUES (?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET offset = excluded.offset, scope_id = excluded.scope_id, destination = excluded.destination, "
+                "session_id = excluded.session_id, private_key_open = excluded.private_key_open",
+                (key, end, scope_id, destination, session_id, int(private_key_open)),
+            )
             return limited and end < stat.st_size
 
-    def pending(self, destination=None, limit=-1):
-        """Queued chunks bound to this destination, plus legacy chunks queued without one."""
+    def pending(self, destination=None, limit=-1, scope_id=DEFAULT_SCOPE):
+        """Queued chunks bound to this destination.
+
+        Private replay may include legacy destination-less chunks. Company replay requires an
+        explicit company queue row and matching destination so old private rows cannot be
+        uploaded with a company credential.
+        """
+        scope_id = require_capture_scope(scope_id)
+        if scope_id == "company":
+            where = "d.destination = ? AND q.scope_id = ?"
+            values = (destination, scope_id, limit)
+        else:
+            where = "(d.destination IS NULL OR d.destination = ?) AND q.scope_id = ?"
+            values = (destination, scope_id, limit)
         with sqlite3.connect(self.path) as database:
             database.row_factory = sqlite3.Row
             return [dict(row) for row in database.execute(
-                "SELECT q.external_id, q.agent, q.text FROM queue q LEFT JOIN queue_destinations d ON d.external_id = q.external_id "
-                "WHERE d.destination IS NULL OR d.destination = ? ORDER BY q.rowid LIMIT ?",
-                (destination, limit),
+                "SELECT q.external_id, q.agent, q.text, q.scope_id, q.project_id, q.repo_id, q.client_id, q.session_id, q.branch, q.kind "
+                "FROM queue q LEFT JOIN queue_destinations d ON d.external_id = q.external_id "
+                f"WHERE {where} ORDER BY q.rowid LIMIT ?",
+                values,
             )]
 
     def ack(self, external_id):
@@ -123,16 +202,16 @@ class Spool:
             database.execute("DELETE FROM queue_destinations WHERE external_id = ?", (external_id,))
 
 
-def send_pending(spool, base_url, token):
+def send_pending(spool, base_url, token, scope_id=DEFAULT_SCOPE):
     with httpx.Client(timeout=2) as client:
-        for item in spool.pending(base_url, limit=5):
+        for item in spool.pending(base_url, limit=5, scope_id=scope_id):
             response = client.post(f"{base_url}/v1/sources", headers={"Authorization": f"Bearer {token}"}, json=item)
             response.raise_for_status()
             spool.ack(item["external_id"])
 
 
-def capture_all(spool, agent, session_id, path, destination=None):
-    while spool.capture(agent, session_id, path, destination):
+def capture_all(spool, agent, session_id, path, destination=None, **policy):
+    while spool.capture(agent, session_id, path, destination, **policy):
         pass
 
 
@@ -194,12 +273,29 @@ def main():
     event = json.load(sys.stdin)
     base_url = os.environ.get("ARCHIVUM_URL", "").rstrip("/")
     token = os.environ.get("ARCHIVUM_TOKEN", "")
+    scope_id = os.environ.get("ARCHIVUM_SCOPE", DEFAULT_SCOPE)
+    paused = os.environ.get("ARCHIVUM_OFF") == "1"
     spool = Spool(Path(os.environ.get("ARCHIVUM_SPOOL", "~/.local/share/archivum-v2/spool.sqlite")).expanduser())
     try:
         if operation == "stop":
             if not event.get("transcript_path") or not event.get("session_id"):
                 raise ValueError("missing transcript path or session id")
-            capture_all(spool, agent, event["session_id"], event["transcript_path"], base_url or None)
+            capture_all(
+                spool,
+                agent,
+                event["session_id"],
+                event["transcript_path"],
+                base_url or None,
+                scope_id=scope_id,
+                project_id=os.environ.get("ARCHIVUM_PROJECT_ID") or None,
+                repo_id=os.environ.get("ARCHIVUM_REPO_ID") or None,
+                credential_id=os.environ.get("ARCHIVUM_CLIENT_ID") or None,
+                branch=os.environ.get("ARCHIVUM_BRANCH") or None,
+                enabled=not paused,
+            )
+        if paused:
+            print("{}")
+            return
         if not base_url or not token:
             raise ValueError("ARCHIVUM_URL and ARCHIVUM_TOKEN are required")
         if operation == "start":
@@ -209,7 +305,7 @@ def main():
             lookup = threading.Thread(target=lambda: found.append(repo_name(cwd)), daemon=True)
             lookup.start()
             deadline = time.monotonic() + REPO_LOOKUP_SECONDS
-        send_pending(spool, base_url, token)
+        send_pending(spool, base_url, token, scope_id=scope_id)
         if operation == "start":
             params = {"q": Path(cwd).name}
             lookup.join(max(0.0, deadline - time.monotonic()))

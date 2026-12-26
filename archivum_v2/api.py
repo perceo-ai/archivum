@@ -35,6 +35,13 @@ class Capture(BaseModel):
     agent: str = Field(min_length=1, max_length=100)
     external_id: str = Field(min_length=1, max_length=500)
     text: str = Field(min_length=1, max_length=1000000)
+    scope_id: str | None = None
+    project_id: str | None = None
+    repo_id: str | None = None
+    client_id: str | None = None
+    session_id: str | None = None
+    branch: str | None = None
+    kind: str = "session"
 
 
 class Correction(BaseModel):
@@ -251,7 +258,21 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None)
         if principal["scope_id"] != DEFAULT_SCOPE:
             raise HTTPException(status_code=403, detail="Company writes are disabled")
         try:
-            source_id = memory.capture(payload.agent, f"{principal['id']}/{payload.external_id}", payload.text, scope_id=principal["scope_id"])
+            if payload.scope_id and payload.scope_id != principal["scope_id"]:
+                raise HTTPException(status_code=403, detail="Capture scope does not match credential")
+            source_id = memory.capture(
+                payload.agent,
+                f"{principal['id']}/{payload.external_id}",
+                payload.text,
+                scope_id=principal["scope_id"],
+                author_id=principal.get("user_id") or "owner",
+                client_id=payload.client_id or principal["id"],
+                project_id=payload.project_id,
+                repo_id=payload.repo_id,
+                branch=payload.branch,
+                session_id=payload.session_id,
+                kind=payload.kind,
+            )
         except SourceConflict as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
         except ValueError as error:
