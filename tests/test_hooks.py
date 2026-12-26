@@ -1,4 +1,6 @@
+import hashlib
 import json
+import sqlite3
 
 import pytest
 
@@ -97,6 +99,41 @@ def test_queued_chunks_only_go_to_their_destination(tmp_path):
     assert {"external_id", "agent", "text"} <= set(item)
     spool.ack(item["external_id"])
     assert spool.pending("https://test.example") == []
+
+
+def test_upgraded_spool_continues_old_private_cursor(tmp_path):
+    transcript = tmp_path / "session.jsonl"
+    first = json.dumps({"type": "user", "message": {"role": "user", "content": "old private"}}) + "\n"
+    transcript.write_text(first)
+    stat = transcript.stat()
+    key = hashlib.sha256(f"claude:session:{transcript.resolve()}:{stat.st_dev}:{stat.st_ino}".encode()).hexdigest()
+    spool_path = tmp_path / "spool.sqlite"
+    with sqlite3.connect(spool_path) as database:
+        database.executescript("""
+            CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE cursors (key TEXT PRIMARY KEY, offset INTEGER NOT NULL, private_key_open INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE queue (external_id TEXT PRIMARY KEY, agent TEXT NOT NULL, text TEXT NOT NULL);
+            CREATE TABLE queue_destinations (external_id TEXT PRIMARY KEY, destination TEXT NOT NULL);
+        """)
+        database.execute("INSERT INTO settings VALUES ('machine', 'machine')")
+        database.execute("INSERT INTO cursors VALUES (?, ?, 0)", (key, len(first.encode())))
+
+    with transcript.open("a") as stream:
+        stream.write(json.dumps({"type": "user", "message": {"role": "user", "content": "new private"}}) + "\n")
+    spool = Spool(spool_path)
+    spool.capture("claude", "session", transcript)
+
+    assert "new private" in spool.pending()[0]["text"]
+
+
+def test_upgraded_spool_accepts_old_hook_queue_insert(tmp_path):
+    spool_path = tmp_path / "spool.sqlite"
+    Spool(spool_path)
+
+    with sqlite3.connect(spool_path) as database:
+        database.execute("INSERT INTO queue VALUES ('legacy', 'claude', 'old hook text')")
+
+    assert Spool(spool_path).pending()[0]["text"] == "old hook text"
 
 
 def test_company_capture_requires_explicit_project_and_repo_policy(tmp_path):

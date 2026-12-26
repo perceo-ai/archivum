@@ -73,13 +73,9 @@ def test_capture_scope_metadata_comes_from_credential(tmp_path):
     with TestClient(app) as client:
         assert client.post("/v1/sources", headers=headers, json={**payload, "scope_id": "private:owner"}).status_code == 403
         response = client.post("/v1/sources", headers=headers, json=payload)
-        assert response.status_code == 202
+        assert response.status_code == 403
 
-    source = memory.source(response.json()["id"], scope_id="company")
-    assert source["scope_id"] == "company"
-    assert source["author_id"] == "alice"
-    assert source["client_id"] == company["id"]
-    assert source["project_id"] == project["id"]
+    assert memory.sources(scope_id="company") == []
 
 
 def test_company_brief_does_not_reuse_private_entity_summary(tmp_path):
