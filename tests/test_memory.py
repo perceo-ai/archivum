@@ -1,5 +1,7 @@
 import sqlite3
+import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -173,6 +175,44 @@ def test_interrupted_source_rebuild_can_restart_from_leftover_temp_table(tmp_pat
     with sqlite3.connect(path) as database:
         tables = {row[0] for row in database.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
         assert "sources_new" not in tables
+
+
+def test_concurrent_legacy_migration_open_is_serialized(tmp_path):
+    path = tmp_path / "legacy-race.sqlite"
+    with sqlite3.connect(path) as database:
+        database.executescript("""
+            CREATE TABLE sources (
+                id TEXT PRIMARY KEY, agent TEXT NOT NULL, external_id TEXT NOT NULL,
+                text TEXT NOT NULL, digest TEXT NOT NULL, recorded_at TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending', error TEXT,
+                processed INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, retry_at TEXT,
+                UNIQUE(agent, external_id)
+            );
+            CREATE TABLE facts (
+                id TEXT PRIMARY KEY, text TEXT NOT NULL, occurred_at TEXT,
+                recorded_at TEXT NOT NULL, source_id TEXT NOT NULL REFERENCES sources(id),
+                supersedes TEXT REFERENCES facts(id) ON DELETE SET NULL, topic TEXT
+            );
+            CREATE TABLE fact_sources (
+                fact_id TEXT NOT NULL REFERENCES facts(id) ON DELETE CASCADE,
+                source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+                PRIMARY KEY (fact_id, source_id)
+            );
+            CREATE TABLE clients (
+                id TEXT PRIMARY KEY, label TEXT NOT NULL, role TEXT NOT NULL,
+                token_hash TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL, revoked_at TEXT
+            );
+            INSERT INTO sources VALUES ('s1', 'codex', 'session/1', 'legacy text', 'digest', '2026-01-01', 'done', NULL, 0, 0, NULL);
+            INSERT INTO facts VALUES ('f1', 'Concurrent private phrase', NULL, '2026-01-01', 's1', NULL, NULL);
+            INSERT INTO fact_sources VALUES ('f1', 's1');
+        """)
+
+    code = "import sys; from archivum_v2.memory import Memory; print(Memory(sys.argv[1]).recall('concurrent')[0]['text'])"
+    processes = [subprocess.Popen([sys.executable, "-c", code, str(path)], cwd=Path(__file__).parents[1], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(4)]
+    results = [process.communicate(timeout=10) + (process.returncode,) for process in processes]
+
+    assert [returncode for _, _, returncode in results] == [0, 0, 0, 0]
+    assert [stdout.strip() for stdout, _, _ in results] == ["Concurrent private phrase"] * 4
 
 
 def test_backup_command_copies_without_migrating_source(tmp_path, monkeypatch):

@@ -90,6 +90,8 @@ class Memory:
         self._local = threading.local()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.connect() as database:
+            database.execute("PRAGMA foreign_keys = OFF")
+            database.execute("BEGIN EXCLUSIVE")
             database.executescript("""
                 CREATE TABLE IF NOT EXISTS sources (
                     id TEXT PRIMARY KEY, scope_id TEXT NOT NULL DEFAULT 'private:owner',
