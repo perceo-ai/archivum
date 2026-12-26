@@ -48,6 +48,48 @@ def test_recall_candidates_and_corrections_stay_in_scope(memory):
         memory.correct(private_id, "Company should not correct private data", scope_id="company")
 
 
+def test_company_projects_keep_authorship_and_project_boundaries(memory):
+    memory.upsert_user("alice", "Alice", workspace_role="member")
+    memory.upsert_user("bob", "Bob", workspace_role="member")
+    project_a = memory.upsert_project("project-a", "Project A")["id"]
+    project_b = memory.upsert_project("project-b", "Project B")["id"]
+    memory.map_repo("github.com/hexera/project-a", "project-a")
+
+    a_source = memory.capture(
+        "codex",
+        "company/a",
+        "Shared retry setting",
+        scope_id="company",
+        author_id="alice",
+        project_id=project_a,
+        client_id="alice-client",
+        branch="main",
+        session_id="session-a",
+    )
+    b_source = memory.capture(
+        "codex",
+        "company/b",
+        "Shared retry setting",
+        scope_id="company",
+        author_id="bob",
+        project_id=project_b,
+        client_id="bob-client",
+        branch="feature/retry",
+        session_id="session-b",
+    )
+    memory.apply(a_source, [{"text": "Retry timeout is 30 seconds", "topic": "project:retry:setting"}], scope_id="company")
+    memory.apply(b_source, [{"text": "Retry timeout is 30 seconds", "topic": "project:retry:setting"}], scope_id="company")
+
+    assert memory.repo_mapping("github.com/hexera/project-a")["project_id"] == project_a
+    assert memory.source(a_source, scope_id="company")["author_id"] == "alice"
+    all_results = memory.recall("retry timeout", scope_id="company")
+    assert len(all_results) == 2
+    assert {fact["project_id"] for fact in all_results} == {project_a, project_b}
+    assert {fact["author_id"] for fact in all_results} == {"alice", "bob"}
+    assert [fact["project_id"] for fact in memory.recall("retry timeout", scope_id="company", project_id=project_a)] == [project_a]
+    assert [fact["project_id"] for fact in memory.recall("retry timeout", scope_id="company", project_id=project_b)] == [project_b]
+
+
 def test_private_entity_redirect_does_not_rewrite_company_topics(memory):
     private = memory.capture("manual", "private", "Private old project")
     memory.apply(private, [{"text": "Private old project fact", "topic": "project:old:name"}])

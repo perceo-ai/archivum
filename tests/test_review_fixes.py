@@ -37,7 +37,10 @@ def test_unresolvable_entity_keys_neither_crash_nor_borrow_facts(tmp_path):
         source = database.execute("SELECT id FROM sources").fetchone()[0]
         database.execute("INSERT INTO facts(id, text, recorded_at, source_id, topic) VALUES ('legacy1', 'Legacy fact', '2026-01-01', ?, 'Project:Legacy:x')", (source,))
         database.execute("INSERT INTO facts(id, text, recorded_at, source_id, topic) VALUES ('slash1', 'Slash fact', '2026-01-01', ?, 'project:perceo-ai/archivum:x')", (source,))
-        database.execute("INSERT INTO fact_sources VALUES ('legacy1', ?), ('slash1', ?)", (source, source))
+        database.execute(
+            "INSERT INTO fact_sources(scope_id, fact_id, source_id) VALUES ('private:owner', 'legacy1', ?), ('private:owner', 'slash1', ?)",
+            (source, source),
+        )
     memory = Memory(tmp_path / "brain.sqlite")
     with memory.connect() as database:
         database.execute("INSERT OR IGNORE INTO entities(key, kind, name) VALUES ('project:perceo-ai/archivum', 'project', 'perceo-ai/archivum')")

@@ -26,6 +26,7 @@ RECALL_MODES = {"auto", "keyword", "hybrid"}
 FTS_SCHEMA = "CREATE VIRTUAL TABLE facts_fts USING fts5(fact_id UNINDEXED, text, topic, tokenize='porter unicode61')"
 SCOPED_FTS_SCHEMA = "CREATE VIRTUAL TABLE facts_fts USING fts5(fact_id UNINDEXED, scope_id UNINDEXED, text, topic, tokenize='porter unicode61')"
 DEFAULT_SCOPE = "private:owner"
+DEFAULT_USER = "owner"
 
 
 class SourceConflict(ValueError):
@@ -52,7 +53,7 @@ def event_time(value):
 
 CURRENT = "NOT EXISTS (SELECT 1 FROM facts child WHERE child.scope_id = f.scope_id AND child.supersedes = f.id)"
 FACT_SELECT = (
-    "SELECT f.*, s.agent, s.external_id, (SELECT GROUP_CONCAT(source_id) FROM fact_sources WHERE fact_id = f.id) AS source_ids "
+    "SELECT f.*, s.agent, s.external_id, (SELECT GROUP_CONCAT(source_id) FROM fact_sources WHERE scope_id = f.scope_id AND fact_id = f.id) AS source_ids "
     "FROM facts f JOIN sources s ON s.id = f.source_id AND s.scope_id = f.scope_id "
 )
 
@@ -98,17 +99,22 @@ class Memory:
                     text TEXT NOT NULL, digest TEXT NOT NULL, recorded_at TEXT NOT NULL,
                     status TEXT NOT NULL DEFAULT 'pending', error TEXT,
                     processed INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, retry_at TEXT,
+                    author_id TEXT NOT NULL DEFAULT 'owner', client_id TEXT, project_id TEXT,
+                    repo_id TEXT, branch TEXT, session_id TEXT, kind TEXT NOT NULL DEFAULT 'session',
                     UNIQUE(scope_id, agent, external_id)
                 );
                 CREATE TABLE IF NOT EXISTS facts (
                     id TEXT PRIMARY KEY, scope_id TEXT NOT NULL DEFAULT 'private:owner',
                     text TEXT NOT NULL, occurred_at TEXT,
                     recorded_at TEXT NOT NULL, source_id TEXT NOT NULL REFERENCES sources(id),
-                    supersedes TEXT REFERENCES facts(id) ON DELETE SET NULL, topic TEXT
+                    supersedes TEXT REFERENCES facts(id) ON DELETE SET NULL, topic TEXT,
+                    author_id TEXT NOT NULL DEFAULT 'owner', project_id TEXT,
+                    kind TEXT NOT NULL DEFAULT 'fact', status TEXT
                 );
                 CREATE INDEX IF NOT EXISTS facts_supersedes ON facts(supersedes);
                 CREATE INDEX IF NOT EXISTS facts_source ON facts(source_id);
                 CREATE TABLE IF NOT EXISTS fact_sources (
+                    scope_id TEXT NOT NULL DEFAULT 'private:owner',
                     fact_id TEXT NOT NULL REFERENCES facts(id) ON DELETE CASCADE,
                     source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
                     PRIMARY KEY (fact_id, source_id)
@@ -116,11 +122,30 @@ class Memory:
                 CREATE TABLE IF NOT EXISTS clients (
                     id TEXT PRIMARY KEY, label TEXT NOT NULL, role TEXT NOT NULL,
                     token_hash TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL, revoked_at TEXT,
-                    scope_id TEXT NOT NULL DEFAULT 'private:owner'
+                    scope_id TEXT NOT NULL DEFAULT 'private:owner',
+                    user_id TEXT NOT NULL DEFAULT 'owner', permitted_audiences TEXT NOT NULL DEFAULT '["private:owner"]',
+                    purpose TEXT
+                );
+                CREATE TABLE IF NOT EXISTS users (
+                    id TEXT PRIMARY KEY, handle TEXT NOT NULL UNIQUE, display_name TEXT NOT NULL,
+                    state TEXT NOT NULL DEFAULT 'active', workspace_role TEXT NOT NULL DEFAULT 'member'
+                );
+                CREATE TABLE IF NOT EXISTS projects (
+                    id TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE, label TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS repo_mappings (
+                    canonical_host_owner_repo TEXT PRIMARY KEY,
+                    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                    created_at TEXT NOT NULL
                 );
             """)
             database.execute("BEGIN EXCLUSIVE")
             self._ensure_scope_columns(database)
+            self._ensure_metadata_columns(database)
+            database.execute(
+                "INSERT OR IGNORE INTO users(id, handle, display_name, state, workspace_role) VALUES (?, ?, ?, 'active', 'admin')",
+                (DEFAULT_USER, DEFAULT_USER, "Owner"),
+            )
             if "topic" not in {row["name"] for row in database.execute("PRAGMA table_info(facts)")}:
                 database.execute("ALTER TABLE facts ADD COLUMN topic TEXT")
             client_columns = {row["name"] for row in database.execute("PRAGMA table_info(clients)")}
@@ -130,7 +155,7 @@ class Memory:
             for name, kind in (("processed", "INTEGER NOT NULL DEFAULT 0"), ("attempts", "INTEGER NOT NULL DEFAULT 0"), ("retry_at", "TEXT")):
                 if name not in source_columns:
                     database.execute(f"ALTER TABLE sources ADD COLUMN {name} {kind}")
-            database.execute("INSERT OR IGNORE INTO fact_sources SELECT id, source_id FROM facts")
+            database.execute("INSERT OR IGNORE INTO fact_sources(scope_id, fact_id, source_id) SELECT scope_id, id, source_id FROM facts")
             database.executescript("""
                 CREATE TABLE IF NOT EXISTS entities (
                     key TEXT PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL, aliases TEXT NOT NULL DEFAULT '[]',
@@ -208,6 +233,55 @@ class Memory:
         else:
             database.execute(f"DROP TABLE {temporary}")
 
+    def _ensure_metadata_columns(self, database):
+        for table, additions in {
+            "sources": (
+                ("author_id", "TEXT NOT NULL DEFAULT 'owner'"),
+                ("client_id", "TEXT"),
+                ("project_id", "TEXT"),
+                ("repo_id", "TEXT"),
+                ("branch", "TEXT"),
+                ("session_id", "TEXT"),
+                ("kind", "TEXT NOT NULL DEFAULT 'session'"),
+            ),
+            "facts": (
+                ("author_id", "TEXT NOT NULL DEFAULT 'owner'"),
+                ("project_id", "TEXT"),
+                ("kind", "TEXT NOT NULL DEFAULT 'fact'"),
+                ("status", "TEXT"),
+            ),
+            "clients": (
+                ("user_id", "TEXT NOT NULL DEFAULT 'owner'"),
+                ("permitted_audiences", "TEXT NOT NULL DEFAULT '[\"private:owner\"]'"),
+                ("purpose", "TEXT"),
+            ),
+        }.items():
+            columns = {row["name"] for row in database.execute(f"PRAGMA table_info({table})")}
+            for name, kind in additions:
+                if name not in columns:
+                    database.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
+
+        columns = {row["name"] for row in database.execute("PRAGMA table_info(fact_sources)")}
+        if "scope_id" not in columns:
+            self._recover_table_rebuild(database, "fact_sources", "fact_sources_new")
+            database.execute("PRAGMA foreign_keys = OFF")
+            database.execute("""
+                CREATE TABLE fact_sources_new (
+                    scope_id TEXT NOT NULL DEFAULT 'private:owner',
+                    fact_id TEXT NOT NULL REFERENCES facts(id) ON DELETE CASCADE,
+                    source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+                    PRIMARY KEY (fact_id, source_id)
+                )
+            """)
+            database.execute("""
+                INSERT INTO fact_sources_new(scope_id, fact_id, source_id)
+                SELECT COALESCE(f.scope_id, 'private:owner'), fs.fact_id, fs.source_id
+                FROM fact_sources fs LEFT JOIN facts f ON f.id = fs.fact_id
+            """)
+            database.execute("DROP TABLE fact_sources")
+            database.execute("ALTER TABLE fact_sources_new RENAME TO fact_sources")
+            database.execute("PRAGMA foreign_keys = ON")
+
     @contextmanager
     def connect(self):
         database = sqlite3.connect(self.path, timeout=30)
@@ -222,14 +296,98 @@ class Memory:
         finally:
             database.close()
 
-    def capture(self, agent, external_id, text, scope_id=DEFAULT_SCOPE):
+    def upsert_user(self, handle, display_name, *, state="active", workspace_role="member"):
+        if not isinstance(handle, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,62}", handle):
+            raise ValueError("user handle must be lowercase letters, numbers, underscore or dash")
+        if not isinstance(display_name, str) or not display_name.strip():
+            raise ValueError("display_name is required")
+        if state not in ("active", "disabled") or workspace_role not in ("admin", "member"):
+            raise ValueError("valid user state and workspace role are required")
+        with self.connect() as database:
+            database.execute(
+                "INSERT INTO users(id, handle, display_name, state, workspace_role) VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT(id) DO UPDATE SET handle = excluded.handle, display_name = excluded.display_name, "
+                "state = excluded.state, workspace_role = excluded.workspace_role",
+                (handle, handle, display_name.strip(), state, workspace_role),
+            )
+            row = database.execute("SELECT * FROM users WHERE id = ?", (handle,)).fetchone()
+        return dict(row)
+
+    def users(self):
+        with self.connect() as database:
+            return [dict(row) for row in database.execute("SELECT * FROM users ORDER BY handle")]
+
+    def upsert_project(self, slug, label):
+        if not isinstance(slug, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", slug):
+            raise ValueError("project slug must be lowercase letters, numbers or dash")
+        if not isinstance(label, str) or not label.strip():
+            raise ValueError("project label is required")
+        with self.connect() as database:
+            existing = database.execute("SELECT id FROM projects WHERE slug = ?", (slug,)).fetchone()
+            project_id = existing["id"] if existing else uuid.uuid4().hex
+            database.execute(
+                "INSERT INTO projects(id, slug, label) VALUES (?, ?, ?) "
+                "ON CONFLICT(slug) DO UPDATE SET label = excluded.label",
+                (project_id, slug, label.strip()),
+            )
+            row = database.execute("SELECT * FROM projects WHERE slug = ?", (slug,)).fetchone()
+        return dict(row)
+
+    def project(self, slug_or_id):
+        with self.connect() as database:
+            row = database.execute("SELECT * FROM projects WHERE id = ? OR slug = ?", (slug_or_id, slug_or_id)).fetchone()
+        return dict(row) if row else None
+
+    def map_repo(self, canonical_host_owner_repo, project_slug_or_id):
+        if not isinstance(canonical_host_owner_repo, str) or not canonical_host_owner_repo.strip():
+            raise ValueError("canonical repository is required")
+        project = self.project(project_slug_or_id)
+        if not project:
+            raise ValueError("unknown project")
+        canonical = canonical_host_owner_repo.strip().lower().removeprefix("https://").removeprefix("git@").removesuffix(".git")
+        with self.connect() as database:
+            database.execute(
+                "INSERT INTO repo_mappings(canonical_host_owner_repo, project_id, created_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(canonical_host_owner_repo) DO UPDATE SET project_id = excluded.project_id",
+                (canonical, project["id"], timestamp()),
+            )
+            row = database.execute("SELECT * FROM repo_mappings WHERE canonical_host_owner_repo = ?", (canonical,)).fetchone()
+        return dict(row)
+
+    def repo_mapping(self, canonical_host_owner_repo):
+        canonical = (canonical_host_owner_repo or "").strip().lower().removeprefix("https://").removesuffix(".git")
+        with self.connect() as database:
+            row = database.execute("SELECT * FROM repo_mappings WHERE canonical_host_owner_repo = ?", (canonical,)).fetchone()
+        return dict(row) if row else None
+
+    def capture(
+        self,
+        agent,
+        external_id,
+        text,
+        scope_id=DEFAULT_SCOPE,
+        *,
+        author_id=DEFAULT_USER,
+        client_id=None,
+        project_id=None,
+        repo_id=None,
+        branch=None,
+        session_id=None,
+        kind="session",
+    ):
         if not all(isinstance(value, str) and value.strip() for value in (agent, external_id, text)):
             raise ValueError("agent, external_id and text are required")
         scope_id = require_scope(scope_id)
+        if kind not in ("session", "manual", "page"):
+            raise ValueError("source kind must be session, manual or page")
         text = redact(text)
         digest = hashlib.sha256(text.encode()).hexdigest()
         with self.connect() as database:
             database.execute("BEGIN IMMEDIATE")
+            if project_id and not database.execute("SELECT 1 FROM projects WHERE id = ?", (project_id,)).fetchone():
+                raise ValueError("unknown project")
+            if author_id and not database.execute("SELECT 1 FROM users WHERE id = ?", (author_id,)).fetchone():
+                raise ValueError("unknown author")
             existing = database.execute(
                 "SELECT id, digest FROM sources WHERE scope_id = ? AND agent = ? AND external_id = ?",
                 (scope_id, agent, external_id),
@@ -240,48 +398,63 @@ class Memory:
                 return existing["id"]
             source_id = uuid.uuid4().hex
             database.execute(
-                "INSERT INTO sources(id, scope_id, agent, external_id, text, digest, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (source_id, scope_id, agent, external_id, text, digest, timestamp()),
+                "INSERT INTO sources(id, scope_id, agent, external_id, text, digest, recorded_at, author_id, client_id, project_id, repo_id, branch, session_id, kind) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (source_id, scope_id, agent, external_id, text, digest, timestamp(), author_id, client_id, project_id, repo_id, branch, session_id, kind),
             )
             return source_id
 
-    def issue_client(self, label, role, bootstrap=False, scope_id=DEFAULT_SCOPE):
+    def issue_client(self, label, role, bootstrap=False, scope_id=DEFAULT_SCOPE, user_id=DEFAULT_USER, permitted_audiences=None, purpose=None):
         if not isinstance(label, str) or not label.strip() or len(label) > 100 or role not in ("owner", "agent"):
             raise ValueError("valid label and role are required")
         scope_id = require_scope(scope_id)
+        user_id = user_id or DEFAULT_USER
+        audiences = permitted_audiences or [scope_id]
+        for audience in audiences:
+            require_scope(audience)
         token = "av2_" + secrets.token_urlsafe(32)
         client_id = uuid.uuid4().hex
         with self.connect() as database:
             database.execute("BEGIN IMMEDIATE")
+            if not database.execute("SELECT 1 FROM users WHERE id = ?", (user_id,)).fetchone():
+                raise ValueError("unknown user")
             if bootstrap and database.execute("SELECT 1 FROM clients WHERE role = 'owner' AND revoked_at IS NULL").fetchone():
                 raise ValueError("an active owner already exists")
             database.execute(
-                "INSERT INTO clients(id, label, role, token_hash, created_at, revoked_at, scope_id) VALUES (?, ?, ?, ?, ?, NULL, ?)",
-                (client_id, label.strip(), role, hashlib.sha256(token.encode()).hexdigest(), timestamp(), scope_id),
+                "INSERT INTO clients(id, label, role, token_hash, created_at, revoked_at, scope_id, user_id, permitted_audiences, purpose) "
+                "VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)",
+                (client_id, label.strip(), role, hashlib.sha256(token.encode()).hexdigest(), timestamp(), scope_id, user_id, json.dumps(audiences), purpose),
             )
         return {"id": client_id, "label": label.strip(), "role": role, "token": token}
 
     def authenticate(self, token):
         with self.connect() as database:
-            row = database.execute("SELECT id, label, role, scope_id FROM clients WHERE token_hash = ? AND revoked_at IS NULL",
+            row = database.execute(
+                "SELECT id, label, role, scope_id, user_id, permitted_audiences, purpose FROM clients WHERE token_hash = ? AND revoked_at IS NULL",
                                    (hashlib.sha256(token.encode()).hexdigest(),)).fetchone()
-            return dict(row) if row else None
+            return self._client_dict(row) if row else None
 
     def clients(self, scope_id=DEFAULT_SCOPE):
         scope_id = require_scope(scope_id)
         with self.connect() as database:
-            return [dict(row) for row in database.execute(
-                "SELECT id, label, role, scope_id, created_at, revoked_at FROM clients WHERE scope_id = ? ORDER BY created_at",
+            return [self._client_dict(row) for row in database.execute(
+                "SELECT id, label, role, scope_id, user_id, permitted_audiences, purpose, created_at, revoked_at FROM clients WHERE scope_id = ? ORDER BY created_at",
                 (scope_id,),
             )]
 
     def client(self, client_id):
         with self.connect() as database:
             row = database.execute(
-                "SELECT id, label, role, scope_id, created_at, revoked_at FROM clients WHERE id = ?",
+                "SELECT id, label, role, scope_id, user_id, permitted_audiences, purpose, created_at, revoked_at FROM clients WHERE id = ?",
                 (client_id,),
             ).fetchone()
-        return dict(row) if row else None
+        return self._client_dict(row) if row else None
+
+    @staticmethod
+    def _client_dict(row):
+        client = dict(row)
+        client["permitted_audiences"] = json.loads(client["permitted_audiences"])
+        return client
 
     def revoke_client(self, client_id, scope_id=None):
         with self.connect() as database:
@@ -355,7 +528,7 @@ class Memory:
                 raise ValueError("supersedes must be a fact id")
         with self.connect() as database:
             database.execute("BEGIN IMMEDIATE")
-            source = database.execute("SELECT status, text, scope_id FROM sources WHERE id = ?", (source_id,)).fetchone()
+            source = database.execute("SELECT status, text, scope_id, author_id, project_id FROM sources WHERE id = ?", (source_id,)).fetchone()
             if source is None:
                 raise ValueError("unknown source")
             source_scope = source["scope_id"]
@@ -366,15 +539,15 @@ class Memory:
             for fact in facts:
                 content = redact(fact["text"].strip())
                 existing = database.execute(
-                    "SELECT id, occurred_at, topic FROM facts f WHERE f.scope_id = ? AND f.text = ? COLLATE NOCASE "
+                    "SELECT id, occurred_at, topic FROM facts f WHERE f.scope_id = ? AND f.project_id IS ? AND f.text = ? COLLATE NOCASE "
                     "AND NOT EXISTS (SELECT 1 FROM facts child WHERE child.scope_id = f.scope_id AND child.supersedes = f.id)",
-                    (source_scope, content),
+                    (source_scope, source["project_id"], content),
                 ).fetchone()
                 new_time = event_time(fact.get("occurred_at"))
                 if existing:
                     existing_time = event_time(existing["occurred_at"])
                     if not new_time or (existing_time and new_time <= existing_time):
-                        database.execute("INSERT OR IGNORE INTO fact_sources VALUES (?, ?)", (existing["id"], source_id))
+                        database.execute("INSERT OR IGNORE INTO fact_sources(scope_id, fact_id, source_id) VALUES (?, ?, ?)", (source_scope, existing["id"], source_id))
                         continue
                 predecessor_id = fact.get("supersedes")
                 predecessor = database.execute(
@@ -393,10 +566,24 @@ class Memory:
                     topic = topic or existing["topic"]
                 fact_id = uuid.uuid4().hex
                 database.execute(
-                    "INSERT INTO facts(id, scope_id, text, occurred_at, recorded_at, source_id, supersedes, topic) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                    (fact_id, source_scope, content, fact.get("occurred_at"), timestamp(), source_id, predecessor_id, topic),
+                    "INSERT INTO facts(id, scope_id, text, occurred_at, recorded_at, source_id, supersedes, topic, author_id, project_id, kind, status) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        fact_id,
+                        source_scope,
+                        content,
+                        fact.get("occurred_at"),
+                        timestamp(),
+                        source_id,
+                        predecessor_id,
+                        topic,
+                        source["author_id"],
+                        source["project_id"],
+                        fact.get("kind") or "fact",
+                        fact.get("status"),
+                    ),
                 )
-                database.execute("INSERT INTO fact_sources VALUES (?, ?)", (fact_id, source_id))
+                database.execute("INSERT INTO fact_sources(scope_id, fact_id, source_id) VALUES (?, ?, ?)", (source_scope, fact_id, source_id))
             size = len(source["text"])  # not SQL length(), which stops at a NUL character
             self._sync_index(database)
             finished = processed is None or processed >= size
@@ -407,7 +594,7 @@ class Memory:
         scope_id = require_scope(scope_id)
         with self.connect() as database:
             rows = database.execute(
-                "SELECT f.*, s.agent, s.external_id, (SELECT GROUP_CONCAT(source_id) FROM fact_sources WHERE fact_id = f.id) AS source_ids "
+                "SELECT f.*, s.agent, s.external_id, (SELECT GROUP_CONCAT(source_id) FROM fact_sources WHERE scope_id = f.scope_id AND fact_id = f.id) AS source_ids "
                 "FROM facts f JOIN sources s ON s.id = f.source_id WHERE f.scope_id = ? ORDER BY f.recorded_at DESC",
                 (scope_id,),
             )
@@ -491,23 +678,25 @@ class Memory:
         if stale:
             self._vector_version = next(self._versions)
 
-    def keyword_ranked(self, query, limit=50, scope_id=DEFAULT_SCOPE):
+    def keyword_ranked(self, query, limit=50, scope_id=DEFAULT_SCOPE, project_id=None):
         """Ids of current facts matching any word of the query, best BM25 first."""
         scope_id = require_scope(scope_id)
         expression = match_expression(query)
         if not expression:
             return []
-        if scope_id == DEFAULT_SCOPE:
+        if scope_id == DEFAULT_SCOPE and project_id is None:
             with self.connect() as database:
                 return [row[0] for row in database.execute(
                     "SELECT fact_id FROM facts_fts WHERE facts_fts MATCH ? AND scope_id = ? ORDER BY bm25(facts_fts) LIMIT ?",
                     (expression, scope_id, limit),
                 )]
         terms = re.findall(r"\w+", query.lower(), flags=re.UNICODE)[:24]
+        project_where = "AND f.project_id IS ?" if project_id is not None else ""
+        project_values = [project_id] if project_id is not None else []
         with self.connect() as database:
             rows = database.execute(
-                f"SELECT id, text, topic, recorded_at FROM facts f WHERE f.scope_id = ? AND {CURRENT} ORDER BY f.recorded_at DESC",
-                (scope_id,),
+                f"SELECT id, text, topic, recorded_at FROM facts f WHERE f.scope_id = ? {project_where} AND {CURRENT} ORDER BY f.recorded_at DESC",
+                (scope_id, *project_values),
             ).fetchall()
         wanted = {keyword_key(term) for term in terms}
         scored = []
@@ -714,7 +903,7 @@ class Memory:
             database.execute("UPDATE entities SET aliases = ? WHERE key = ?", (json.dumps(aliases), key.strip().lower()))
         return aliases
 
-    def _entity_ranked(self, query, limit, scope_id=DEFAULT_SCOPE):
+    def _entity_ranked(self, query, limit, scope_id=DEFAULT_SCOPE, project_id=None):
         """Current facts of entities the query names (by name or alias), newest first. The owner never counts as named."""
         scope_id = require_scope(scope_id)
         with self.connect() as database:
@@ -725,11 +914,13 @@ class Memory:
             prefixes = [f"{key}:" for key in keys]
             clause = " OR ".join("substr(f.topic, 1, ?) = ?" for _ in prefixes)
             values = [part for prefix in prefixes for part in (len(prefix), prefix)]
+            project_where = "AND f.project_id IS ?" if project_id is not None else ""
+            project_values = [project_id] if project_id is not None else []
             return [row[0] for row in database.execute(
-                f"SELECT id FROM facts f WHERE f.scope_id = ? AND ({clause}) AND {CURRENT} ORDER BY f.recorded_at DESC LIMIT ?",
-                (scope_id, *values, limit))]
+                f"SELECT id FROM facts f WHERE f.scope_id = ? {project_where} AND ({clause}) AND {CURRENT} ORDER BY f.recorded_at DESC LIMIT ?",
+                (scope_id, *project_values, *values, limit))]
 
-    def recall(self, query="", limit=20, since=None, until=None, entity=None, mode="auto", scope_id=DEFAULT_SCOPE):
+    def recall(self, query="", limit=20, since=None, until=None, entity=None, mode="auto", scope_id=DEFAULT_SCOPE, project_id=None):
         """Current facts for a query, best first, each with a `score`.
 
         Rankings from BM25, embeddings (when an embedder is attached and answers within a
@@ -751,6 +942,8 @@ class Memory:
         filtered = bool(start or end or entity)
 
         def keep(fact):
+            if project_id is not None and fact["project_id"] != project_id:
+                return False
             if entity and not entity_matches(fact["topic"], entity):
                 return False
             if not (start or end):
@@ -763,6 +956,9 @@ class Memory:
             windowed = bool(start or end)
             prefix = "owner:" if entity == "owner" else f"{entity}:" if entity and ":" in entity else None
             where, values = (f" AND substr(f.topic, 1, ?) = ?", [len(prefix), prefix]) if prefix else ("", [])
+            if project_id is not None:
+                where += " AND f.project_id IS ?"
+                values.append(project_id)
             # Without a window (or a bare-name entity) the newest `limit` rows are the answer.
             bounded = not windowed and (not entity or prefix)
             with self.connect() as database:
@@ -771,7 +967,7 @@ class Memory:
             recent = [dict(self.fact_dict(row), score=0.0) for row in rows]
             return [fact for fact in recent if keep(fact)][:limit]
         depth = FILTERED_CANDIDATES if filtered else CANDIDATES
-        rankings = [self.keyword_ranked(query, depth, scope_id=scope_id)]
+        rankings = [self.keyword_ranked(query, depth, scope_id=scope_id, project_id=project_id)]
         if self.embedder and mode != "keyword":
             try:
                 vector = self.embedder([query], timeout=QUERY_EMBED_TIMEOUT)[0]
@@ -781,7 +977,7 @@ class Memory:
                     self.last_recall_mode = "hybrid"
             except Exception:
                 pass  # embeddings unavailable: keyword results, reported as such
-        rankings.append(self._entity_ranked(query, depth, scope_id=scope_id))
+        rankings.append(self._entity_ranked(query, depth, scope_id=scope_id, project_id=project_id))
         fused = rrf([ranking for ranking in rankings if ranking])
         found = self._facts_by_id([fact_id for fact_id, _ in fused], scope_id=scope_id)
         results = [dict(found[fact_id], score=round(score, 6)) for fact_id, score in fused if fact_id in found]
@@ -794,7 +990,7 @@ class Memory:
         limit = max(1, min(int(limit), 100))
         with self.connect() as database:
             rows = database.execute(
-                "SELECT f.*, s.agent, s.external_id, (SELECT GROUP_CONCAT(source_id) FROM fact_sources WHERE fact_id = f.id) AS source_ids "
+                "SELECT f.*, s.agent, s.external_id, (SELECT GROUP_CONCAT(source_id) FROM fact_sources WHERE scope_id = f.scope_id AND fact_id = f.id) AS source_ids "
                 "FROM facts f JOIN sources s ON s.id = f.source_id "
                 f"WHERE f.scope_id = ? AND {CURRENT} ORDER BY f.recorded_at DESC",
                 (scope_id,),
@@ -810,7 +1006,7 @@ class Memory:
         words = {word for word in re.findall(r"\w+", text.lower(), flags=re.UNICODE) if len(word) > 2}
         with self.connect() as database:
             rows = database.execute(
-                "SELECT f.*, s.agent, s.external_id, (SELECT GROUP_CONCAT(source_id) FROM fact_sources WHERE fact_id = f.id) AS source_ids "
+                "SELECT f.*, s.agent, s.external_id, (SELECT GROUP_CONCAT(source_id) FROM fact_sources WHERE scope_id = f.scope_id AND fact_id = f.id) AS source_ids "
                 "FROM facts f JOIN sources s ON s.id = f.source_id "
                 f"WHERE f.scope_id = ? AND {CURRENT} ORDER BY f.recorded_at DESC",
                 (scope_id,),
@@ -841,10 +1037,11 @@ class Memory:
                 (source_id, scope_id, source_id, text.strip(), hashlib.sha256(text.encode()).hexdigest(), now),
             )
             database.execute(
-                "INSERT INTO facts(id, scope_id, text, occurred_at, recorded_at, source_id, supersedes, topic) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (fact_id, scope_id, text.strip(), old["occurred_at"], now, source_id, old["id"], old["topic"]),
+                "INSERT INTO facts(id, scope_id, text, occurred_at, recorded_at, source_id, supersedes, topic, author_id, project_id, kind, status) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (fact_id, scope_id, text.strip(), old["occurred_at"], now, source_id, old["id"], old["topic"], old["author_id"], old["project_id"], old["kind"], old["status"]),
             )
-            database.execute("INSERT INTO fact_sources VALUES (?, ?)", (fact_id, source_id))
+            database.execute("INSERT INTO fact_sources(scope_id, fact_id, source_id) VALUES (?, ?, ?)", (scope_id, fact_id, source_id))
             self._sync_index(database)
             return fact_id
 
