@@ -1,4 +1,6 @@
 import sqlite3
+import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -442,6 +444,64 @@ def test_schema_version_is_recorded_and_newer_versions_are_rejected(tmp_path):
 
     with pytest.raises(UnsupportedSchemaVersion):
         Memory(path)
+
+
+def test_migration_rollback_rehearsal_restores_real_old_code_database(tmp_path):
+    old_root = tmp_path / "old-code"
+    old_root.mkdir()
+    archive = tmp_path / "old.tar"
+    subprocess.run(["git", "archive", "--format=tar", "-o", str(archive), "3b8eaf3"], check=True)
+    shutil.unpack_archive(str(archive), old_root)
+
+    live_like = tmp_path / "legacy-live.sqlite"
+    seed = """
+import sys
+from archivum_v2.memory import Memory
+m = Memory(sys.argv[1])
+agent = m.issue_client("agent", "agent")
+previous = None
+for index in range(40):
+    source = m.capture("codex", f"{agent['id']}/session-{index}", f"source text {index}")
+    m.apply(source, [{
+        "text": f"Rollback setting {index % 5} is value {index}",
+        "topic": f"project:rollback{index % 5}:setting",
+        "occurred_at": f"2026-01-{index % 28 + 1:02d}",
+        "supersedes": previous,
+    }])
+    previous = m.recall(f"Rollback setting {index % 5}", 1)[0]["id"]
+m.correct(previous, "Rollback corrected private phrase")
+"""
+    env = {"PYTHONPATH": str(old_root), "PATH": os.environ["PATH"]}
+    subprocess.run([sys.executable, "-c", seed, str(live_like)], check=True, env=env, cwd=old_root)
+
+    restricted = tmp_path / "restricted-copy"
+    restricted.mkdir(mode=0o700)
+    rehearsal = restricted / "rehearsal.sqlite"
+    snapshot = restricted / "pre-migration.sqlite"
+    shutil.copy2(live_like, rehearsal)
+    rehearsal.chmod(0o600)
+    subprocess.run(
+        [sys.executable, "-c", "import sys; from archivum_v2.memory import Memory; Memory(sys.argv[1]).backup(sys.argv[2])", str(rehearsal), str(snapshot)],
+        check=True,
+        env=env,
+        cwd=old_root,
+    )
+    snapshot.chmod(0o600)
+
+    migrated = Memory(rehearsal)
+    company = migrated.capture("codex", "company-session", "company text", scope_id="company")
+    migrated.apply(company, [{"text": "Company rollback phrase"}], scope_id="company")
+    assert [fact["text"] for fact in migrated.recall("company", scope_id="company")] == ["Company rollback phrase"]
+    (restricted / "rehearsal.sqlite-journal").write_bytes(b"stale journal")
+
+    backup.restore_backup(snapshot, rehearsal)
+    assert not (restricted / "rehearsal.sqlite-journal").exists()
+    verify = "import sys; from archivum_v2.memory import Memory; m = Memory(sys.argv[1]); print(any('Rollback corrected private phrase' in f['text'] for f in m.recall('corrected', 100)))"
+    result = subprocess.run([sys.executable, "-c", verify, str(rehearsal)], check=True, capture_output=True, text=True, env=env, cwd=old_root)
+    assert result.stdout.strip() == "True"
+    with sqlite3.connect(rehearsal) as database:
+        assert database.execute("PRAGMA user_version").fetchone()[0] == 0
+        assert "scope_id" not in {row[1] for row in database.execute("PRAGMA table_info(sources)")}
 
 
 def test_supersession_requires_newer_event_and_keeps_history(memory):

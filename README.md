@@ -281,6 +281,15 @@ uv run python -m archivum_v2.backup /safe/path/brain-backup.sqlite
 uv run --group dev python -m pytest -c pyproject.toml tests -q
 ```
 
-To restore, stop the server and replace the database with a copy of the backup,
-including appropriate file permissions; start the server and inspect the owner
+To restore, stop the server, remove the target database and any matching
+`-journal`, `-wal` and `-shm` sidecar files, then replace the database with a
+copy of the backup using mode `0600`; start the server and inspect the owner
 console. Handle backups as sensitive data and test restoration independently.
+
+For company-scope migrations, rehearse on a restricted copy first: copy the
+database into a mode-`0700` directory, make a mode-`0600` pre-migration snapshot
+inside that directory, run the upgraded code only against the copy, and then
+practice rollback by removing the copy and its SQLite sidecars before replacing
+it with the snapshot. Before touching a live instance, verify row counts,
+private recall parity, an empty company view, and the restored copy's
+pre-migration schema.

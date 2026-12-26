@@ -18,6 +18,21 @@ def _row_counts(database):
     return {table: database.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0] for table in tables}
 
 
+def restore_backup(backup, target):
+    backup, target = Path(backup), Path(target)
+    for suffix in ("", "-journal", "-wal", "-shm"):
+        target.with_name(target.name + suffix).unlink(missing_ok=True)
+    descriptor = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    os.close(descriptor)
+    try:
+        with backup.open("rb") as source, target.open("wb") as destination:
+            while chunk := source.read(1024 * 1024):
+                destination.write(chunk)
+    except Exception:
+        target.unlink(missing_ok=True)
+        raise
+
+
 def main():
     if len(sys.argv) != 2:
         raise SystemExit("Usage: python -m archivum_v2.backup /path/to/new-backup.sqlite")
