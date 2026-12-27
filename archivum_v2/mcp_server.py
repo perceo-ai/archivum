@@ -5,6 +5,8 @@ from urllib.parse import quote
 import httpx
 from mcp.server.fastmcp import FastMCP
 
+RECALL_PAGES = 5  # vault.RECALL_PAGES, without importing the store into this small adapter
+
 
 def create_mcp(base_url, token, client=None, session_search=False):
     if not base_url or not token:
@@ -32,7 +34,13 @@ def create_mcp(base_url, token, client=None, session_search=False):
         params = {"q": query, "limit": limit, "since": since, "until": until, "entity": entity, "mode": mode}
         response = client.get(f"{base_url}/v1/facts", headers=headers, params={k: v for k, v in params.items() if v != ""})
         response.raise_for_status()
-        return {"facts": response.json(), "mode": response.headers.get("X-Archivum-Recall-Mode", "keyword")}
+        result = {"facts": response.json(), "mode": response.headers.get("X-Archivum-Recall-Mode", "keyword")}
+        if query and response.headers.get("X-Archivum-Pages"):
+            found = client.get(f"{base_url}/v1/pages", headers=headers, params={"q": query, "limit": RECALL_PAGES})
+            found.raise_for_status()
+            if found.json():
+                result["pages"] = found.json()
+        return result
 
     @server.tool()
     def brief(query: str = "", repo: str = "") -> dict:

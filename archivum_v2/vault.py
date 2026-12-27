@@ -4,17 +4,22 @@ Git is the source of truth. A sync client holds a credential for exactly one nam
 the namespace belongs to exactly one scope for ever. That pair alone decides who can read a
 page; nothing written in the page does. Pages are indexed as written, never sent to a model.
 """
+import argparse
 import hashlib
+import os
 import re
 import sqlite3
 import uuid
+from pathlib import Path
 
-from .memory import DEFAULT_USER, match_expression, require_scope, timestamp
+from .memory import DEFAULT_USER, Memory, match_expression, require_scope, timestamp
 from .page_redaction import redact_page
 
 SYNC_PURPOSE = "vault-sync"
 GENERATED_MARKER = "<!-- archivum:generated -->"
 SECTION_CHARS = 2000
+PAGE_CHARS = 200_000
+RECALL_PAGES = 5  # pages returned beside facts by the MCP recall tools
 PATH_CHARS = 400
 HEADING_CHARS = 200  # of each name in a section's heading path
 KINDS = {"projects": "project", "decisions": "decision", "problems": "problem", "patterns": "pattern", "people": "person"}
@@ -24,6 +29,18 @@ HEADING = re.compile(r"(#{1,6})[ \t]+(.*)")
 FENCE = re.compile(r" {0,3}(`{3,}|~{3,})")
 PROJECT = re.compile(r"^project:[ \t]*[\"']?(?:\[\[)?(?:projects/)?([^\n\"'\[\]|#]+)", re.MULTILINE)
 WIKILINK = re.compile(r"\[\[([^\[\]|#^]+)(?:[|#^][^\[\]]*)?\]\]")
+
+
+def audience(scope_id):
+    return "company" if require_scope(scope_id) == "company" else "private"
+
+
+def parse_audiences(value):
+    """ARCHIVUM_VAULT_AUDIENCES: a comma-separated subset of private, company. Empty means off."""
+    names = frozenset(name.strip() for name in (value or "").split(",") if name.strip())
+    if names - {"private", "company"}:
+        raise ValueError("ARCHIVUM_VAULT_AUDIENCES may only name private and company")
+    return names
 
 
 class VaultConflict(ValueError):
@@ -195,6 +212,8 @@ def sync(memory, principal, revision, base, upserts, deletes):
     paths = [page_path(page["path"]) for page in upserts]
     if len(set(paths)) != len(paths) or set(paths) & set(deletes):
         raise ValueError("each path may appear once")
+    if any(len(page["text"]) > PAGE_CHARS for page in upserts):
+        raise ValueError(f"a page may have at most {PAGE_CHARS} characters")
     if any(is_generated(page["text"]) for page in upserts):
         raise ValueError("generated files are never imported")
     ready = [_prepared(page) for page in upserts]  # before the write lock, which captures also wait for
@@ -318,3 +337,24 @@ def _excerpt(text, query):
     start = max(0, min(hits, default=0) - SECTION_CHARS // 4)
     end = start + SECTION_CHARS
     return ("…" if start else "") + text[start:end] + ("…" if end < len(text) else "")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="python -m archivum_v2.vault", description="Issue a credential that can only sync one vault namespace.")
+    parser.add_argument("scope", help="company, or private:<user>")
+    parser.add_argument("namespace", help="the vault's name, as in its .archivum-vault.json")
+    parser.add_argument("--user", default=DEFAULT_USER, help="the member the synced pages are recorded under")
+    args = parser.parse_args(argv)
+    path = Path(os.environ.get("ARCHIVUM_DB", "~/.local/share/archivum-v2/brain.sqlite")).expanduser()
+    if not path.is_file():
+        parser.error("the database does not exist; set ARCHIVUM_DB")
+    try:
+        issued = issue_sync_client(Memory(path), args.namespace, args.scope, args.user)
+    except ValueError as error:
+        parser.error(str(error))
+    print(f"Client {issued['id']} may sync {args.namespace} into {args.scope}. Its token is shown once:")
+    print(issued["token"])
+
+
+if __name__ == "__main__":
+    main()
