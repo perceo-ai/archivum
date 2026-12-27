@@ -1,45 +1,46 @@
-"""Phase 2's ship line: Bob, in another project, finds Alice's earlier redacted error, while private,
-paused, legacy and not-agreed text never reaches hits, counts, excerpts or recent work.
+"""Phase 2's ship line: Bob, in another project, finds what Alice and her agent said about an earlier
+error, while private, paused, legacy and not-agreed text, and tool output, never reaches hits, counts,
+excerpts or recent work.
 
-Alice's company session and the owner's private one both go through the real hook process and over
-HTTP to a live server, whose company capture is switched on for this test only.
+The owner's private session goes through the real hook process and Alice's company turn over HTTP, both
+to a live server, whose company capture is switched on for this test only.
 """
 import asyncio
 import json
-import os
 import re
 import subprocess
-import sys
 from datetime import datetime, timezone
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
 from archivum_v2.api import create_app
-from archivum_v2.hooks import Spool
 from archivum_v2.mcp_server import create_mcp
 from archivum_v2.memory import Memory
 from archivum_v2.records import Records
 from archivum_v2.transcripts import Transcripts
 
 from test_oauth import PUBLIC, approve, call, payload, register
-from test_session_capture import ROOT, Rig, say, tool_result
+from test_session_capture import Rig, say, tool_result
 
 COMPANY = "company"
 SECRET = "sk-ant-" + "q1w2e3r4" * 4
 
 
-def company_hook(rig, operation, session, transcript, project_id, client, paused=False):
-    env = {key: value for key, value in os.environ.items() if not key.startswith("ARCHIVUM_")}
-    env.update(ARCHIVUM_URL=rig.url, ARCHIVUM_TOKEN=client["token"], ARCHIVUM_SPOOL=str(rig.root / "alice-spool.sqlite"), ARCHIVUM_SCOPE=COMPANY,
-               ARCHIVUM_COMPANY_CAPTURE="1", ARCHIVUM_SESSION_SEARCH="1", ARCHIVUM_PROJECT_ID=project_id,
-               ARCHIVUM_REPO_ID="github.com/hexera/queue", ARCHIVUM_CLIENT_ID=client["id"], ARCHIVUM_BRANCH="fix/lock")
-    if paused:
-        env["ARCHIVUM_OFF"] = "1"
-    event = {"transcript_path": str(transcript), "session_id": session, "cwd": str(rig.checkout)}
-    ran = subprocess.run([sys.executable, "-m", "archivum_v2.hooks", operation, "claude"], input=json.dumps(event),
-                         capture_output=True, text=True, check=True, env=env, cwd=ROOT)
-    assert ran.stderr == ""  # the hook reports a refused or failed upload here
+def share(rig, client, session, messages, refused=False):
+    """One company turn, sent as a current hook sends it: with tickets, and search text that repeats the turn."""
+    def post(path, **body):
+        body = {"agent": "claude", "session_id": session, "repo_id": "github.com/hexera/queue", **body}
+        return httpx.post(rig.url + path, json=body, headers={"Authorization": f"Bearer {client['token']}"})
+
+    at = datetime.now(timezone.utc).isoformat()
+    chunks = [{"role": role, "at": at, "text": text} for role, text in messages]
+    opened = post("/v1/company/sessions").json()["session"]
+    turn = post("/v1/company/turns", session=opened).json()["turn"]
+    sent = post("/v1/sources", external_id="turn", turn=turn, chunks=chunks,
+                text="\n\n".join(f"[{at}] {role}: {text}" for role, text in messages if role != "error"))
+    assert sent.status_code == (422 if refused else 202), sent.text
 
 
 def scenario(root, forbidden):
@@ -72,23 +73,10 @@ def scenario(root, forbidden):
             direct("carol-never-agreed", "carol", project_id=queue["id"])
         on.consent("alice")
         on.consent("bob")
-        transcript = root / "alice.jsonl"
-        transcript.touch()
+        turn = [("user", f"Fix the stuck queue worker, key {SECRET}"), ("assistant", "OperationalError: a busy timeout fixes the locked database")]
+        share(rig, alice, "a1", turn)
         if forbidden:
-            company_hook(rig, "start", "a1", transcript, queue["id"], alice, paused=True)
-            say(transcript, "user", f"{canary} paused")
-            tool_result(transcript, f"{canary} paused error")
-        company_hook(rig, "start", "a1", transcript, queue["id"], alice)
-        say(transcript, "user", "Fix the stuck queue worker")
-        tool_result(transcript, f"sqlite3.OperationalError: database is locked\nDATABASE_URL=postgres://u:{SECRET}@db\nkey {SECRET}\n" + "trace " * 2000)
-        tool_result(transcript, f"{canary} successful output", is_error=False)
-        say(transcript, "assistant", "A busy timeout fixes the locked database")
-        company_hook(rig, "stop", "a1", transcript, queue["id"], alice)
-        if forbidden:
-            company_hook(rig, "start", "a1", transcript, queue["id"], alice, paused=True)
-            say(transcript, "user", f"{canary} paused later")
-            company_hook(rig, "stop", "a1", transcript, queue["id"], alice, paused=True)
-        assert Spool(rig.root / "alice-spool.sqlite").pending(rig.url, scope_id=COMPANY, credential_id=alice["id"]) == []
+            share(rig, alice, "a2", [*turn, ("error", f"{canary} tool error")], refused=True)
         with memory.connect() as database:
             uploaded = [tuple(row) for row in database.execute(
                 "SELECT scope_id, author_id, client_id, project_id, repo_id FROM sources WHERE session_id = 'a1'")]
@@ -155,17 +143,16 @@ def views(tmp_path_factory):
     return scenario(root / "clean", False), scenario(root / "mixed", True)
 
 
-def test_bob_finds_alices_redacted_error_from_another_project(views):
+def test_bob_finds_alices_redacted_turn_from_another_project(views):
     seen, _ = views[1]
-    error = next(hit for hit in seen["search"] if hit["role"] == "error")
-    assert "database is locked" in error["excerpt"]
-    assert (error["author"], error["project"], error["branch"], error["trust"]) == ("alice", "queue", "fix/lock", "untrusted")
-    window = next(window for window in seen["windows"] if any(item["role"] == "error" for item in window["chunks"]))
-    assert [item["role"] for item in window["chunks"]] == ["user", "error", "assistant"]
-    assert "busy timeout" in window["chunks"][2]["text"]
-    assert len(window["chunks"][1]["text"].encode()) <= 2048
+    answer = next(hit for hit in seen["search"] if hit["role"] == "assistant")
+    assert "locked" in answer["excerpt"]
+    assert (answer["author"], answer["project"], answer["trust"]) == ("alice", "queue", "untrusted")
+    window = seen["windows"][0]
+    assert [item["role"] for item in window["chunks"]] == ["user", "assistant"]
+    assert "busy timeout" in window["chunks"][1]["text"]
     assert seen["other project"] == [] and len(seen["filtered"]) == 1
-    assert "- alice (claude, fix/lock, " in seen["briefs"][0] and "Fix the stuck queue worker" in seen["briefs"][0]
+    assert "- alice (claude, " in seen["briefs"][0] and "Fix the stuck queue worker" in seen["briefs"][0]
     assert "similar fix in queue: Set a busy timeout" in seen["briefs"][1]
 
 

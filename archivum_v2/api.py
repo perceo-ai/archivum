@@ -440,6 +440,10 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
         turn_id = tickets.check(payload.turn, use="turn", **ticket_claims(payload, principal, mapping))
         if not turn_id:
             raise HTTPException(status_code=403, detail="Company text needs a current turn ticket; upgrade the hook")
+        # Search may hold only the turn's own messages: nothing beside its text, such as tool errors.
+        repeated = "\n\n".join(f"[{chunk.at}] {chunk.role}: {chunk.text}" for chunk in payload.chunks)
+        if payload.chunks and (repeated != payload.text or any(chunk.role not in ("user", "assistant") for chunk in payload.chunks)):
+            raise HTTPException(status_code=422, detail="Company search text must repeat the turn's text exactly")
         return {"external_id": f"{principal['id']}/turn/{turn_id}", "project_id": mapping["project_id"],
                 "repo_id": mapping["canonical_host_owner_repo"], "kind": "session"}
 

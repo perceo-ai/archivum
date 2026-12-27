@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 
 from archivum_v2.api import create_app
 from archivum_v2.memory import Memory
+from archivum_v2.transcripts import Transcripts
 
 REPO = "github.com/hexera/project-a"
 ROOT = Path(__file__).parents[1]
@@ -34,9 +35,10 @@ class World:
         )
         self.start(enabled)
 
-    def start(self, enabled=True):
+    def start(self, enabled=True, audiences=()):
         """A new server process on the same database."""
-        self.app = create_app(self.memory, lambda text, candidates: [], worker=False, company_capture_enabled=enabled)
+        self.app = create_app(self.memory, lambda text, candidates: [], worker=False, company_capture_enabled=enabled,
+                              transcripts=Transcripts(self.memory, audiences))
         self.http = TestClient(self.app)
 
     def post(self, path, body, client):
@@ -181,6 +183,41 @@ def test_no_ticket_is_issued_unless_policy_allows_capture(world):
     world.post("/v1/company/capture-pause", {"paused": False}, world.owner)
     world.start(enabled=False)
     assert refused()
+
+
+AT = "2099-01-01T10:00:00Z"
+TURN_TEXT = f"[{AT}] user: fix the lock\n\n[{AT}] assistant: a timeout fixes it"
+CHUNKS = [{"role": "user", "at": AT, "text": "fix the lock"}, {"role": "assistant", "at": AT, "text": "a timeout fixes it"}]
+
+
+def test_search_text_that_repeats_the_turn_is_stored(world):
+    world.start(audiences=("company",))
+    Transcripts(world.memory, ("company",)).consent("alice")
+    assert world.upload(world.turn().json()["turn"], text=TURN_TEXT, chunks=CHUNKS).status_code == 202
+    with world.memory.connect() as database:
+        assert [tuple(row) for row in database.execute("SELECT scope_id, role, text FROM source_chunks ORDER BY id")] == [
+            ("company", "user", "fix the lock"), ("company", "assistant", "a timeout fixes it")]
+
+
+@pytest.mark.parametrize("audiences", [(), ("company",)])
+@pytest.mark.parametrize("chunks", [
+    [*CHUNKS, {"role": "error", "at": AT, "text": "a tool failed"}],
+    [CHUNKS[0], {**CHUNKS[1], "text": "something else"}],
+    [CHUNKS[0], {**CHUNKS[1], "at": "2099-01-02T10:00:00Z"}],
+    [CHUNKS[0], {**CHUNKS[1], "role": "user"}],
+    CHUNKS[:1],
+    [*CHUNKS, {"role": "user", "at": AT, "text": "one more"}],
+])
+def test_search_text_that_differs_from_the_turn_is_refused(world, chunks, audiences):
+    world.start(audiences=audiences)
+    turn = world.turn().json()["turn"]
+    assert world.upload(turn, text=TURN_TEXT, chunks=chunks).status_code == 422
+    assert world.stored() == []
+
+
+def test_a_tool_error_is_refused_even_when_the_text_repeats_it(world):
+    error = {"role": "error", "at": AT, "text": "a tool failed"}
+    assert world.upload(world.turn().json()["turn"], text=f"[{AT}] error: a tool failed", chunks=[error]).status_code == 422
 
 
 def test_a_private_client_cannot_forge_the_client_id_of_its_sources(world):
