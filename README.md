@@ -321,7 +321,8 @@ up to three open problems, each with one similar fix.
 
 Records need the same approval as sessions (the `sessions` permission). An agent without
 it cannot read, write or correct them, and they are left out of its recall, briefs,
-entity list and entity pages. Entity summaries never include them.
+entity list and entity pages. Entity summaries never include them. For everyone else,
+records take at most half the places in a search while enough ordinary facts match.
 
 ### Importing existing assistant memories
 

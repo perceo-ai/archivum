@@ -312,7 +312,14 @@ def test_many_hidden_records_do_not_crowd_out_ordinary_facts(memory, ranking):
     found = memory.recall(query, records=False, scope_id=scope)
     assert sorted(fact["text"] for fact in found) == [f"Zebra runs on Redis number {number}" for number in range(5)]
     assert memory.last_recall_mode == ("hybrid" if ranking == "vector" else "keyword")
-    assert all(is_record(fact) for fact in memory.recall(query, scope_id=scope))  # an approved caller still gets the best matches
+    # An approved caller gets records too, but not only records while ordinary facts match.
+    for limit in (10, 20, 100):
+        seen = memory.recall(query, limit, scope_id=scope)
+        assert len(seen) == min(limit, 55)  # each kind is searched 50 deep
+        assert {fact["text"] for fact in found} <= {fact["text"] for fact in seen}
+        assert [fact["score"] for fact in seen] == sorted((fact["score"] for fact in seen), reverse=True)
+    best = memory.recall(query, 1, scope_id=scope)
+    assert is_record(best[0])  # the best match still comes first
 
 
 def test_leaving_records_out_ranks_as_if_they_were_never_there(memory):
@@ -325,6 +332,14 @@ def test_leaving_records_out_ranks_as_if_they_were_never_there(memory):
         records.add_problem(f"Zebra zebra problem {number}", project="alpha")
     after = memory.recall("zebra alpha", 100, records=False)
     assert len(after) == len(before)  # hidden records widen the search but never the result
+
+
+def test_a_few_records_do_not_change_places_with_facts(memory):
+    crowd(memory, count=3)
+    everything = memory.recall("zebra", 100)
+    assert len(everything) == 8
+    assert memory.recall("zebra", 7) == everything[:7]  # records hold under half the places, so score alone decides
+    assert sum(map(is_record, everything[:4])) == 3 and sum(map(is_record, memory.recall("zebra", 4))) == 2
 
 
 def test_extraction_is_not_shown_records(memory, records):
