@@ -430,10 +430,15 @@ sets both variables itself uses its own.
 
 Every install ends with a check. From an empty folder outside any checkout, it runs the exact hook
 commands from the agent's settings file, and the MCP adapter as the agent has it registered (or as
-it would run from this version). It uses an empty transcript and a throwaway spool, so it sends
-nothing and leaves waiting conversations alone. If a program does not load or the server does not
-answer, the installer puts back the previous hooks, launcher and saved settings and says why. For
-that to bring back the previous version, install each version in its own folder and keep the last one.
+it would run from this version). It also compares the code the hooks run with the installer's own, so
+a launcher that still points at an older version is not taken for an upgrade. It uses an empty
+transcript and a throwaway spool, so it sends nothing and leaves waiting conversations alone. The last
+line says what was checked: an adapter registered in another way, for example through `uv run`, is not
+started, and one that runs another version is only mentioned.
+
+If the check fails, or the installer is interrupted, it puts back the previous hooks, launcher and
+saved settings and says why. A setting the agent saved in the meantime stays. For that to bring back
+the previous version, install each version in its own folder and keep the last one.
 
 Commands update only their own hook entries and preserve other JSON settings;
 do not move or delete this environment while hooks point at it. Installing or

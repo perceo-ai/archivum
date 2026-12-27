@@ -2,6 +2,7 @@ import json
 import os
 import shlex
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -103,6 +104,7 @@ class Archivum(BaseHTTPRequestHandler):
 
     def answer(self):
         self.server.requests.append(f"{self.command} {self.path.split('?')[0]}")
+        self.server.tokens.append(self.headers["Authorization"])
         known = self.headers["Authorization"] != "Bearer refused"
         body = json.dumps({"text": "a brief"} if known else {"detail": "Unauthorized"}).encode()
         self.send_response(200 if known else 401)
@@ -121,7 +123,7 @@ def machine(tmp_path):
     home = tmp_path / "a home"
     home.mkdir()
     with ThreadingHTTPServer(("127.0.0.1", 0), Archivum) as server:
-        server.requests = []
+        server.requests, server.tokens = [], []
         threading.Thread(target=server.serve_forever, daemon=True).start()
         yield Machine(home, server)
         server.shutdown()
@@ -363,3 +365,156 @@ def test_a_company_only_machine_is_checked_without_a_server(machine):
     result = machine.install("claude", "install", "--company")
     assert result.returncode == 0, result.stderr
     assert machine.server.requests == []
+
+
+# Findings of the review: what the check must also notice, and what undoing must not touch.
+
+def other_version(folder, **changes):
+    """A python that runs a complete copy of the app; `changes` replaces modules in it."""
+    shutil.copytree(ROOT / "archivum_v2", folder / "archivum_v2", ignore=shutil.ignore_patterns("__pycache__"))
+    for module, text in changes.items():
+        (folder / "archivum_v2" / f"{module}.py").write_text(text)
+    python = folder / "python"
+    python.write_text(f"#!/bin/sh\nPYTHONPATH={shlex.quote(str(folder))} exec {shlex.quote(sys.executable)} \"$@\"\n")
+    python.chmod(0o700)
+    return python
+
+
+def install_with(machine, python, *options, before="pass", **values):
+    """Run this checkout's installer as if `python` were the environment it was started from."""
+    code = f"import sys; sys.executable = {str(python)!r}; sys.argv = {['install', 'install', 'claude', *options]!r}; from archivum_v2 import install; {before}; install.main()"
+    return subprocess.run([sys.executable, "-c", code], cwd=ROOT, env=machine.env(**values), capture_output=True, text=True)
+
+
+def test_an_old_version_that_still_loads_is_not_taken_for_the_new_one(machine, tmp_path):
+    machine.install(ARCHIVUM_URL=machine.url, ARCHIVUM_TOKEN="first")
+    before = files(machine)
+    old = other_version(tmp_path / "old", repos=(ROOT / "archivum_v2" / "repos.py").read_text() + "\n# older\n")
+    ran = install_with(machine, old)
+    assert ran.returncode != 0 and "another version" in ran.stderr and str(tmp_path / "old") in ran.stderr
+    assert files(machine) == before
+
+
+def test_the_same_version_in_another_folder_is_accepted(machine, tmp_path):
+    ran = install_with(machine, other_version(tmp_path / "same"), ARCHIVUM_URL=machine.url, ARCHIVUM_TOKEN="first")
+    assert ran.returncode == 0, ran.stderr
+
+
+def test_an_own_launcher_with_an_old_version_is_refused(machine, tmp_path):
+    old = other_version(tmp_path / "old", repos=(ROOT / "archivum_v2" / "repos.py").read_text() + "\n# older\n")
+    launcher = machine.home / "my-launcher"
+    launcher.write_text(f"#!/bin/sh\nARCHIVUM_URL={machine.url} ARCHIVUM_TOKEN=mine exec {shlex.quote(str(old))} \"$@\"\n")
+    launcher.chmod(0o700)
+    configure(machine.settings["claude"], "claude", str(launcher), install=True)
+    before = files(machine)
+    result = machine.install()
+    assert result.returncode != 0 and "another version" in result.stderr
+    assert files(machine) == before
+
+
+SAVE = """
+import json, pathlib
+def failing(path, agent, program):
+    settings = json.loads(path.read_text())
+    settings['permissions'] = {'allow': ['saved meanwhile']}
+    settings['hooks'].setdefault('Stop', []).append({'hooks': [{'type': 'command', 'command': 'added meanwhile'}]})
+    path.write_text(json.dumps(settings))
+    raise ValueError('it failed')
+install.check = failing
+"""
+
+
+@pytest.mark.parametrize("installed", [False, True])
+def test_undoing_keeps_what_the_agent_saved_during_the_check(machine, installed):
+    path = machine.settings["claude"]
+    if installed:
+        configure(path, "claude", "/previous/python", install=True)
+    else:
+        path.parent.mkdir()
+        path.write_text('{"model": "kept"}')
+    ran = install_with(machine, sys.executable, before=f"exec({SAVE!r})", ARCHIVUM_URL=machine.url, ARCHIVUM_TOKEN="first")
+    assert ran.returncode != 0 and "it failed" in ran.stderr
+    settings = json.loads(path.read_text())
+    assert settings["permissions"] == {"allow": ["saved meanwhile"]}
+    commands = [group["hooks"][0]["command"] for groups in settings["hooks"].values() for group in groups]
+    ours = [command for command in commands if "archivum" in command]
+    assert "added meanwhile" in commands and len(ours) == (2 if installed else 0)
+    assert all(command.startswith("/previous/python ") for command in ours)
+    assert not (machine.data / "claude.env").exists()
+
+
+@pytest.mark.parametrize("name", ["SIGTERM", "SIGHUP", "SIGINT"])
+def test_an_interrupted_install_is_undone(machine, name):
+    path = machine.settings["claude"]
+    configure(path, "claude", "/previous/python", install=True)
+    before = files(machine)
+    wait = "import time\ndef slow(*args):\n    print('checking', flush=True); time.sleep(30)\ninstall.check = slow"
+    # A shell starts background jobs with signals ignored, and this program would inherit that.
+    usual = "import signal; signal.signal(signal.SIGINT, signal.default_int_handler); signal.signal(signal.SIGTERM, signal.SIG_DFL); signal.signal(signal.SIGHUP, signal.SIG_DFL)"
+    code = f"{usual}; import sys; sys.argv = ['install', 'install', 'claude']; from archivum_v2 import install; exec({wait!r}); install.main()"
+    process = subprocess.Popen([sys.executable, "-c", code], cwd=ROOT, env=machine.env(ARCHIVUM_URL=machine.url, ARCHIVUM_TOKEN="first"),
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    assert process.stdout.readline() == "checking\n" and files(machine) != before
+    process.send_signal(getattr(signal, name))
+    process.communicate(timeout=10)
+    assert process.returncode != 0 and files(machine) == before
+
+
+def test_an_adapter_registered_another_way_is_not_claimed_as_checked(machine):
+    entry = {"command": "uv", "args": ["run", "python", "-m", "archivum_v2.mcp_server"]}
+    (machine.home / ".claude.json").write_text(json.dumps({"mcpServers": {"archivum": entry}}))
+    result = machine.install(ARCHIVUM_URL=machine.url, ARCHIVUM_TOKEN="first")
+    assert result.returncode == 0, result.stderr
+    assert "adapter was not checked" in result.stdout and "the MCP adapter load" not in result.stdout
+
+
+def test_an_adapter_of_another_version_is_mentioned(machine, tmp_path):
+    old = other_version(tmp_path / "old", repos=(ROOT / "archivum_v2" / "repos.py").read_text() + "\n# older\n")
+    register_adapter(machine, "claude", str(old), {"ARCHIVUM_URL": machine.url, "ARCHIVUM_TOKEN": "own"})
+    result = machine.install(ARCHIVUM_URL=machine.url, ARCHIVUM_TOKEN="first")
+    assert result.returncode == 0, result.stderr
+    assert "adapter runs another version" in result.stdout
+
+
+def test_a_company_only_machine_notices_a_broken_version(machine, tmp_path):
+    ran = install_with(machine, other_version(tmp_path / "next", company_hook="raise ImportError('broken on purpose')\n"), "--company")
+    assert ran.returncode != 0 and "ImportError" in ran.stderr
+    assert not machine.settings["claude"].exists() and not files(machine)
+
+
+@pytest.mark.parametrize(("token", "set_here", "checked"), [
+    ("${ARCHIVUM_TOKEN}", True, True), ("${ARCHIVUM_TOKEN:-spare}", False, True), ("${ARCHIVUM_TOKEN}", False, False)])
+def test_variables_in_a_claude_adapter_entry_are_filled_in(machine, token, set_here, checked):
+    machine.install(ARCHIVUM_URL=machine.url, ARCHIVUM_TOKEN="first")
+    register_adapter(machine, "claude", sys.executable, {"ARCHIVUM_URL": machine.url, "ARCHIVUM_TOKEN": token})
+    machine.server.tokens.clear()
+    result = machine.install(**({"ARCHIVUM_URL": machine.url, "ARCHIVUM_TOKEN": "mine"} if set_here else {}))
+    assert result.returncode == 0, result.stderr
+    assert ("adapter was not checked" in result.stdout) != checked
+    assert not any("$" in token for token in machine.server.tokens)
+    if checked:
+        assert machine.server.tokens[-1] == ("Bearer mine" if set_here else "Bearer spare")
+
+
+def test_a_settings_folder_that_cannot_be_written_leaves_nothing_behind(machine):
+    folder = machine.settings["claude"].parent
+    folder.mkdir()
+    folder.chmod(0o500)
+    try:
+        result = machine.install(ARCHIVUM_URL=machine.url, ARCHIVUM_TOKEN="first")
+    finally:
+        folder.chmod(0o700)
+    assert result.returncode != 0 and "Traceback" not in result.stderr and "cannot be written" in result.stderr
+    assert files(machine) == {}
+
+
+@pytest.mark.parametrize("works", [True, False])
+def test_a_linked_settings_file_stays_a_link(machine, works):
+    path, target = machine.settings["claude"], machine.home / "dotfiles" / "settings.json"
+    target.parent.mkdir()
+    target.write_text('{"model": "kept"}')
+    path.parent.mkdir()
+    path.symlink_to(target)
+    result = machine.install(ARCHIVUM_URL=machine.url, ARCHIVUM_TOKEN="first" if works else "refused")
+    assert (result.returncode == 0) == works and path.is_symlink()
+    assert ("hooks" in json.loads(target.read_text())) == works
