@@ -1093,7 +1093,8 @@ class Memory:
         second) and entities the query names are fused by RRF. `since`/`until` keep facts whose
         event date falls in the window (undated facts are dropped only when a window is given);
         `entity` keeps only that entity's facts; without `records`, problem and fix records are
-        left out. Sets `last_recall_mode`.
+        left out, and with them they take at most half the places a query's other facts could
+        fill. Sets `last_recall_mode`.
         """
         if mode not in RECALL_MODES:
             raise ValueError("mode must be auto, keyword or hybrid")
@@ -1137,12 +1138,21 @@ class Memory:
                 rows = database.execute(sql, [scope_id, *values] + ([limit] if bounded else [])).fetchall()
             recent = [dict(self.fact_dict(row), score=0.0) for row in rows]
             return [fact for fact in recent if keep(fact)][:limit]
-        wanted, hidden = FILTERED_CANDIDATES if filtered else CANDIDATES, set()
-        if not records:
-            with self.connect() as database:
-                hidden = {row[0] for row in database.execute(f"SELECT f.id FROM facts f WHERE f.scope_id = ? AND {RECORD} AND {CURRENT}", (scope_id,))}
-        # Hidden records must not use up places in a ranking, so look that much deeper and drop them first.
-        depth = wanted + len(hidden)
+        wanted = FILTERED_CANDIDATES if filtered else CANDIDATES
+        with self.connect() as database:
+            recorded = {row[0] for row in database.execute(f"SELECT f.id FROM facts f WHERE f.scope_id = ? AND {RECORD} AND {CURRENT}", (scope_id,))}
+        # Records must not use up the facts' places in a ranking, so look that much deeper and count each kind by itself.
+        depth = wanted + len(recorded)
+
+        def first(items, key, facts_kept, records_kept):
+            left, kept = {False: facts_kept, True: records_kept}, []
+            for item in items:
+                kind = key(item) in recorded
+                if left[kind] > 0:
+                    left[kind] -= 1
+                    kept.append(item)
+            return kept
+
         rankings = [self.keyword_ranked(query, depth, scope_id=scope_id, project_id=project_id)]
         provider_allowed = scope_id == DEFAULT_SCOPE or self.company_provider_approved
         if self.embedder and mode != "keyword" and provider_allowed:
@@ -1155,12 +1165,17 @@ class Memory:
             except Exception:
                 pass  # embeddings unavailable: keyword results, reported as such
         rankings.append(self._entity_ranked(query, depth, scope_id=scope_id, project_id=project_id))
-        if hidden:
-            rankings = [[fact_id for fact_id in ranking if fact_id not in hidden][:wanted] for ranking in rankings]
+        if recorded:
+            rankings = [first(ranking, lambda fact_id: fact_id, wanted, wanted if records else 0) for ranking in rankings]
         fused = rrf([ranking for ranking in rankings if ranking])
         found = self._facts_by_id([fact_id for fact_id, _ in fused], scope_id=scope_id)
         results = [dict(found[fact_id], score=round(score, 6)) for fact_id, score in fused if fact_id in found]
-        return [fact for fact in results if keep(fact)][:limit]
+        results = [fact for fact in results if keep(fact)]
+        if recorded and len(results) > limit:
+            # Records get half the places, or more only where there are too few facts to fill the rest.
+            facts = sum(fact["id"] not in recorded for fact in results)
+            results = first(results, lambda fact: fact["id"], limit, max((limit + 1) // 2, limit - facts))
+        return results[:limit]
 
     def recall_legacy(self, query="", limit=20, scope_id=DEFAULT_SCOPE):
         """Word-counting recall as before the keyword index; kept for evaluation."""
