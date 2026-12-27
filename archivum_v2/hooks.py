@@ -411,6 +411,40 @@ def send_pending(spool, base_url, token, scope_id=DEFAULT_SCOPE, credential_id=N
             spool.ack(item["external_id"])
 
 
+# Claude Code was seen to write its last reply up to 0.13 s after the Stop hook starts.
+REPLY_WAIT_SECONDS = 0.5
+REPLY_TAIL_BYTES = 262144
+
+
+def wait_for_reply(path, reply):
+    """Wait briefly for the reply Claude Code says it gave, if it is not the transcript's last message yet.
+
+    Without it, capture takes what is there and leaves its cursor before the reply, for the next Stop."""
+    expected = " ".join(reply.split()) if isinstance(reply, str) else ""
+    deadline = time.monotonic() + REPLY_WAIT_SECONDS
+    while expected and not expected.endswith(last_reply(path) or "\0") and time.monotonic() < deadline:
+        time.sleep(0.02)
+
+
+def last_reply(path):
+    """The transcript's last message if the agent wrote it, else None."""
+    try:
+        with open(path, "rb") as transcript:
+            transcript.seek(max(0, os.fstat(transcript.fileno()).st_size - REPLY_TAIL_BYTES))
+            lines = transcript.read().splitlines()
+    except OSError:
+        return None
+    for line in reversed(lines):
+        try:
+            text = extract_line(line, redact_content=False)
+        except (ValueError, AttributeError):  # cut off, still being written, or not a message
+            continue
+        if text:
+            speaker, _, said = re.sub(r"^\[[^\]\n]*\] ", "", text).partition(": ")
+            return " ".join(said.split()) if speaker == "assistant" else None
+    return None
+
+
 def capture_all(spool, agent, session_id, path, destination=None, **policy):
     while spool.capture(agent, session_id, path, destination, **policy):
         pass
@@ -533,6 +567,8 @@ def main():
                     pass
             elif scope_id == "company" and company_enabled:
                 spool.mark_session(agent, event["session_id"], event["transcript_path"], base_url or None, **policy)
+        if operation == "stop" and agent == "claude" and scope_id == DEFAULT_SCOPE and not paused and event.get("transcript_path"):
+            wait_for_reply(event["transcript_path"], event.get("last_assistant_message"))
         if operation == "stop":
             if not event.get("transcript_path") or not event.get("session_id"):
                 raise ValueError("missing transcript path or session id")
