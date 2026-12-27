@@ -286,8 +286,8 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
     transcripts = transcripts or Transcripts(memory)
     memory.company_provider_approved = bool(company_provider_approved)
 
-    def make_brief(q="", repo="", scope_id=DEFAULT_SCOPE, sessions=False):
-        return brief_text(memory, q, repo or None, scope_id=scope_id, recent=transcripts.recent_text(repo, scope_id) if sessions else "")
+    def make_brief(q="", repo="", scope_id=DEFAULT_SCOPE, permissions=()):
+        return brief_text(memory, q, repo or None, scope_id=scope_id, recent=transcripts.recent_text(repo, scope_id) if "sessions" in permissions else "")
 
     remote, provider = create_remote_mcp(memory, public_url, make_brief, transcripts) if public_url else (None, None)
     remote_app = remote.streamable_http_app() if remote else None
@@ -590,9 +590,11 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
 
     @app.get("/v1/brief", dependencies=[Depends(authenticate)])
     def brief(q: str = "", repo: str = "", principal=Depends(authenticate)):
-        return {"text": make_brief(q, repo, principal["scope_id"], principal["session_access"])}
+        return {"text": make_brief(q, repo, principal["scope_id"], principal["permissions"])}
 
     if remote:
+        # Permissions the approval page offers, unticked, with what each lets a hosted agent read.
+        offers = {"sessions": "redacted excerpts of your captured sessions, tool errors and problem records"} if transcripts.audiences else {}
         no_frame = {"Cache-Control": "no-store", "X-Frame-Options": "DENY"}
 
         @app.get("/oauth/consent", response_class=HTMLResponse)
@@ -601,7 +603,7 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
             client = await provider.get_client(pending[0]) if pending else None
             if not client:
                 raise HTTPException(status_code=404, detail="Authorization request not found or expired")
-            return HTMLResponse(consent_page(client, pending[1], request, sessions=bool(transcripts.audiences)), headers=no_frame)
+            return HTMLResponse(consent_page(client, pending[1], request, offers), headers=no_frame)
 
         @app.post("/oauth/consent")
         async def decide(http_request: Request):
@@ -614,7 +616,7 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
             if decision == "approve":
                 principal = memory.authenticate(str(form.get("owner_token", "")))
                 if not principal or principal["role"] != "owner":
-                    return HTMLResponse(consent_page(client, pending[1], request_id, sessions=bool(transcripts.audiences)).replace(
+                    return HTMLResponse(consent_page(client, pending[1], request_id, offers).replace(
                         "<form", '<p role="alert">That is not an active owner token.</p><form', 1), status_code=401, headers=no_frame)
             target = provider.decide(
                 request_id,
@@ -622,7 +624,7 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
                 client.client_name or client.client_id,
                 scope_id=principal["scope_id"] if decision == "approve" else DEFAULT_SCOPE,
                 user_id=principal.get("user_id") if decision == "approve" else None,
-                session_access=bool(transcripts.audiences) and form.get("sessions") == "yes",
+                permissions=[name for name in offers if name in form.getlist("permission")],
             )
             if not target:
                 raise HTTPException(status_code=404, detail="Authorization request not found or expired")

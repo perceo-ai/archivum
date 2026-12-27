@@ -157,11 +157,15 @@ A machine takes part only when its agent environment sets
 `ARCHIVUM_SESSION_SEARCH=1`: the hooks then send chunks along with the repository
 and branch, and the stdio MCP server offers `search` and `get_session`. A session
 counts from its first start hook with the setting on. Text from before that, from
-a paused turn (`ARCHIVUM_OFF=1`) or copied from another session is left out. With
-the setting on, any agent token can search its audience's excerpts, not only
-facts. A hosted OAuth agent gets the two tools only if it was approved while the
-server setting was on, because only then does the approval page mention sessions.
-When the brief is asked for with a repository, it gains a "Recently here" section:
+a paused turn (`ARCHIVUM_OFF=1`) or copied from another session is left out. If a
+pause ends without a new session start, later text is not searchable until the next
+start hook, such as a resume; ordinary memory capture is not affected. If a transcript
+file is replaced by a rewritten copy, only messages that are not stored yet are added.
+
+An agent's token needs the owner's approval to read any of this (below). The local
+MCP server and the start hook use such a token, so approve the ones that should see
+sessions. For a hosted OAuth agent, the approval page has a box for it, unticked.
+When asked for with a repository, an approved token's brief gains a "Recently here" section:
 each author's latest searchable session there, with its branch, date and opening
 request.
 

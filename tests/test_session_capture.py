@@ -454,7 +454,7 @@ def test_mcp_search_ranks_the_named_repository_first(tmp_path):
     owner = memory.issue_client("o", "owner")["token"]
     app = create_app(memory, lambda text, candidates: [], worker=False, public_url=PUBLIC, transcripts=on)
     with TestClient(app, base_url=PUBLIC) as client:
-        remote = approve(client, owner, register(client))["access_token"]
+        remote = approve(client, owner, register(client), permission="sessions")["access_token"]
         stdio = create_mcp(PUBLIC, owner, client, session_search=True)
         for repo, first in (("", "other"), ("queue", "queue")):
             local = json.loads(asyncio.run(stdio.call_tool("search", {"query": "zebra", "repo": repo}))[0].text)
@@ -466,8 +466,8 @@ def test_stdio_tools_appear_only_with_the_setting_and_use_the_same_checks(tmp_pa
     memory, on = seeded(tmp_path)
     add(on, "p1", "owner", "zebra private", 1, scope="private:owner")
     private, company = memory.issue_client("o", "agent"), memory.issue_client("b", "agent", scope_id="company", user_id="bob")
-    memory.set_session_access(private["id"], True)
-    memory.set_session_access(company["id"], True, scope_id="company")
+    memory.set_permission(private["id"], "sessions", True)
+    memory.set_permission(company["id"], "sessions", True, scope_id="company")
     private, company = private["token"], company["token"]
     app = create_app(memory, lambda text, candidates: [], worker=False, transcripts=on)
     with TestClient(app) as client:
@@ -517,7 +517,7 @@ def test_an_agent_sees_session_text_nowhere_until_the_owner_approves_it(tmp_path
         assert seen() == [False] * 9
         for approved in (True, False):
             for target in (agent["id"], remote_id):
-                memory.set_session_access(target, approved)
+                memory.set_permission(target, "sessions", approved)
             assert seen() == [approved] * 9
 
 
@@ -533,15 +533,16 @@ def test_a_hosted_agent_gets_sessions_only_if_the_owner_ticks_the_box(tmp_path):
     with build(None) as client:
         client_id = register(client)
         assert "session" not in page(client, client_id)
-        earlier = approve(client, owner, client_id, sessions="yes")["access_token"]  # a box that was not on the page
+        earlier = approve(client, owner, client_id, permission="sessions")["access_token"]  # a box that was not on the page
         assert "Unknown tool" in call(client, earlier, "search", {"query": "zebra"}).text
     with build(on) as client:
         client_id = register(client)
         shown = page(client, client_id)
-        assert 'type="checkbox" name="sessions"' in shown and "checked" not in shown
+        assert 'type="checkbox" name="permission" value="sessions"' in shown and "checked" not in shown
+        assert approve(client, owner, client_id, permission="everything")  # not on the page, so ignored
         for token in (earlier, approve(client, owner, client_id)["access_token"]):
             refused = call(client, token, "search", {"query": "zebra"}).text
             assert "zebra private" not in refused and "not approved" in refused
-        fresh = approve(client, owner, client_id, sessions="yes")["access_token"]
+        fresh = approve(client, owner, client_id, permission="sessions")["access_token"]
         hit, = payload(call(client, fresh, "search", {"query": "zebra", "repo": "queue"}))["hits"]
         assert payload(call(client, fresh, "get_session", {"id": hit["id"]}))["chunks"][0]["text"] == "zebra private"
