@@ -669,7 +669,7 @@ class Memory:
                     values.append(topic)
                 values.append(content)
                 existing = database.execute(
-                    f"SELECT id, occurred_at, topic FROM facts f WHERE f.scope_id = ? AND f.project_id IS ? {topic_where} AND f.text = ? COLLATE NOCASE "
+                    f"SELECT id, occurred_at, topic, kind, status FROM facts f WHERE f.scope_id = ? AND f.project_id IS ? {topic_where} AND f.text = ? COLLATE NOCASE "
                     "AND NOT EXISTS (SELECT 1 FROM facts child WHERE child.scope_id = f.scope_id AND child.supersedes = f.id)",
                     values,
                 ).fetchone()
@@ -689,6 +689,11 @@ class Memory:
                 # Stored keys may predate normalization, so compare normalized forms.
                 if not predecessor or not topic or topic != normalize_topic(predecessor["topic"]) or not new_time or not old_time or new_time <= old_time:
                     predecessor_id = None
+                kind, status = fact.get("kind") or "fact", fact.get("status")
+                if predecessor and predecessor["kind"] in ("problem", "fix"):
+                    predecessor_id = None  # extraction never replaces these; people correct or resolve them
+                if existing and existing["kind"] in ("problem", "fix"):
+                    kind, status = existing["kind"], existing["status"]
                 if existing and not predecessor_id:
                     # The same statement restated with a newer date replaces the older copy.
                     predecessor_id = existing["id"]
@@ -708,8 +713,8 @@ class Memory:
                         topic,
                         source["author_id"],
                         source["project_id"],
-                        fact.get("kind") or "fact",
-                        fact.get("status"),
+                        kind,
+                        status,
                     ),
                 )
                 database.execute("INSERT INTO fact_sources(scope_id, fact_id, source_id) VALUES (?, ?, ?)", (source_scope, fact_id, source_id))

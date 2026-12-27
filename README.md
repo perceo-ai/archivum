@@ -178,6 +178,17 @@ and attachments are never stored, error text is never sent to the extraction
 model, and sessions captured before the setting was on are not added later.
 Deleting a source deletes its chunks. Redaction is not comprehensive here either.
 
+### Problems and fixes
+
+The session search setting also turns on problem and fix records (`GET` and `POST
+/v1/problems`, `POST /v1/fixes`, `POST /v1/problems/{id}/status`, and the MCP tools
+`problems`, `record_problem`, `record_fix` and `set_problem_status`). They are
+recorded deliberately, by a person or an agent; extraction does not create, close
+or replace them. A problem stays open until someone resolves it or records a fix for
+it with `confirmed`. Records with similar wording in the same audience are linked, so
+a problem lists fixes from other projects as advice. The brief for a repository shows
+up to three open problems, each with one similar fix.
+
 ### Importing existing assistant memories
 
 `scripts/import_memories.py` submits Claude Code auto-memory files
