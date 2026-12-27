@@ -63,8 +63,8 @@ class VectorIndex:
     """In-memory matrix of the current facts' vectors for one model, searched by dot product."""
 
     def __init__(self):
-        # (key, ids, matrix), replaced as one value so concurrent searches never see a mix.
-        self.state = (None, [], np.zeros((0, 0), dtype="<f4"))
+        # (key, snapshot), replaced as one value so concurrent searches never see a mix.
+        self.state = (None, VectorSnapshot([], np.zeros((0, 0), dtype="<f4")))
 
     def load(self, memory, scope_id="private:owner"):
         try:
@@ -72,24 +72,33 @@ class VectorIndex:
         except TypeError:  # Compatibility for tiny test doubles that predate scoped vectors.
             key = memory.vector_state()
         if key == self.state[0]:
-            return self
+            return self.state[1]
         model = key[-2] if len(key) > 4 else key[-1]
         try:
             rows = memory.vectors_for(model, scope_id=scope_id)
         except TypeError:
             rows = memory.vectors_for(model)
         matrix = np.vstack([np.frombuffer(blob, dtype="<f4") for _, blob in rows]) if rows else np.zeros((0, 0), dtype="<f4")
-        self.state = (key, [fact_id for fact_id, _ in rows], matrix)
-        return self
+        snapshot = VectorSnapshot([fact_id for fact_id, _ in rows], matrix)
+        self.state = (key, snapshot)
+        return snapshot
+
+    def search(self, vector, limit=50):
+        return self.state[1].search(vector, limit)
+
+
+class VectorSnapshot:
+    def __init__(self, ids, matrix):
+        self.ids = ids
+        self.matrix = matrix
 
     def search(self, vector, limit=50):
         """Ids of facts with positive similarity to `vector`, most similar first."""
-        _, ids, matrix = self.state
-        if not ids:
+        if not self.ids:
             return []
         query = normalized(vector)
-        if query.shape[0] != matrix.shape[1]:
+        if query.shape[0] != self.matrix.shape[1]:
             return []
-        similarity = matrix @ query
+        similarity = self.matrix @ query
         order = np.argsort(-similarity, kind="stable")[:limit]
-        return [ids[i] for i in order if similarity[i] > 0]
+        return [self.ids[i] for i in order if similarity[i] > 0]

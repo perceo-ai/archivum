@@ -124,8 +124,8 @@ def test_vector_index_never_mixes_ids_and_matrix(tmp_path):
         while not stop.is_set():
             try:
                 index.search([1.0, 0.0, 0.0, 0.0])
-                ids, matrix = index.state[1], index.state[2]
-                assert len(ids) == (matrix.shape[0] if matrix.size else 0)
+                snapshot = index.state[1]
+                assert len(snapshot.ids) == (snapshot.matrix.shape[0] if snapshot.matrix.size else 0)
             except Exception as error:  # noqa: BLE001
                 errors.append(repr(error))
 
