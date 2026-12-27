@@ -1,4 +1,4 @@
-# Ordinary English words, from the SCOWL word lists (http://wordlist.aspell.net), sizes 10 to 40,
+# Ordinary English words, nearly all from the SCOWL word lists (http://wordlist.aspell.net), sizes 10 to 40,
 # English, American and British, three letters or more. knowledge_map.py uses them to tell words from names.
 #
 # Copyright 2000-2016 by Kevin Atkinson
@@ -11,6 +11,26 @@
 # supporting documentation. Kevin Atkinson makes no representations
 # about the suitability of this array for any purpose. It is provided
 # "as is" without express or implied warranty.
+#
+# Not from SCOWL: words of this field, places (many are also people's names), days, months and languages.
+admin api app apps async auth backend backends boolean bot bots bugfix changelog changelogs chatbot checkbox cli codebase config configs cors cron cronjob
+crontab css csv dataset datasets datetime dev devops diff dns docker dockerfile docs dropdown endpoint endpoints env frontend frontends fullstack hostname
+hotfix html http https inbox init inline json kanban localhost login logins logout lookup mac metadata middleware middlewares namespace oauth offline onboarding
+online param params podcast popup readme rebase refactor regex regexes repo repos roadmap roadmaps rollback rollout sandbox schema schemas screenshot
+screenshots sdk serverless sidebar signup smartphone sql ssh ssl startup startups submodule subnet timeout timestamp timestamps tls todo todos tokenizer toml
+tooltip uptime url urls username webapp webcam webhook webhooks website websocket websockets wifi wiki workflow workflows workspace workspaces xml yaml yml
+africa america asia athens atlanta austin australia austria bali barcelona beijing belgium berlin boston brazil brooklyn brussels bulgaria cairo california
+canada carolina chad charlotte chicago chile colombia copenhagen cuba cyprus dakota dallas delhi denmark denver detroit dublin edinburgh egypt england europe
+finland florence florida france geneva georgia germany greece hamburg havana hawaii helsinki holland houston hungary iceland india indiana indonesia iran iraq
+ireland israel istanbul italy jackson jamaica japan java jerusalem jordan kansas kenya korea kuwait lebanon lima lincoln lisbon london louisiana luxembourg
+madison madrid malaysia mali malta manchester manila melbourne memphis mexico miami milan montana montreal morocco moscow mumbai munich nairobi naples nepal
+nevada nigeria norway orlando oslo oxford pakistan panama paris persia peru philadelphia poland portland portugal prague quebec rio romania rome russia savannah
+scotland seattle seoul serbia shanghai siberia sicily singapore spain stockholm sudan sweden switzerland sydney syria taiwan texas thailand tokyo toronto
+tunisia ukraine utah venice vermont victoria vienna vietnam virginia wales warsaw washington yemen york zurich
+african american april british chinese christmas december dutch easter english european february friday german greek indian italian january japanese july june
+monday november october russian saturday september spanish sunday thursday tuesday wednesday
+#
+# From SCOWL:
 aardvark aback abacus abacuses abandon abandoned abandoning abandonment abandons abash abashed abashes abashing abate abated abates abating abbey abbeys abbot
 abbots abbreviate abbreviated abbreviates abbreviating abbreviation abbreviations abdicate abdicated abdicates abdicating abdication abdications abdomen
 abdomens abdominal abduct abducted abducting abduction abductions abducts aberration aberrations abet abets abetted abetting abhor abhorred abhorrence abhorrent

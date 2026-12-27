@@ -74,6 +74,10 @@ ORDINARY = {
     "tool:swift": "a swift reply is best", "org:apple": "An apple icon", "project:brain": "Use your brain", "tool:bolt": "Tighten the bolt",
     "project:open-source": "the licence is open source", "project:next-step": "The next-step is review", "machine:spare-laptop": "a spare laptop helps",
     "service:login": "The login page is blue", "tool:sentry": "Will met a Sentry and Mark at the gate",
+    "project:backend": "the backend is slow", "project:frontend": "The frontend is blue", "service:webhook": "a webhook arrives twice", "project:roadmap": "the roadmap is long",
+    "project:changelog": "write a changelog", "service:cron": "a cron job runs nightly", "tool:json": "it answers in JSON", "tool:regex": "one regex is wrong",
+    "tool:docker": "it runs in docker", "person:jordan": "a trip to Jordan", "person:paris": "the office in paris", "person:april": "it ships in April",
+    "project:docker-backend": "the docker backend is slow",
 }
 
 
@@ -106,6 +110,19 @@ def test_things_are_not_linked_for_sharing_a_name(brain):
     assert brain.links() == {}
     brain.learn(("service:quix:port", "y"), ("project:quix:port", "z"))  # a session about both is evidence
     assert brain.links() == {("project:quix", "service:quix"): (1, 0)}
+
+
+def test_a_name_that_two_things_share_links_to_neither(brain):
+    brain.learn(("service:quix:status", "about the service"))
+    brain.learn(("project:quix:status", "about the project"))
+    brain.learn(("org:zerbo:status", "about zerbos"), )
+    brain.learn(("tool:zerbo-quix:status", "about the tool"))
+    brain.learn(("machine:zerbo-quix:status", "about the machine"))
+    brain.learn(("person:ada:taste", "ada likes quix"))
+    brain.learn(("person:bo:taste", "bo likes zerbo-quix"))  # nor to the shorter names inside it
+    assert brain.links() == {}
+    brain.learn(("person:cy:service:quix", "cy keeps it running"))  # the kind says which one is meant
+    assert brain.links() == {("person:cy", "service:quix"): (0, 1)}
 
 
 def test_a_mention_counts_for_much_less_than_a_shared_session(brain):

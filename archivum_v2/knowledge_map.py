@@ -21,10 +21,6 @@ NEAREST = 24
 EVIDENCE = 30
 # A source that taught facts about just two things counts 1 for their link; a fact of one naming the other this much.
 MENTION = .25
-# Everyday words of this field that general word lists lack.
-EVERYDAY = set("""admin api app apps auth beta bot cli config dev docs env google inbox init laptop linkedin login mac online offline podcast prod repo repos
-setup todo url website wiki wifi""".split())
-
 
 def property_of(topic):
     """`project:lighthouse:deployment` -> `deployment`."""
@@ -39,7 +35,7 @@ def _ordinary(words):
     """Which of these words are ordinary ones, or only digits."""
     lines = (Path(__file__).parent / "ordinary_words.txt").read_text().splitlines()
     listed = {word for line in lines if not line.startswith("#") for word in line.split() if word in words}
-    return listed | {word for word in words if word in EVERYDAY or word.isdigit() or len(word) < 3}
+    return listed | {word for word in words if word.isdigit() or len(word) < 3}
 
 
 class _Names:
@@ -59,17 +55,17 @@ class _Names:
             for key in keys if name else ():
                 self.with_kind[key.split(":")[0], *name].add(key)
 
-    def in_text(self, text, own=""):
-        return self._find(text, self.plain, own)
+    def in_text(self, text):
+        return self._find(text, self.plain)
 
-    def in_topic(self, topic, own=""):
+    def in_topic(self, topic):
         """A topic can name a thing outright (`project:site:sqlite`), or with its kind (`project:site:tool:slack`)."""
-        return self._find(property_of(topic), self.with_kind, own) | self.in_text(property_of(topic), own)
+        return self._find(property_of(topic), self.with_kind) | self.in_text(property_of(topic))
 
     @staticmethod
-    def _find(text, names, own):
+    def _find(text, names):
         """Longest names first, each word used once. `quix-legacy` or `quix.example.com` is not `quix`,
-        and a thing called the same as the fact's own is not named by it."""
+        and a name that several things share names none of them."""
         text, longest = text.lower(), max(map(len, names), default=0)
         found = list(re.finditer(r"[^\W_]+", text))
         words, used, keys = [match.group() for match in found], set(), set()
@@ -84,7 +80,7 @@ class _Names:
                 if not called or used & set(range(start, start + size)) or joined(found[start].start() - 1, -1) or joined(found[start + size - 1].end(), 1):
                     continue
                 used.update(range(start, start + size))
-                if own not in called:
+                if len(called) == 1:  # a name that several things share does not say which one is meant
                     keys |= called
         return keys
 
@@ -117,7 +113,7 @@ class KnowledgeMap:
         self.entities = [entity for entity in entities if entity["key"] in known]
         names = _Names(self.entities)
         self.facts = [{"id": row["id"], "key": key, "property": property_of(row["topic"]), "learned": event_time(row["recorded_at"]).timestamp(), "sources": sources[row["id"]],
-                       "names": (names.in_text(row["text"], key) | names.in_topic(row["topic"], key)) - {key}} for row, key in rows]
+                       "names": (names.in_text(row["text"]) | names.in_topic(row["topic"])) - {key}} for row, key in rows]
         self.version, self.maps = version, {}
 
     @staticmethod

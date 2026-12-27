@@ -178,12 +178,12 @@ middle are paler. Dotted lines lead to topics that several things share, such as
 A missing line is better than a wrong one, so names in text are matched strictly:
 
 - The longest name wins: "perceo-control" is not a mention of `perceo`, and neither is "perceo-studio" or "perceo.example".
-- A name made only of ordinary words, such as `will`, `slack` or `next-step`, is never matched in text, however it is
+- A name made only of ordinary words, such as `will`, `docker`, `jordan` or `next-step`, is never matched in text, however it is
   written. Such a thing is linked by a shared source, or by a fact filed under it with its kind (`project:site:tool:slack`).
-- Two things with the same name are not linked by that name, only by a shared source.
+- A name that two things share links to neither of them, because the text does not say which one is meant.
 
-The ordinary words are in `archivum_v2/ordinary_words.txt`, taken from [SCOWL](http://wordlist.aspell.net), whose licence is
-at the top of the file. Nothing is stored for the map and no model is asked. The server works it out when it is first
+The ordinary words are in `archivum_v2/ordinary_words.txt`, nearly all taken from [SCOWL](http://wordlist.aspell.net),
+whose licence is at the top of the file. Nothing is stored for the map and no model is asked. The server works it out when it is first
 opened and reuses it until facts or names change. Only the private owner can open it.
 
 ### Recall, entities and summaries
