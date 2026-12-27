@@ -88,11 +88,20 @@ def process_pending(memory, extractor):
                 end = next_piece(text, start)
                 piece = text[start:end]
                 scope_id = source.get("scope_id", "private:owner")
-                memory.apply(source["id"], extractor(piece, memory.candidates(piece, limit=100, scope_id=scope_id)), processed=end, scope_id=scope_id)
+                active_extractor = extractor.with_context(source_context(source)) if hasattr(extractor, "with_context") else extractor
+                memory.apply(source["id"], active_extractor(piece, memory.candidates(piece, limit=100, scope_id=scope_id)), processed=end, scope_id=scope_id)
                 start = end
         except Exception as error:
             memory.failure(source["id"], f"extraction failed: {type(error).__name__}",
                            back_off=not isinstance(error, httpx.ConnectError))
+
+
+def source_context(source):
+    return {
+        key: str(source[key])
+        for key in ("scope_id", "author_id", "project_id", "repo_id")
+        if source.get(key)
+    }
 
 
 def embed_pending(memory, embedder, batch=32, max_batches=None):
