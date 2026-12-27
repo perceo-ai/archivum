@@ -16,6 +16,7 @@ from .migrations import run as run_migrations
 from .redaction import redact
 from .search import VectorIndex, normalized, rrf
 from .session_schema import migrate as migrate_session_search
+from .sign_out import sign_out
 from .topics import normalize_topic
 
 
@@ -526,7 +527,8 @@ class Memory:
                 on_insert(database, source_id)
             return source_id
 
-    def issue_client(self, label, role, bootstrap=False, scope_id=DEFAULT_SCOPE, user_id=DEFAULT_USER, permitted_audiences=None, purpose=None):
+    def issue_client(self, label, role, bootstrap=False, scope_id=DEFAULT_SCOPE, user_id=DEFAULT_USER, permitted_audiences=None, purpose=None, replace_owner=False):
+        """`replace_owner` first revokes this user's owner tokens and clears every console login, in the same step."""
         if not isinstance(label, str) or not label.strip() or len(label) > 100 or role not in ("owner", "agent"):
             raise ValueError("valid label and role are required")
         scope_id = require_scope(scope_id)
@@ -544,7 +546,10 @@ class Memory:
             database.execute("BEGIN IMMEDIATE")
             if not database.execute("SELECT 1 FROM users WHERE id = ?", (user_id,)).fetchone():
                 raise ValueError("unknown user")
-            if bootstrap and database.execute("SELECT 1 FROM clients WHERE role = 'owner' AND revoked_at IS NULL").fetchone():
+            if replace_owner:
+                database.execute("UPDATE clients SET revoked_at = ? WHERE role = 'owner' AND user_id = ? AND revoked_at IS NULL", (timestamp(), user_id))
+                sign_out(database, passkeys=True)
+            elif bootstrap and database.execute("SELECT 1 FROM clients WHERE role = 'owner' AND revoked_at IS NULL").fetchone():
                 raise ValueError("an active owner already exists")
             database.execute(
                 "INSERT INTO clients(id, label, role, token_hash, created_at, revoked_at, scope_id, user_id, permitted_audiences, purpose) "
@@ -603,14 +608,19 @@ class Memory:
             database.execute("UPDATE clients SET permissions = ? WHERE id = ?", (stored, client_id))
             return self._client_dict({**dict(row), "permissions": stored})["permissions"]
 
-    def revoke_client(self, client_id, scope_id=None):
+    def revoke_client(self, client_id, scope_id=None, clear_logins=False):
+        """`clear_logins` also signs every browser out of the console and removes its passkeys, in the same step."""
         with self.connect() as database:
             if scope_id is None:
-                return database.execute("UPDATE clients SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL", (timestamp(), client_id)).rowcount > 0
-            return database.execute(
-                "UPDATE clients SET revoked_at = ? WHERE id = ? AND scope_id = ? AND revoked_at IS NULL",
-                (timestamp(), client_id, require_scope(scope_id)),
-            ).rowcount > 0
+                revoked = database.execute("UPDATE clients SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL", (timestamp(), client_id)).rowcount > 0
+            else:
+                revoked = database.execute(
+                    "UPDATE clients SET revoked_at = ? WHERE id = ? AND scope_id = ? AND revoked_at IS NULL",
+                    (timestamp(), client_id, require_scope(scope_id)),
+                ).rowcount > 0
+            if revoked and clear_logins:
+                sign_out(database, passkeys=True)
+            return revoked
 
     def pending(self, due_only=False):
         """Unfinished sources; `due_only` leaves out those still waiting to be retried."""

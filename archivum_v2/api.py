@@ -1,23 +1,27 @@
 import asyncio
 import itertools
+import json
 import logging
 import os
+import secrets
 from contextlib import asynccontextmanager, contextmanager, suppress
 from pathlib import Path
 from typing import Annotated
 
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field
 
 from .entities import Summarizer
 from .extraction import Extractor, parse_extra_body
 from .memory import DEFAULT_SCOPE, Memory, SourceConflict, canonical_repo, is_record
-from .oauth import consent_page, create_remote_mcp
+from .oauth import agent_name, consent_page, create_remote_mcp
 from .records import Records
 from .search import Embedder
 from .transcripts import Transcripts, parse_audiences
+from .web_login import PrivateResponses, WebLogin, consent_purpose, login_router, page_policy, require_verified
 
 
 # About 24K tokens: a local model reads it well within the extractor's request timeout.
@@ -312,6 +316,7 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
 
     remote, provider = create_remote_mcp(memory, public_url, make_brief, transcripts, records) if public_url else (None, None)
     remote_app = remote.streamable_http_app() if remote else None
+    login = WebLogin(memory, public_url) if public_url else None
 
     @asynccontextmanager
     async def lifespan(app):
@@ -335,13 +340,32 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
 
     app = FastAPI(lifespan=lifespan)
     app.state.extractor = extractor
+    app.add_middleware(PrivateResponses)
+    app.include_router(login_router(login))
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid(request: Request, error: RequestValidationError):
+        # The standard answer repeats what was sent, which may be a token.
+        return JSONResponse({"detail": [{key: problem[key] for key in ("type", "loc", "msg")} for problem in error.errors()]}, status_code=422)
+
+    def html_page(text, status_code=200, referrer="no-referrer"):
+        nonce = secrets.token_urlsafe(16)
+        return HTMLResponse(text.replace("<script>", f'<script nonce="{nonce}">'), status_code=status_code, headers={
+            "Cache-Control": "no-store", "X-Frame-Options": "DENY", "Content-Security-Policy": page_policy(nonce), "Referrer-Policy": referrer})
 
     @app.get("/", response_class=HTMLResponse)
     def owner_page():
-        return HTMLResponse((Path(__file__).parent / "owner.html").read_text(), headers={"Cache-Control": "no-store", "X-Frame-Options": "DENY"})
+        return html_page((Path(__file__).parent / "owner.html").read_text())
 
-    def authenticate(authorization: Annotated[str | None, Header()] = None):
-        principal = memory.authenticate(authorization[7:]) if authorization and authorization.startswith("Bearer ") else None
+    @app.get("/assets/passkey.js")
+    def passkey_script():
+        return Response((Path(__file__).parent / "passkey.js").read_text(), media_type="text/javascript", headers={"Cache-Control": "no-cache"})
+
+    def authenticate(request: Request, authorization: Annotated[str | None, Header()] = None):
+        if authorization:
+            principal = memory.authenticate(authorization[7:]) if authorization.startswith("Bearer ") else None
+        else:
+            principal = login.principal(request) if login else None
         if not principal:
             raise HTTPException(status_code=401, detail="Unauthorized")
         return principal
@@ -379,6 +403,7 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
     def issue_client(payload: ClientRequest, principal=Depends(owner)):
         if principal["scope_id"] != DEFAULT_SCOPE:
             raise HTTPException(status_code=403, detail="Client issuance is not enabled for this scope")
+        require_verified(principal)
         try:
             return memory.issue_client(payload.label, payload.role, scope_id=principal["scope_id"])
         except ValueError as error:
@@ -389,8 +414,14 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
         return memory.clients(scope_id=principal["scope_id"])
 
     @app.post("/v1/clients/{client_id}/revoke", status_code=204, dependencies=[Depends(owner)])
-    def revoke_client(client_id: str, principal=Depends(owner)):
-        if not memory.revoke_client(client_id, scope_id=principal["scope_id"]):
+    def revoke_client(client_id: str, keep_logins: bool = False, principal=Depends(owner)):
+        """Revoking a private owner token also removes all passkeys and signs every browser out, unless
+        `keep_logins`: whoever held the token may have added a passkey of their own."""
+        target = memory.client(client_id)
+        owners = bool(target and target["role"] == "owner")
+        if owners:  # the recovery route: a stolen session must not close it
+            require_verified(principal)
+        if not memory.revoke_client(client_id, scope_id=principal["scope_id"], clear_logins=owners and target["scope_id"] == DEFAULT_SCOPE and not keep_logins):
             raise HTTPException(status_code=404, detail="Active client not found")
         return Response(status_code=204)
 
@@ -504,6 +535,7 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
     def delete_source(source_id: str, principal=Depends(owner)):
         if memory.source_status(source_id, scope_id=principal["scope_id"]) is None:
             raise HTTPException(status_code=404, detail="Source not found")
+        require_verified(principal)
         memory.delete_source(source_id, scope_id=principal["scope_id"])
         return Response(status_code=204)
 
@@ -652,7 +684,10 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
     if remote:
         # Permissions the approval page offers, unticked, with what each lets a hosted agent read.
         offers = {"sessions": "redacted excerpts of your captured sessions, tool errors and problem records"} if transcripts.audiences else {}
-        no_frame = {"Cache-Control": "no-store", "X-Frame-Options": "DENY"}
+
+        def show_consent(client, params, request_id, error="", status_code=200, chosen=()):
+            # same-origin, not no-referrer: with the latter browsers send "Origin: null" with the form.
+            return html_page(consent_page(client, params, request_id, login.has_passkeys(), error, offers, chosen), status_code, referrer="same-origin")
 
         @app.get("/oauth/consent", response_class=HTMLResponse)
         async def consent(request: str):
@@ -660,32 +695,46 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
             client = await provider.get_client(pending[0]) if pending else None
             if not client:
                 raise HTTPException(status_code=404, detail="Authorization request not found or expired")
-            return HTMLResponse(consent_page(client, pending[1], request, offers), headers=no_frame)
+            return show_consent(client, pending[1], request)
 
         @app.post("/oauth/consent")
         async def decide(http_request: Request):
+            if "origin" in http_request.headers:  # a browser; what is posted is itself the proof otherwise
+                login.require_origin(http_request)
             form = await http_request.form()
             request_id, decision = str(form.get("request", "")), form.get("decision")
             pending = provider.pending_request(request_id)
             client = await provider.get_client(pending[0]) if pending else None
             if not client:
                 raise HTTPException(status_code=404, detail="Authorization request not found or expired")
+            principal, chosen = None, [name for name in offers if name in form.getlist("permission")]
             if decision == "approve":
-                principal = memory.authenticate(str(form.get("owner_token", "")))
-                if not principal or principal["role"] != "owner":
-                    return HTMLResponse(consent_page(client, pending[1], request_id, offers).replace(
-                        "<form", '<p role="alert">That is not an active owner token.</p><form', 1), status_code=401, headers=no_frame)
+                # Being signed in is not enough: approval takes a passkey used for this very request, or the owner token.
+                if form.get("passkey"):
+                    try:
+                        answer = json.loads(str(form["passkey"]))
+                    except ValueError:
+                        answer = {}
+                    if login.check_passkey(answer, consent_purpose(request_id)):
+                        principal = {"scope_id": DEFAULT_SCOPE, "user_id": "owner"}
+                    else:
+                        return show_consent(client, pending[1], request_id, "That passkey did not match. Try again.", 401, chosen)
+                else:
+                    principal = memory.authenticate(str(form.get("owner_token", "")))
+                    if not principal or principal["role"] != "owner":
+                        login.limiter.failed(http_request)
+                        return show_consent(client, pending[1], request_id, "That is not an active owner token.", 401, chosen)
             target = provider.decide(
                 request_id,
                 decision == "approve",
-                client.client_name or client.client_id,
-                scope_id=principal["scope_id"] if decision == "approve" else DEFAULT_SCOPE,
-                user_id=principal.get("user_id") if decision == "approve" else None,
-                permissions=[name for name in offers if name in form.getlist("permission")],
+                agent_name(client),
+                scope_id=principal["scope_id"] if principal else DEFAULT_SCOPE,
+                user_id=principal.get("user_id") if principal else None,
+                permissions=chosen,
             )
             if not target:
                 raise HTTPException(status_code=404, detail="Authorization request not found or expired")
-            return RedirectResponse(target, status_code=302, headers=no_frame)
+            return RedirectResponse(target, status_code=302, headers={"Cache-Control": "no-store"})
 
         # Last, so the API routes above win; this serves /mcp and the OAuth endpoints.
         app.mount("/", remote_app)

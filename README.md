@@ -67,8 +67,9 @@ Set `ARCHIVUM_DB` to choose the database; the default is
 It refuses to create another owner while one is active. Open
 `http://127.0.0.1:8474/`, enter the owner token, and browse current
 facts, source status and history. The console has a page per entity with its summary and dated facts, search with date and entity filters (⌘K jumps anywhere), sources with their extraction status, fact history, and the agents that hold tokens, which you can revoke. Corrections preserve history; deleting a source
-removes facts with no other supporting source. The token stays in the page's memory, not browser
-storage. The service processes pending sources on a 30-second cycle. Long
+removes facts with no other supporting source. Opened this way, the token stays in the page's
+memory, not browser storage; to stay signed in, see
+[Signing in with a passkey](#signing-in-with-a-passkey). The service processes pending sources on a 30-second cycle. Long
 sources are extracted in pieces of up to 50,000 characters, saving progress after each,
 while the stored source stays whole. Failures remain visible and are retried: once
 on the next cycle, then after waits that double up to an hour. An unreachable provider
@@ -96,6 +97,71 @@ lowercased and trimmed, spaces become hyphens, and common aliases (`user:` to
 `owner:`, `server:` to `machine:`, `repo:` to `project:`) are mapped. A vague or
 malformed topic such as `general` or `infrastructure` is stored as null; the fact
 itself is kept.
+
+### Signing in with a passkey
+
+With `ARCHIVUM_PUBLIC_URL` set (see [Remote MCP with OAuth](#remote-mcp-with-oauth-for-instinct-and-other-hosted-agents)),
+the console at that address signs you in with Face ID, Touch ID or another passkey:
+
+1. Once, on any device: open the address, paste the owner token and choose **Add Face ID or Touch ID**.
+   A passkey saved in iCloud Keychain also works on your other Apple devices.
+2. From then on: **Sign in with Face ID or Touch ID**. The browser stays signed in until it has not
+   been used for 30 days, or for 180 days in total.
+3. A device without the passkey: on a signed-in browser open **Devices**, then **Sign in another
+   device**, and scan the code. It works once, for 3 minutes. The new device can then add its own passkey.
+
+**Devices** lists every signed-in browser and passkey. You can sign out one or all others, and removing a
+passkey signs out every browser it opened. A browser let in by a one-time link depends on the same passkey or
+owner token as the browser that made the link, so it is signed out with it. If all passkeys are lost, sign in with
+the owner token.
+
+If the owner token may have leaked, choose **Replace** next to it under **Agents**. You get a new token first; then
+the old one is revoked and, unless you untick it, all passkeys are removed and every browser is signed out, because
+whoever had the token could have added a passkey. Then check the agents list for tokens you do not know. The API does
+the same: `POST /v1/clients/{id}/revoke` on a private owner token clears all logins unless you add `?keep_logins=true`.
+
+Adding or removing a passkey, making a link, issuing a token, revoking an owner token and deleting a source
+ask for the passkey or owner token again if the last check is over 5 minutes old. Approving an OAuth agent
+always asks, for that one request; being signed in is not enough.
+
+The cookie is `HttpOnly`, `Secure` and `SameSite=Strict`, and only a hash of it is stored. Changes made with it
+must come from the `ARCHIVUM_PUBLIC_URL` origin; `Host` and forwarded headers are not trusted for this. After
+ten wrong owner tokens or links from one address within 5 minutes, further wrong ones get `429`. The right token,
+link or passkey always works, so nobody can lock you out by guessing. The addresses are only right with
+`FORWARDED_ALLOW_IPS` set as in the [Cutover](#backup-and-tests) steps.
+
+Changing the public host name makes existing passkeys unusable: sign in with the owner token and add new ones.
+Passkeys (public keys only), session hashes and link hashes are in the tables `web_passkeys`, `web_sessions` and
+`web_links`. They are created when missing and do not change the schema version, like the OAuth tables. Any later
+change to these three tables needs a numbered migration.
+
+#### If the owner token and all passkeys are lost
+
+On the server, with `ARCHIVUM_DB` set as for the server, which does not need to be stopped:
+
+```sh
+uv run python -m archivum_v2.bootstrap --replace-owner
+```
+
+In one step this revokes all of the owner's tokens, signs every browser out, removes every passkey and prints a new
+owner token **once**. Agent tokens keep working: sign in with the new token, then revoke any you do not know under
+**Agents**.
+
+#### Signing out from the server
+
+**Sign out everywhere** on the Devices page ends every session, including your own. The same from the server, with
+`ARCHIVUM_DB` set as for the server, which does not need to be stopped:
+
+```sh
+uv run python -m archivum_v2.sign_out              # every browser
+uv run python -m archivum_v2.sign_out --passkeys   # and remove every passkey
+```
+
+A snapshot can hold devices and passkeys you have removed since. `restore_backup` clears them from the restored
+copy; if you copy a snapshot into place yourself, or restore it with a version of `restore_backup` from before passkeys,
+run the command with `--passkeys` afterwards (see [Rollback](#backup-and-tests)).
+Rolling back only the code leaves the tables unused in the database, and nobody can sign a device out meanwhile, so
+clear the sessions then too.
 
 ### Recall, entities and summaries
 
@@ -265,7 +331,8 @@ curl -sS -X POST "$ARCHIVUM_URL/v1/clients" \
 The response contains an `id` and a token shown only once. `GET /v1/clients`
 lists clients without tokens; `POST /v1/clients/{id}/revoke` immediately
 revokes one. An owner can issue another `owner` role if needed. If no active
-owner remains, an operator with local database access can run bootstrap again.
+owner remains, an operator with local database access can run bootstrap again; to replace a lost one, see
+[If the owner token and all passkeys are lost](#if-the-owner-token-and-all-passkeys-are-lost).
 Database backups also contain credential hashes: restoring an old backup can
 restore revoked credentials, so review and revoke them again after restoration.
 
@@ -334,7 +401,7 @@ then restart. The server then also serves OAuth discovery
 
 To connect an agent, give it `https://<your address>/mcp` as the MCP server URL.
 It registers itself and opens Archivum's consent page, which names the agent and
-the host it will return to. Paste your **owner token** there and approve. Check
+the host it will return to, and warns when either has characters that can imitate others. Approve with your **passkey** or **owner token**. Check
 that host before approving: anyone can register a client, and approval is what
 grants access. Approval creates an agent client listed in the owner console as
 `oauth: <agent name>`; revoking it there immediately ends that agent's access
@@ -418,22 +485,29 @@ Cutover:
 1. Stop the old server before the final snapshot so no writes are missed.
 2. Run the backup command against the stopped database and compare row counts
    with the live file before treating the snapshot as usable.
-3. Start only the fully reviewed upgraded code. Do not deploy a lower stacked
+3. If the TLS proxy or tunnel runs on another machine, set `FORWARDED_ALLOW_IPS` in the server's environment to
+   that machine's address, for example `FORWARDED_ALLOW_IPS=192.0.2.10`, so that wrong sign-in attempts are counted per
+   visitor. Never use `*`: anyone who can reach the server could then claim any address. After starting, open the console
+   from a phone on mobile data and check that the access log shows the phone's address, not the tunnel's.
+4. Start only the fully reviewed upgraded code. Do not deploy a lower stacked
    PR tip against the database.
-4. Check private recall, row counts, existing bearer-token access, old-hook
+5. Check private recall, row counts, existing bearer-token access, old-hook
    capture, and an empty company view. OAuth agents must be approved again.
-5. Upgrade hooks only after the private hook-upgrade checks pass. Keep company
+6. Upgrade hooks only after the private hook-upgrade checks pass. Keep company
    capture and company writes disabled until the separate company-capture review
    items are complete.
 
 Rollback:
 
-1. Stop the upgraded server. Do not open the upgraded file with old code.
+1. Stop the upgraded server. Do not open the upgraded file with old code. Then clear the console's sessions, so
+   no device signed in now is let back in by a later upgrade: `uv run python -m archivum_v2.sign_out`.
 2. Move the upgraded database and any matching `-journal`, `-wal` and `-shm`
    sidecar files aside so private memories saved since cutover can be inspected.
    `restore_backup` prints the set-aside directory when it performs this move.
-3. Restore the pre-migration snapshot into place with mode `0600`, start the old
-   code and token configuration, then verify integrity and private recall.
+3. Restore the pre-migration snapshot into place with mode `0600`. If you copied it by hand, or
+   used a `restore_backup` from before passkeys, run `uv run python -m archivum_v2.sign_out --passkeys` with the new code on it, or a device or
+   passkey removed since the snapshot could come back. Start the old code and token configuration, then verify
+   integrity and private recall.
 4. Revoke again any credentials revoked after cutover; restoring the snapshot can
    restore their credential hashes.
 5. Copy later private sources back from the set-aside upgraded database, then

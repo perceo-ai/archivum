@@ -4,6 +4,8 @@ import sys
 import uuid
 from pathlib import Path
 
+from .sign_out import sign_out
+
 
 def _readonly_uri(path):
     return f"{Path(path).resolve().as_uri()}?mode=ro"
@@ -57,6 +59,8 @@ def restore_backup(backup, target):
         with sqlite3.connect(staging) as staged:
             if _row_counts(staged) != expected:
                 raise ValueError("Restored snapshot row counts did not match backup")
+            # The snapshot may hold devices and passkeys the owner has removed since; none may come back unnoticed.
+            sign_out(staged, passkeys=True)
         aside.mkdir(mode=0o700)
         for suffix in ("", "-journal", "-wal", "-shm"):
             current = _sidecar(target, suffix)
@@ -66,6 +70,7 @@ def restore_backup(backup, target):
                 moved.append((saved, current))
         os.replace(staging, target)
         target.chmod(0o600)
+        print("Every browser is signed out and passkeys are removed: sign in with the owner token and add them again.")
         if moved:
             print(f"Set aside existing database at {aside}")
     except Exception:

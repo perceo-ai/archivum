@@ -22,6 +22,7 @@
       --text: #1d1b18; --muted: #6a655d; --faint: #9a948a;
       --accent: #9c7a45; --accent-strong: #7f6033; --accent-ink: #ffffff; --accent-soft: rgb(156 122 69 / .1);
       --project: #3d6fd8; --machine: #1f8f7c; --tool: #7457d6; --person: #c24e6c; --org: #b07d12; --service: #3d8f33; --owner: #9c7a45;
+      --danger: #b3362f; --danger-soft: rgb(179 54 47 / .08); --ok: #2f7d46; --warn: #8f6410;
       --shadow: 0 12px 40px rgb(40 30 10 / .12);
       color-scheme: light;
     }
@@ -62,12 +63,27 @@
       background: radial-gradient(1200px 600px at 50% -10%, var(--accent-soft), transparent 60%), var(--bg); }
     .login-card { width: min(400px, 100%); background: var(--panel); border: 1px solid var(--border); border-radius: 16px; padding: 32px; box-shadow: var(--shadow); }
     .login-card h1 { margin: 16px 0 4px; font-size: 22px; letter-spacing: -.02em; }
-    .login-card form { display: grid; gap: 12px; margin-top: 24px; }
+    .login-card form { display: grid; gap: 12px; margin-top: 20px; }
+    .login-card .big { width: 100%; height: 46px; justify-content: center; font-size: 15px; margin-top: 24px; }
+    .login-card summary { cursor: pointer; color: var(--muted); padding: 14px 0 0; font-size: 13px; }
+    .login-card .problem { color: var(--danger); font-size: 13px; margin-top: 12px; }
+    .login-card .problem:empty { display: none; }
+
+    /* Confirming it is the owner */
+    dialog { width: min(400px, calc(100vw - 32px)); background: var(--panel); color: var(--text); border: 1px solid var(--border-strong); border-radius: 16px; padding: 24px; box-shadow: var(--shadow); }
+    dialog::backdrop { background: rgb(0 0 0 / .5); }
+    dialog h2 { margin: 0 0 6px; font-size: 18px; text-transform: none; letter-spacing: -.01em; color: var(--text); }
+    dialog form { display: grid; gap: 10px; margin-top: 14px; }
+    dialog .btn { height: 42px; justify-content: center; width: 100%; }
+    .nudge { display: flex; align-items: center; gap: 14px; padding: 16px 18px; margin-bottom: 20px; border-color: color-mix(in srgb, var(--accent) 45%, transparent); background: var(--accent-soft); flex-wrap: wrap; }
+    .nudge > div:first-child { flex: 1 1 240px; }
+    .qr { width: 220px; max-width: 100%; border-radius: 12px; display: block; margin: 0 auto; }
     .mark { width: 36px; height: 36px; border-radius: 10px; display: grid; place-items: center; font-weight: 700; color: var(--accent-ink);
       background: linear-gradient(135deg, var(--accent-strong), var(--accent)); box-shadow: 0 4px 16px var(--accent-soft); }
 
     /* Shell */
     #app { display: grid; grid-template-columns: 264px minmax(0, 1fr); height: 100%; }
+    .topbar, .menu-scrim { display: none; }
     aside { border-right: 1px solid var(--border); background: var(--panel); display: flex; flex-direction: column; min-height: 0; }
     .brand { display: flex; align-items: center; gap: 10px; padding: 16px 16px 12px; font-weight: 600; letter-spacing: -.01em; }
     .brand .mark { width: 26px; height: 26px; border-radius: 7px; font-size: 13px; }
@@ -159,48 +175,69 @@
     @keyframes fade { from { opacity: 0 } } @keyframes slide { from { transform: translateX(24px); opacity: 0 } }
     @keyframes pop { from { transform: translate(-50%, -6px); opacity: 0 } }
     @media (max-width: 860px) {
-      #app { grid-template-columns: 1fr; } aside { display: none; } .page { padding: 20px 16px 60px; }
-      .stats { grid-template-columns: repeat(2, 1fr); } .row { grid-template-columns: 1fr; gap: 4px; }
+      #app { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); } .page { padding: 20px 16px 60px; }
+      .stats { grid-template-columns: repeat(2, 1fr); } .row { grid-template-columns: minmax(0, 1fr); gap: 4px; }
+      .topbar { display: flex; align-items: center; gap: 4px; padding: 6px 8px; border-bottom: 1px solid var(--border); background: var(--panel); }
+      .topbar strong { flex: 1; } .topbar .btn { width: 44px; height: 44px; justify-content: center; font-size: 18px; padding: 0; }
+      aside { position: fixed; inset: 0 auto 0 0; width: min(300px, 84vw); z-index: 15; transform: translateX(-100%); visibility: hidden; transition: transform .2s, visibility .2s; }
+      #app.menu aside { transform: none; visibility: visible; box-shadow: var(--shadow); }
+      #app.menu .menu-scrim { display: block; position: fixed; inset: 0; z-index: 14; background: rgb(0 0 0 / .45); }
+      .nav-item { height: 42px; font-size: 15px; } .page-head { flex-wrap: wrap; } .page-head .actions { margin-left: 0; flex-wrap: wrap; }
+      .field { font-size: 16px; } .row .btn, .page-head .btn, .nudge .btn { height: 40px; } .drawer header .btn { width: 44px; height: 44px; justify-content: center; }
     }
     @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
   </style>
 </head>
 <body>
-  <section id="login">
+  <section id="login" class="hidden">
     <div class="login-card">
       <div class="mark">A</div>
       <h1>Archivum</h1>
       <div class="muted">Your second brain, shared with your agents.</div>
-      <form id="login-form">
-        <label class="stack">Owner token<input id="token" class="field" type="password" autocomplete="off" required autofocus></label>
-        <button class="btn primary" style="height:38px;justify-content:center">Open memory</button>
-        <div id="login-error" class="faint" role="alert" style="font-size:12.5px;min-height:18px"></div>
-        <div class="faint" style="font-size:12px">The token stays in this tab's memory and is gone when you close or reload it.</div>
-      </form>
+      <button class="btn primary big hidden" id="link-sign-in">Sign in on this device</button>
+      <button class="btn primary big hidden" id="passkey-sign-in"></button>
+      <div class="problem" id="login-error" role="alert"></div>
+      <details id="token-login">
+        <summary>Use owner token</summary>
+        <form id="login-form">
+          <label class="stack">Owner token<input id="token" class="field" type="password" autocomplete="off" required></label>
+          <button class="btn primary" style="height:42px;justify-content:center">Open memory</button>
+          <div class="faint" id="token-note" style="font-size:12px"></div>
+        </form>
+      </details>
     </div>
   </section>
 
   <div id="app" class="hidden">
-    <aside>
+    <div class="topbar">
+      <button class="btn ghost" id="menu" aria-label="Menu" aria-expanded="false" aria-controls="sidebar">☰</button><strong>Archivum</strong>
+      <button class="btn ghost" id="top-search" aria-label="Search memory"><span class="icon-search"></span></button>
+    </div>
+    <div class="menu-scrim" id="menu-scrim"></div>
+    <aside id="sidebar">
       <div class="brand"><div class="mark">A</div>Archivum</div>
       <button class="search-trigger" id="open-palette"><span class="icon-search"></span><span>Search memory</span><span class="kbd">⌘K</span></button>
       <nav id="nav"></nav>
       <div class="aside-foot">
         <button class="btn ghost" id="theme" title="Toggle light and dark">◐</button>
         <span class="faint" id="mode-note" style="font-size:12px"></span>
-        <button class="btn ghost" id="lock" style="margin-left:auto" title="Forget the token">Lock</button>
+        <button class="btn ghost" id="lock" style="margin-left:auto">Sign out</button>
       </div>
     </aside>
     <main id="main"></main>
   </div>
   <div id="overlay"></div>
+  <dialog id="confirm" aria-labelledby="confirm-title"></dialog>
   <div id="toast" class="hidden" role="status" aria-live="polite"></div>
 
+  <script src="/assets/passkey.js"></script>
   <script>
   "use strict";
   // Everything from the server is rendered with textContent, never parsed as markup:
   // memory comes from transcripts and must not be able to inject anything into this page.
-  let token = "";
+  // Signed in by an HttpOnly cookie this script cannot read. `token` is used only where cookies are not
+  // offered (no public address), and then lives in this variable alone.
+  let token = "", signedIn = false, login = { available: false, passkeys: false }, linkCode = "", heldLink = false, offerPasskey = false;
   const state = { entities: [], sources: null, history: null, clients: null, mode: "" };
   const KINDS = { owner: "Owner", project: "Projects", machine: "Machines", service: "Services", tool: "Tools", person: "People", org: "Organizations" };
   const GLYPHS = { owner: "◉", project: "◆", machine: "▣", service: "◈", tool: "⚒", person: "●", org: "▲" };
@@ -229,8 +266,10 @@
   }
 
   async function api(path, options = {}) {
-    const response = await fetch(path, { ...options, headers: { "Authorization": `Bearer ${token}`, "Content-Type": "application/json" } });
-    if (response.status === 401) { lock(); throw new Error("That token is not valid any more."); }
+    const headers = { "Content-Type": "application/json", ...(token ? { "Authorization": `Bearer ${token}` } : {}) };
+    const response = await fetch(path, { ...options, headers });
+    if (response.status === 401) { showLogin("You were signed out. Sign in again to continue."); throw new Error("You were signed out."); }
+    if (response.status === 403 && response.headers.get("X-Archivum-Verify")) { await confirmOwner(); return api(path, options); }
     if (!response.ok) {
       let detail = `Request failed (${response.status})`;
       try { detail = (await response.json()).detail || detail; } catch {}
@@ -305,21 +344,27 @@
   function renderNav() {
     const route = location.hash || "#/";
     const item = (href, glyph, label, count, color) => h("a", { class: `nav-item${route === href ? " active" : ""}`, href },
-      glyph === "search" ? h("span", { class: "glyph" }, h("span", { class: "icon-search" })) : h("span", { class: "glyph", style: color ? { color } : null }, glyph), h("span", { class: "name" }, label), count !== undefined ? h("span", { class: "count" }, count) : null);
+      glyph === "search" ? h("span", { class: "glyph", "aria-hidden": "true" }, h("span", { class: "icon-search" })) : h("span", { class: "glyph", "aria-hidden": "true", style: color ? { color } : null }, glyph), h("span", { class: "name" }, label), count !== undefined ? h("span", { class: "count" }, count) : null);
     const groups = {};
     for (const entity of state.entities) (groups[entity.kind] ||= []).push(entity);
     const nav = $("#nav");
     nav.replaceChildren(
       item("#/", "⌂", "Overview"), item("#/search", "search", "Search"), item("#/sources", "⇣", "Sources"),
-      item("#/history", "↺", "History"), item("#/agents", "⚿", "Agents"),
+      item("#/history", "↺", "History"), item("#/agents", "⚿", "Agents"), login.available && !token ? item("#/devices", "▢", "Devices") : "",
       ...Object.keys(KINDS).filter(kind => kind !== "owner" && groups[kind]).flatMap(kind => [
         h("div", { class: "nav-label" }, KINDS[kind]),
         ...groups[kind].map(entity => item(`#/entity/${encodeURIComponent(entity.key)}`, GLYPHS[kind], entity.name, entity.fact_count, `var(--${kind})`)),
       ]),
     );
     nav.querySelector(".active")?.scrollIntoView({ block: "nearest" });
+    toggleMenu(false);
   }
-  function page(...children) { const node = h("div", { class: "page" }, ...children); $("#main").replaceChildren(node); $("#main").scrollTop = 0; return node; }
+  function toggleMenu(open) {
+    $("#app").classList.toggle("menu", open);
+    $("#menu").setAttribute("aria-expanded", String(open));
+    if (open) $("#nav a").focus();
+  }
+  function page(...children) { if (!signedIn) return; const node = h("div", { class: "page" }, ...children); $("#main").replaceChildren(node); $("#main").scrollTop = 0; return node; }
   function head(title, sub, actions) {
     return h("div", { class: "page-head" }, h("div", {}, h("h1", {}, title), sub ? h("div", { class: "sub" }, sub) : null),
       actions ? h("div", { class: "actions" }, actions) : null);
@@ -354,6 +399,7 @@
     const top = state.entities.filter(entity => entity.key !== "owner").slice(0, 9);
     page(
       head("Good to see you", h("span", {}, "Everything your agents have learned, in one place.")),
+      passkeyNudge(),
       owner?.summary ? summaryCard(owner, "Your profile") : null,
       h("h2", {}, "At a glance"),
       h("div", { class: "stats" },
@@ -511,7 +557,7 @@
         const granted = !client.permissions.includes(permission);
         if (granted && !confirm(`Let ${client.label} ${ask}?`)) return;
         try { await api(`/v1/clients/${encodeURIComponent(client.id)}/permissions`, { method: "POST", body: JSON.stringify({ permission, granted }) }); toast(granted ? "Approved." : "Withdrawn. It applies immediately."); agentsView(); } catch (error) { toast(error.message); }
-      } }, client.permissions.includes(permission) ? stop : allow)), client.revoked_at || client.role === "owner" ? null : h("button", { class: "btn danger", onclick: async () => {
+      } }, client.permissions.includes(permission) ? stop : allow)), client.revoked_at ? null : client.role === "owner" ? h("button", { class: "btn", onclick: () => replaceDialog(client, active.filter(other => other.role === "owner").length > 1) }, "Replace") : h("button", { class: "btn danger", onclick: async () => {
         if (!confirm(`Revoke ${client.label}? It loses access immediately.`)) return;
         try { await api(`/v1/clients/${encodeURIComponent(client.id)}/revoke`, { method: "POST" }); toast("Access revoked."); agentsView(); } catch (error) { toast(error.message); }
       } }, "Revoke")));
@@ -521,6 +567,96 @@
       revoked.length ? [h("h2", {}, "Revoked"), factListLike(revoked.map(card))] : null);
   }
   const factListLike = (rows, empty) => rows.length ? h("div", { class: "card list" }, rows) : h("div", { class: "card empty" }, empty);
+
+  // Devices and passkeys
+  const APPLE = /iPhone|iPad|Macintosh/.test(navigator.userAgent);
+  const PASSKEY = APPLE ? "Face ID or Touch ID" : "a passkey";
+  async function addPasskey() {
+    try { await withCheck(passkeys.add); login.passkeys = true; offerPasskey = false; toast("Passkey added. Next time, just sign in with it."); route(); }
+    catch (error) { toast(error.message); }
+  }
+  // passkeys.add talks to the server itself, so ask for the check first when one is due.
+  async function withCheck(action) {
+    try { return await action(); }
+    catch (error) { if (!/Confirm it's you/.test(error.message)) throw error; await confirmOwner(); return action(); }
+  }
+  function passkeyNudge() {
+    if (!passkeys.supported || token || !(offerPasskey || !login.passkeys)) return null;
+    const card = h("div", { class: "card nudge" }, h("div", {}, h("strong", {}, "Skip the token next time"),
+        h("div", { class: "muted", style: { fontSize: "13px" } }, APPLE ? "Saved in iCloud Keychain, it works on your other Apple devices too." : "Your device keeps it; Archivum only stores a public key.")),
+      h("button", { class: "btn primary", onclick: addPasskey }, `Add ${PASSKEY}`), h("button", { class: "btn ghost", onclick: () => card.remove() }, "Not now"));
+    return card;
+  }
+  async function devicesView() {
+    loading();
+    const { devices, passkeys: keys } = await api("/v1/devices");
+    const ago = seconds => relative(new Date(seconds * 1000).toISOString());
+    const how = { passkey: "with a passkey", token: "with the owner token", link: "with a one-time link" };
+    const remove = (path, question, done) => async () => {
+      if (!confirm(question)) return;
+      try { await api(path, { method: "DELETE" }); toast(done); route(); } catch (error) { toast(error.message); }
+    };
+    const line = (when, title, detail, action) => h("div", { class: "row", style: { cursor: "default", alignItems: "center" } }, h("div", { class: "when" }, when),
+      h("div", {}, h("strong", { style: { fontWeight: 500 } }, title), h("div", { class: "faint", style: { fontSize: "12px" } }, detail)), h("div", { class: "side" }, action));
+    page(head("Devices", "Every browser signed in to your memory. A session ends after 30 days without use, or 180 days in total.",
+        h("button", { class: "btn primary", onclick: linkDialog }, "Sign in another device")),
+      factListLike(devices.map(device => line(ago(device.seen_at), device.label, `Signed in ${how[device.method] || ""} ${ago(device.created_at)}`,
+        device.current ? h("span", { class: "badge", style: { "--c": "var(--ok)" } }, "This device")
+          : h("button", { class: "btn danger", onclick: remove(`/v1/devices/${encodeURIComponent(device.id)}`, `Sign out ${device.label}?`, "Signed out.") }, "Sign out")))),
+      h("div", { style: { marginTop: "12px", display: "flex", gap: "8px", flexWrap: "wrap" } },
+        devices.length > 1 ? h("button", { class: "btn danger", onclick: remove("/v1/devices", "Sign out every other browser?", "Signed out everywhere else.") }, "Sign out everywhere else") : null,
+        h("button", { class: "btn danger", onclick: async () => {
+          if (!confirm("Sign out every browser, including this one?")) return;
+          try { await api("/v1/devices?everywhere=true", { method: "DELETE" }); showLogin("Signed out everywhere."); tellTabs(); } catch (error) { if (signedIn) toast(error.message); }
+        } }, "Sign out everywhere")),
+      h("h2", {}, "Passkeys"),
+      factListLike(keys.map(key => line(key.last_used_at ? ago(key.last_used_at) : "not used yet", `Added from ${key.label}`, `Added ${ago(key.created_at)}`,
+        h("button", { class: "btn danger", onclick: remove(`/v1/passkeys/${encodeURIComponent(key.id)}`, "Remove this passkey? Every browser signed in with it is signed out, and so is every browser let in from one of those with a one-time link.", "Passkey removed.") }, "Remove"))),
+        "No passkeys yet. Until you add one, signing in needs the owner token."),
+      passkeys.supported ? h("div", { style: { marginTop: "12px" } }, h("button", { class: "btn", onclick: addPasskey }, `Add ${PASSKEY}`)) : null);
+  }
+  async function linkDialog() {
+    try {
+      const before = new Set((await api("/v1/devices")).devices.map(device => device.id));
+      const link = await api("/v1/device-links", { method: "POST" });
+      const field = h("input", { class: "field mono", readonly: true, value: link.url, "aria-label": "One-time link", onclick: event => event.target.select() });
+      const status = h("div", { class: "muted", role: "status" }, `Works once, for ${Math.round(link.expires_in / 60)} minutes.`);
+      const panel = drawer("Sign in another device",
+        h("p", { style: { margin: 0 } }, "Point the other device's camera at this code, then tap “Sign in on this device”. Whoever opens it gets into your memory, so do not send it to anyone."),
+        h("img", { class: "qr", src: link.qr, alt: "QR code" }), field,
+        h("button", { class: "btn", style: { justifyContent: "center" }, onclick: async () => { await navigator.clipboard.writeText(link.url); toast("Copied."); } }, "Copy link"), status);
+      const ends = Date.now() + link.expires_in * 1000;
+      while (panel.isConnected && Date.now() < ends) {
+        await new Promise(done => setTimeout(done, 2000));
+        if (!panel.isConnected) return;
+        const added = (await api("/v1/devices")).devices.find(device => !before.has(device.id));
+        if (added) { closeOverlay(); toast(`New device signed in: ${added.label}.`); return route(); }
+      }
+      if (panel.isConnected) { panel.querySelector(".qr").remove(); field.remove(); status.textContent = "This code has expired. Close this and make a new one."; }
+    } catch (error) { toast(error.message); }
+  }
+  // Asks for a passkey or the owner token again before something sensitive. Resolves once checked.
+  function confirmOwner() {
+    const dialog = $("#confirm");
+    return new Promise((resolve, reject) => {
+      let done = false;
+      const problem = h("div", { role: "alert", style: { color: "var(--danger)", fontSize: "13px" } });
+      const field = h("input", { class: "field", type: "password", autocomplete: "off", required: true });
+      const attempt = async proof => {
+        problem.textContent = "";
+        try { await passkeys.post("/v1/session/verify", await proof()); done = true; dialog.close(); } catch (error) { problem.textContent = error.message; }
+      };
+      const form = h("form", { onsubmit: event => { event.preventDefault(); attempt(async () => ({ token: field.value.trim() })); } },
+        h("label", { class: "stack" }, "Owner token", field), h("button", { class: "btn" }, "Confirm"));
+      dialog.replaceChildren(h("h2", { id: "confirm-title" }, "Confirm it's you"), h("p", { class: "muted", style: { margin: "0 0 14px" } }, "This gives out access or cannot be undone."),
+        ...(login.passkeys && passkeys.supported ? [
+          h("button", { class: "btn primary", onclick: () => attempt(async () => ({ passkey: await passkeys.use({ purpose: "verify" }) })) }, `Use ${PASSKEY}`),
+          h("details", {}, h("summary", { class: "muted", style: { padding: "12px 0 0", cursor: "pointer" } }, "Use owner token"), form)] : [form]),
+        problem, h("button", { class: "btn ghost", style: { marginTop: "8px" }, onclick: () => dialog.close() }, "Cancel"));
+      dialog.onclose = () => { dialog.replaceChildren(); done ? resolve() : reject(new Error("Not confirmed, so nothing was changed.")); };
+      dialog.showModal();
+    });
+  }
 
   // Drawer
   function closeOverlay() { $("#overlay").replaceChildren(); }
@@ -637,6 +773,39 @@
     label.focus();
   }
 
+  // Replacing an owner token: the old one keeps working until the new one is saved.
+  function replaceDialog(client, others) {
+    const everything = h("input", { type: "checkbox", checked: true });
+    const revoke = async event => {
+      const button = event.currentTarget; button.disabled = true;
+      try {
+        await api(`/v1/clients/${encodeURIComponent(client.id)}/revoke${everything.checked ? "" : "?keep_logins=true"}`, { method: "POST" });
+        const done = "The old token is revoked. Check the agents list for any you do not know.";
+        if (!token) { login = { ...login, ...await (await fetch("/v1/session")).json(), available: true }; tellTabs(); }
+        if (!token && login.signed_in) { toast(done); route(); } else showLogin(done);
+      } catch (error) { if (signedIn) toast(error.message); button.disabled = false; }
+    };
+    const panel = drawer("Replace this owner token",
+      h("p", { style: { margin: 0 } }, `You get a new owner token first. “${client.label}” keeps working until you have saved the new one.`),
+      token ? null : h("label", { style: { display: "flex", gap: "10px", alignItems: "center", minHeight: "44px" } }, everything, "Also remove all passkeys and sign out everywhere"),
+      token ? null : h("p", { class: "muted", style: { margin: 0 } }, "Keep this on if someone else may have had the token: they could have added a passkey of their own. You sign in with the new token afterwards and add Face ID again."),
+      h("div", { style: { display: "grid", gap: "8px" } },
+        h("button", { class: "btn primary", style: { justifyContent: "center" }, onclick: async event => {
+          const button = event.currentTarget; button.disabled = true;
+          try {
+            const fresh = await api("/v1/clients", { method: "POST", body: JSON.stringify({ label: client.label, role: "owner" }) });
+            panel.querySelector(".body").replaceChildren(
+              h("div", { class: "notice" }, "Save this new owner token in your password manager now. It is shown once."),
+              h("div", { class: "token-box" }, fresh.token),
+              h("button", { class: "btn", style: { justifyContent: "center" }, onclick: async () => { await navigator.clipboard.writeText(fresh.token); toast("Copied."); } }, "Copy"),
+              h("button", { class: "btn danger", style: { justifyContent: "center" }, onclick: revoke }, "I saved it, revoke the old one"));
+          } catch (error) { toast(error.message); button.disabled = false; }
+        } }, "Make a new token"),
+        others ? h("button", { class: "btn danger", style: { justifyContent: "center" }, onclick: event => {
+          if (confirm("Revoke this token without a new one? Make sure you have another owner token.")) revoke(event);
+        } }, "Only revoke it") : null));
+  }
+
   // Command palette
   function openPalette() {
     const input = h("input", { placeholder: "Jump to an entity or search your memory…", "aria-label": "Search" });
@@ -649,7 +818,7 @@
         ...(needle ? [{ label: `Search facts for “${input.value.trim()}”`, glyph: "→", hint: "Enter", run: () => go(`#/search?q=${encodeURIComponent(input.value.trim())}`) }] : []),
         ...matches.map(entity => ({ label: entity.key === "owner" ? "You" : entity.name, glyph: GLYPHS[entity.kind] || "•", color: `var(--${entity.kind})`,
           hint: `${entity.kind} · ${entity.fact_count}`, run: () => go(`#/entity/${encodeURIComponent(entity.key)}`) })),
-        ...(!needle ? [["Overview", "⌂", "#/"], ["Sources", "⇣", "#/sources"], ["History", "↺", "#/history"], ["Agents", "⚿", "#/agents"]]
+        ...(!needle ? [["Overview", "⌂", "#/"], ["Sources", "⇣", "#/sources"], ["History", "↺", "#/history"], ["Agents", "⚿", "#/agents"], ...(login.available && !token ? [["Devices", "▢", "#/devices"]] : [])]
           .map(([label, glyph, href]) => ({ label, glyph, hint: "Go to", run: () => go(href) })) : []),
       ];
       selected = Math.min(selected, Math.max(options.length - 1, 0));
@@ -676,7 +845,7 @@
     else location.hash = hash;
   }
   async function route() {
-    if (!token) return;
+    if (!signedIn) return;
     closeOverlay();
     const [path, query = ""] = (location.hash.slice(1) || "/").split("?");
     const params = new URLSearchParams(query);
@@ -687,22 +856,86 @@
       else if (path === "/sources") await sourcesView(params);
       else if (path === "/history") await historyView();
       else if (path === "/agents") await agentsView();
+      else if (path === "/devices" && login.available && !token) await devicesView();
       else await overview();
-    } catch (error) { if (token) failed(error); }
+    } catch (error) { if (signedIn) failed(error); }
   }
-  window.addEventListener("hashchange", route);
+  window.addEventListener("hashchange", () => { if (takeLink()) openLink(); else route(); });
 
-  function lock() {
-    token = ""; Object.assign(state, { entities: [], sources: null, history: null, clients: null });
-    $("#main").replaceChildren(); closeOverlay();
-    $("#app").classList.add("hidden"); $("#login").classList.remove("hidden"); $("#token").focus();
+  // Signing in
+  function takeLink() {
+    // Read the one-time code and drop it from the address bar and history at once.
+    if (!location.hash.startsWith("#link=")) return false;
+    const code = location.hash.slice(6);
+    history.replaceState(null, "", "/");
+    if (signedIn) { toast("This device is already signed in."); route(); return false; }
+    linkCode = code;
+    return true;
   }
-  $("#lock").addEventListener("click", lock);
+  // The server keeps the link in a cookie this page cannot read, so a reload does not lose it.
+  async function openLink() {
+    let problem = "";
+    try { if (login.available) { await passkeys.post("/v1/session/link", { link: linkCode }); heldLink = true; } }
+    catch (error) { heldLink = false; problem = error.message; }
+    linkCode = "";
+    showLogin(problem);
+  }
+  // Being signed out in one tab, or from another device, also clears what the other tabs show.
+  const tabs = new BroadcastChannel("archivum");
+  const tellTabs = () => tabs.postMessage("check");
+  async function stillSignedIn() {
+    if (!signedIn || token) return;
+    let found;
+    try { found = await (await fetch("/v1/session")).json(); } catch { return; }
+    if (!signedIn || found.signed_in !== false) return;
+    login = { ...login, passkeys: found.passkeys };
+    showLogin("You were signed out. Sign in again to continue.");
+  }
+  tabs.addEventListener("message", stillSignedIn);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) stillSignedIn(); });
+  window.addEventListener("pageshow", event => { if (event.persisted) stillSignedIn(); });
+  function showLogin(message = "") {
+    token = ""; signedIn = false; Object.assign(state, { entities: [], sources: null, history: null, clients: null });
+    $("#main").replaceChildren(); $("#nav").replaceChildren(); closeOverlay(); toggleMenu(false);
+    if ($("#confirm").open) $("#confirm").close();
+    $("#app").classList.add("hidden"); $("#login").classList.remove("hidden");
+    const withPasskey = login.available && login.passkeys && passkeys.supported;
+    $("#link-sign-in").classList.toggle("hidden", !heldLink);
+    $("#passkey-sign-in").classList.toggle("hidden", !withPasskey);
+    $("#passkey-sign-in").classList.toggle("primary", !heldLink);
+    $("#passkey-sign-in").textContent = `Sign in with ${APPLE ? PASSKEY : "your passkey"}`;
+    $("#token-login").open = !withPasskey && !heldLink;
+    $("#token-note").textContent = login.available ? "Needed once. After this you can add Face ID, Touch ID or another passkey."
+      : "The token stays in this tab's memory and is gone when you close or reload it.";
+    $("#login-error").textContent = message;
+  }
+  async function enter() {
+    signedIn = true;
+    await refreshEntities();
+    $("#token").value = "";
+    $("#login").classList.add("hidden"); $("#app").classList.remove("hidden");
+    await route();
+  }
+  async function signIn(button, proof) {
+    $("#login-error").textContent = ""; button.disabled = true;
+    try { await passkeys.post("/v1/session", await proof()); heldLink = false; await enter(); }
+    catch (error) { signedIn = false; $("#login-error").textContent = error.message; }
+    button.disabled = false;
+  }
+  $("#passkey-sign-in").addEventListener("click", event => signIn(event.currentTarget, async () => ({ passkey: await passkeys.use({ purpose: "signin" }) })));
+  $("#link-sign-in").addEventListener("click", event => { offerPasskey = true; signIn(event.currentTarget, async () => ({ held_link: true })); });
+  $("#lock").addEventListener("click", async () => {
+    if (!token) try { await api("/v1/session", { method: "DELETE" }); } catch (error) { if (signedIn) return toast(error.message); }
+    showLogin(); tellTabs();
+  });
+  $("#menu").addEventListener("click", () => toggleMenu(true));
+  $("#menu-scrim").addEventListener("click", () => toggleMenu(false));
+  $("#top-search").addEventListener("click", openPalette);
   $("#open-palette").addEventListener("click", openPalette);
   document.addEventListener("keydown", event => {
-    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k" && token) { event.preventDefault(); openPalette(); }
-    else if (event.key === "/" && token && !/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName)) { event.preventDefault(); openPalette(); }
-    else if (event.key === "Escape") closeOverlay();
+    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k" && signedIn) { event.preventDefault(); openPalette(); }
+    else if (event.key === "/" && signedIn && !/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName)) { event.preventDefault(); openPalette(); }
+    else if (event.key === "Escape") { closeOverlay(); if ($("#app").classList.contains("menu")) { toggleMenu(false); $("#menu").focus(); } }
   });
 
   // Theme: follows the system until toggled; only the theme is remembered, never the token.
@@ -717,19 +950,27 @@
 
   $("#login-form").addEventListener("submit", async event => {
     event.preventDefault();
-    token = $("#token").value.trim();
-    $("#login-error").textContent = "";
+    const button = event.target.querySelector("button"), given = $("#token").value.trim();
+    if (login.available) { offerPasskey = true; return signIn(button, async () => ({ token: given })); }
+    token = given; $("#login-error").textContent = "";
     try {
       const me = await fetch("/v1/clients", { headers: { "Authorization": `Bearer ${token}` } });
       if (me.status === 401) throw new Error("That token is not valid.");
       if (me.status === 403) throw new Error("This is an agent token. The console needs the owner token.");
       if (!me.ok) throw new Error(`Server error (${me.status})`);
-      await refreshEntities();
-      $("#token").value = "";
-      $("#login").classList.add("hidden"); $("#app").classList.remove("hidden");
-      await route();
-    } catch (error) { token = ""; $("#login-error").textContent = error.message; }
+      await enter();
+    } catch (error) { token = ""; signedIn = false; $("#login-error").textContent = error.message; }
   });
+  (async () => {
+    takeLink();
+    try {
+      const found = await (await fetch("/v1/session")).json();
+      login = { ...found, available: found.available && found.origin === location.origin };
+      if (login.available && found.signed_in) { linkCode = ""; return await enter(); }
+      heldLink = login.available && found.link;
+      if (linkCode) await openLink(); else showLogin();
+    } catch { showLogin("Archivum did not answer. Reload to try again."); }
+  })();
   </script>
 </body>
 </html>
