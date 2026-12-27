@@ -61,6 +61,10 @@ class ClientRequest(BaseModel):
     role: str
 
 
+class SessionAccess(BaseModel):
+    approved: bool
+
+
 class CompanyUserRequest(BaseModel):
     handle: str = Field(min_length=1, max_length=63)
     display_name: str = Field(min_length=1, max_length=100)
@@ -362,6 +366,13 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
             raise HTTPException(status_code=404, detail="Active client not found")
         return Response(status_code=204)
 
+    @app.post("/v1/clients/{client_id}/session-access")
+    def session_access(client_id: str, payload: SessionAccess, principal=Depends(owner)):
+        """Approve or withdraw one agent token's access to session text. Agents start without it; the owner role always has it."""
+        if not memory.set_session_access(client_id, payload.approved, scope_id=principal["scope_id"]):
+            raise HTTPException(status_code=404, detail="Active agent not found")
+        return {"id": client_id, "session_access": payload.approved}
+
     @app.get("/v1/company/users", dependencies=[Depends(company_admin_owner)])
     def company_users():
         return memory.users()
@@ -486,9 +497,14 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
         response.headers["X-Archivum-Recall-Mode"] = memory.last_recall_mode
         return results
 
+    def session_reader(principal=Depends(authenticate)):
+        if not principal["session_access"]:
+            raise HTTPException(status_code=403, detail="This token is not approved for session search; the owner can approve it under Agents")
+        return principal
+
     @app.get("/v1/search")
     def search(response: Response, q: str = "", project: str = "", author: str = "", since: str = "", until: str = "", limit: int = 10,
-               current: str = "", principal=Depends(authenticate)):
+               current: str = "", principal=Depends(session_reader)):
         """Redacted transcript excerpts in the caller's audience, best first."""
         response.headers["Cache-Control"] = "no-store"
         try:
@@ -500,7 +516,7 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
             raise HTTPException(status_code=422, detail=str(error)) from error
 
     @app.get("/v1/sessions/{hit_id}")
-    def session(hit_id: str, response: Response, before: int = 5, after: int = 5, principal=Depends(authenticate)):
+    def session(hit_id: str, response: Response, before: int = 5, after: int = 5, principal=Depends(session_reader)):
         """The messages around a search hit, checked against the same policy again."""
         response.headers["Cache-Control"] = "no-store"
         try:
