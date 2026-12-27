@@ -185,7 +185,7 @@ class Records:
             return {**self._brief(problem), "status": status}
 
     def problems(self, project="", status="", limit=20, *, scope_id=DEFAULT_SCOPE):
-        """Problems, newest first, each with its own fixes, its status history, and similar fixes as advice."""
+        """Problems, newest first, each with its own fixes, its status history, and similar fixes as advice. `limit` None means all."""
         self._require(scope_id)
         if status not in ("", "open", "resolved"):
             raise ValueError("status must be open or resolved")
@@ -199,7 +199,7 @@ class Records:
             chosen = [row for row in rows.values() if row["kind"] == "problem" and (not status or row["status"] == status)
                       and (not name or (project_id and row["project_id"] == project_id) or (entity and entity_key(row["topic"]) == entity))]
             chosen.sort(key=lambda row: (row["recorded_at"], row["id"]), reverse=True)
-            chosen = chosen[:max(1, min(int(limit), 100))]
+            chosen = chosen if limit is None else chosen[:max(1, min(int(limit), 100))]
             history = {}
             for event in database.execute(
                     "SELECT e.problem_id, e.status, e.fix_id, e.at, COALESCE(u.handle, e.author_id) AS author FROM problem_events e "

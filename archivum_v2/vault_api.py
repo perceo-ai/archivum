@@ -21,7 +21,7 @@ class PageSync(BaseModel):
     deletes: list[str] = Field(default_factory=list, max_length=vault.SYNC_PAGES)
 
 
-def vault_routes(memory, identify, reader, audiences):
+def vault_routes(memory, identify, reader, audiences, records):
     """`identify` resolves any live credential; `reader` is one allowed to read memory."""
     router = APIRouter()
 
@@ -67,6 +67,6 @@ def vault_routes(memory, identify, reader, audiences):
             raise HTTPException(status_code=403, detail="Only company memory can be exported")
         if "sessions" not in principal["permissions"]:
             raise HTTPException(status_code=403, detail="The export includes problem and fix records, so this token needs the sessions permission")
-        return {"files": vault_export.export(memory), "namespaces": vault.namespaces(memory, vault_export.SCOPE)}
+        return {"files": vault_export.export(memory, records), "namespaces": vault.namespaces(memory, vault_export.SCOPE)}
 
     return router

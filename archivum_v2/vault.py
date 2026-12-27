@@ -290,12 +290,19 @@ def _upsert(database, principal, page, now):
 # Search
 
 
+def project_slug(memory, name):
+    """The slug for a project's slug, ID or repository; pages may also name a project that is not registered."""
+    mapping = memory.repo_mapping(name)
+    project = memory.project(name.strip().lower()) or (memory.project(mapping["project_id"]) if mapping else None)
+    return slug(project["slug"] if project else name)
+
+
 def search(memory, query, scope_id, limit=10, project=None):
     """Sections matching any word of the query, best first, with the page and revision they came from."""
     scope_id, expression = require_scope(scope_id), match_expression(query)
     if not expression:
         return []
-    index, project = index_name(scope_id), slug(project) if project else None
+    index, project = index_name(scope_id), project_slug(memory, project) if project else None
     with memory.connect() as database:
         if not database.execute("SELECT 1 FROM sqlite_master WHERE name = ?", (index,)).fetchone():
             return []

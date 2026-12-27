@@ -146,6 +146,9 @@ git -C ~/hexera-brain commit -m "Update generated summaries"
 git -C ~/hexera-brain push
 ```
 
+- **Open problems** come from the problem and fix records, which share session search's
+  setting. If `ARCHIVUM_SEARCH_AUDIENCES` does not include `company`, there is no
+  open-problems file, and an export removes the one from an earlier export.
 - **What you commit stays.** A fact that is later corrected or deleted leaves the next
   export, but the old text stays in Git history and in everyone's clones.
 - **Your edits are safe.** If a file the export would replace has uncommitted changes, or

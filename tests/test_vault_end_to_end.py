@@ -23,6 +23,8 @@ from mcp.client.stdio import stdio_client
 from archivum_v2 import vault
 from archivum_v2.api import create_app
 from archivum_v2.memory import Memory
+from archivum_v2.records import Records
+from archivum_v2.transcripts import Transcripts
 
 ROOT = Path(__file__).parents[1]
 DECISION = "---\nproject: billing\n---\n# Retry failed invoices\n\nInvoice jobs follow [[patterns/queue-retry]].\n"
@@ -38,7 +40,7 @@ def server(tmp_path):
         memory.upsert_project(slug, slug.title())
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
-    app = create_app(memory, lambda text, candidates: [], worker=False, vault={"private", "company"})
+    app = create_app(memory, lambda text, candidates: [], worker=False, transcripts=Transcripts(memory, {"private", "company"}), vault={"private", "company"})
     running = uvicorn.Server(uvicorn.Config(app, log_level="error"))
     thread = threading.Thread(target=running.run, kwargs={"sockets": [listener]}, daemon=True)
     thread.start()
@@ -107,10 +109,9 @@ def test_ship_when(server, tmp_path):
     (personal / "patterns" / "queue-retry.md").write_text("---\nscope: company\n---\n# Queue retry\n\nmarmalade jitter, see [[retry-failed-invoices]]\n")
     commit(personal)
     assert script("sync_vault.py", server, personal_sync, personal).returncode == 0
-    private = memory.capture("test", "p", "synthetic", project_id=memory.project("billing")["id"])
-    memory.apply(private, [{"text": "marmalade invoices are stuck", "kind": "problem", "status": "open"}])
-    shared = memory.capture("test", "c", "synthetic", scope_id="company", author_id="alice", project_id=memory.project("billing")["id"])
-    memory.apply(shared, [{"text": "Invoices time out under load", "kind": "problem", "status": "open"}])
+    records = Records(memory, Transcripts(memory, {"private", "company"}))
+    records.add_problem("marmalade invoices are stuck", "billing")
+    records.add_problem("Invoices time out under load", "billing", scope_id="company", author_id="alice")
 
     # Bob, who works on search, finds the decision, follows it to the pattern, and sees where both came from.
     invoices, jitter, idempotent, marmalade = recall(server, bob, "invoice jobs", "jitter", "idempotent", "marmalade")

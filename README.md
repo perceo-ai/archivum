@@ -347,6 +347,9 @@ index. Pages are redacted and indexed by heading, and never sent to a model.
 - `GET /v1/pages?q=...&project=...` returns matching sections with the page's path,
   project, links, Git revision and Git's author name (a label, not verified). The MCP
   `recall` tools add up to five as `pages`, unless `since`, `until` or `entity` is given.
+- Where session search is also on for the same audience, the MCP `search` tools add pages
+  the same way, beside the hits and without changing them. `project` narrows both;
+  `author`, `since` and `until` leave pages out.
 - `scripts/export_vault.py` writes company summaries (lists of current company facts by
   project) and open problems into the vault's `_generated/` folder for you to review
   and commit. It needs a company token with the `sessions` permission, writes nothing if a

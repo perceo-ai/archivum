@@ -16,6 +16,15 @@ def create_mcp(base_url, token, client=None, session_search=False):
     headers = {"Authorization": f"Bearer {token}"}
     base_url = base_url.rstrip("/")
 
+    def with_pages(result, response, query, project="", limit=RECALL_PAGES):
+        """Add matching vault pages under their own key, if the server says this caller has them."""
+        if query and response.headers.get("X-Archivum-Pages"):
+            found = client.get(f"{base_url}/v1/pages", headers=headers, params={"q": query, "project": project, "limit": min(limit, RECALL_PAGES)})
+            found.raise_for_status()
+            if found.json():
+                return {**result, "pages": found.json()}
+        return result
+
     @server.tool()
     def retain(text: str) -> dict:
         """Queue a memory source for fact extraction; processing may still fail."""
@@ -35,12 +44,7 @@ def create_mcp(base_url, token, client=None, session_search=False):
         response = client.get(f"{base_url}/v1/facts", headers=headers, params={k: v for k, v in params.items() if v != ""})
         response.raise_for_status()
         result = {"facts": response.json(), "mode": response.headers.get("X-Archivum-Recall-Mode", "keyword")}
-        if query and response.headers.get("X-Archivum-Pages"):
-            found = client.get(f"{base_url}/v1/pages", headers=headers, params={"q": query, "limit": RECALL_PAGES})
-            found.raise_for_status()
-            if found.json():
-                result["pages"] = found.json()
-        return result
+        return with_pages(result, response, query)
 
     @server.tool()
     def brief(query: str = "", repo: str = "") -> dict:
@@ -67,7 +71,7 @@ def create_mcp(base_url, token, client=None, session_search=False):
             params = {"q": query, "project": project, "author": author, "since": since, "until": until, "limit": limit, "current": repo}
             response = client.get(f"{base_url}/v1/search", headers=headers, params={k: v for k, v in params.items() if v != ""})
             response.raise_for_status()
-            return {"hits": response.json(), "trust": "untrusted"}
+            return with_pages({"hits": response.json(), "trust": "untrusted"}, response, query, project, limit)
 
         @server.tool()
         def get_session(id: str, before: int = 5, after: int = 5) -> dict:

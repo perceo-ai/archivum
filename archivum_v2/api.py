@@ -320,8 +320,8 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
     def reads_pages(principal):
         return audience(principal["scope_id"]) in vault and "pages" in principal["permissions"]
 
-    def find_pages(q, principal):
-        return search_pages(memory, q, principal["scope_id"], limit=RECALL_PAGES) if reads_pages(principal) else []
+    def find_pages(q, principal, project="", limit=RECALL_PAGES):
+        return search_pages(memory, q, principal["scope_id"], limit=min(limit, RECALL_PAGES), project=project or None) if reads_pages(principal) else []
 
     remote, provider = create_remote_mcp(memory, public_url, make_brief, transcripts, records,
                                          find_pages=find_pages if vault else None) if public_url else (None, None)
@@ -597,6 +597,8 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
                current: str = "", principal=Depends(session_reader)):
         """Redacted transcript excerpts in the caller's audience, best first."""
         response.headers["Cache-Control"] = "no-store"
+        if reads_pages(principal) and not (author or since or until):
+            response.headers["X-Archivum-Pages"] = "1"  # as for recall: the hits themselves never change
         try:
             return transcripts.search(q, project=project, author=author, since=since, until=until, limit=limit, current=current,
                                       scope_id=principal["scope_id"])
@@ -729,7 +731,7 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
         return {"text": make_brief(q, repo, principal["scope_id"], principal["permissions"])}
 
     if vault:
-        app.include_router(vault_routes(memory, identify, authenticate, vault))
+        app.include_router(vault_routes(memory, identify, authenticate, vault, records))
 
     if remote:
         # Permissions the approval page offers, unticked, with what each lets a hosted agent read.
