@@ -125,7 +125,7 @@ class Spool:
         with sqlite3.connect(self.path, timeout=5) as database:
             database.execute("BEGIN IMMEDIATE")
             row = database.execute("SELECT scope_id, destination, session_id FROM cursors WHERE key = ?", (key,)).fetchone()
-            legacy_private_cursor = row and row[0] == DEFAULT_SCOPE and row[1] is None and row[2] is None and scope_id == DEFAULT_SCOPE and destination is None
+            legacy_private_cursor = row and row[0] == DEFAULT_SCOPE and row[1] is None and row[2] is None and scope_id == DEFAULT_SCOPE
             if row and not legacy_private_cursor and (row[0] != scope_id or row[1] != destination or row[2] != session_id):
                 raise ValueError("session scope changed; cursor not advanced")
             database.execute(
@@ -167,7 +167,7 @@ class Spool:
                 raise ValueError("company capture requires start marker; cursor not advanced")
             offset = row[0] if row else 0
             private_key_open = bool(row[1]) if row else False
-            legacy_private_cursor = row and row[2] == DEFAULT_SCOPE and row[3] is None and row[4] is None and scope_id == DEFAULT_SCOPE and destination is None
+            legacy_private_cursor = row and row[2] == DEFAULT_SCOPE and row[3] is None and row[4] is None and scope_id == DEFAULT_SCOPE
             if row and not legacy_private_cursor and (row[2] != scope_id or row[3] != destination or row[4] != session_id):
                 raise ValueError("session scope changed; cursor not advanced")
             if stat.st_size < offset:
@@ -339,7 +339,9 @@ def main():
         "company_enabled": company_enabled,
     }
     try:
-        if operation == "start" and scope_id == "company" and company_enabled and event.get("transcript_path") and event.get("session_id"):
+        if operation == "start" and event.get("transcript_path") and event.get("session_id") and (
+            scope_id == DEFAULT_SCOPE or (scope_id == "company" and company_enabled)
+        ):
             spool.mark_session(agent, event["session_id"], event["transcript_path"], base_url or None, **policy)
         if operation == "stop":
             if not event.get("transcript_path") or not event.get("session_id"):
