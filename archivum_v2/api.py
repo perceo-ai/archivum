@@ -317,8 +317,11 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
         return brief_text(memory, q, repo or None, scope_id=scope_id, recent="\n\n".join(section for section in sections if section),
                           records="sessions" in permissions)
 
-    def find_pages(q, scope_id):
-        return search_pages(memory, q, scope_id, limit=RECALL_PAGES) if audience(scope_id) in vault else []
+    def reads_pages(principal):
+        return audience(principal["scope_id"]) in vault and "pages" in principal["permissions"]
+
+    def find_pages(q, principal):
+        return search_pages(memory, q, principal["scope_id"], limit=RECALL_PAGES) if reads_pages(principal) else []
 
     remote, provider = create_remote_mcp(memory, public_url, make_brief, transcripts, records,
                                          find_pages=find_pages if vault else None) if public_url else (None, None)
@@ -436,10 +439,20 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
     @app.post("/v1/clients/{client_id}/permissions")
     def change_permission(client_id: str, payload: PermissionChange, principal=Depends(owner)):
         """Grant or withdraw one named permission. Agents start with none; the owner role always has all."""
+        return set_permission(client_id, payload, principal, principal["scope_id"])
+
+    @app.post("/v1/company/clients/{client_id}/permissions")
+    def change_company_permission(client_id: str, payload: PermissionChange, principal=Depends(private_owner)):
+        """The same for a company agent. While company sharing is off, access can only be withdrawn."""
+        if payload.granted and not company_capture_enabled:
+            raise HTTPException(status_code=404, detail="Not found")
+        return set_permission(client_id, payload, principal, "company")
+
+    def set_permission(client_id, payload, principal, scope_id):
         if payload.granted:  # taking it away is always allowed
             require_verified(principal)
         try:
-            held = memory.set_permission(client_id, payload.permission, payload.granted, scope_id=principal["scope_id"])
+            held = memory.set_permission(client_id, payload.permission, payload.granted, scope_id=scope_id)
         except ValueError as error:
             raise HTTPException(status_code=422, detail=str(error)) from error
         if held is None:
@@ -570,7 +583,7 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
         except ValueError as error:
             raise HTTPException(status_code=422, detail=str(error)) from error
         response.headers["X-Archivum-Recall-Mode"] = memory.last_recall_mode
-        if audience(principal["scope_id"]) in vault and not (since or until or entity):
+        if reads_pages(principal) and not (since or until or entity):
             response.headers["X-Archivum-Pages"] = "1"  # tells the stdio adapter to ask /v1/pages too
         return results
 
@@ -721,6 +734,8 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
     if remote:
         # Permissions the approval page offers, unticked, with what each lets a hosted agent read.
         offers = {"sessions": "redacted excerpts of your captured sessions, tool errors and problem records"} if transcripts.audiences else {}
+        if vault:
+            offers["pages"] = "your vault pages"
 
         def show_consent(client, params, request_id, error="", status_code=200, chosen=()):
             # same-origin, not no-referrer: with the latter browsers send "Origin: null" with the form.

@@ -325,7 +325,7 @@ def create_remote_mcp(memory, public_url, make_brief, transcripts=None, records=
             facts = memory.recall(query, max(1, min(limit, 50)), since=since, until=until, entity=entity, mode=mode, scope_id=client["scope_id"],
                                   records="sessions" in client["permissions"])
             result = {"facts": facts, "mode": memory.last_recall_mode}  # read in the same thread as the recall
-            pages = find_pages(query, client["scope_id"]) if find_pages and not (since or until or entity) else []
+            pages = find_pages(query, client) if find_pages and not (since or until or entity) else []
             return {**result, "pages": pages} if pages else result
 
         return await anyio.to_thread.run_sync(run)

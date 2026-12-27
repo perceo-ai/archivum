@@ -59,7 +59,7 @@ def event_time(value):
 
 
 # What the owner can approve per agent token. Every agent starts with none; the owner role has all.
-PERMISSIONS = ("sessions",)
+PERMISSIONS = ("sessions", "pages")
 RECORD_AGENT = "record"  # the source of a problem or fix that was recorded deliberately
 # The same test as `is_record`, as SQL over `facts f`.
 RECORD = f"f.kind IN ('problem', 'fix') AND (SELECT agent FROM sources WHERE id = f.source_id) = '{RECORD_AGENT}'"

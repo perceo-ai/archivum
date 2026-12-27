@@ -9,7 +9,7 @@ from archivum_v2 import memory as memory_module
 from archivum_v2 import delete_session_text, migrations, session_schema
 from archivum_v2.api import create_app, process_pending
 from archivum_v2.error_redaction import redact_error
-from archivum_v2.memory import CURRENT, FACT_SELECT, Memory
+from archivum_v2.memory import CURRENT, FACT_SELECT, PERMISSIONS, Memory
 from archivum_v2.transcripts import ERROR_BYTES, WINDOW_CHARS, Transcripts, parse_audiences
 
 T0 = datetime(2026, 12, 1, 9, 0, tzinfo=timezone.utc)
@@ -546,7 +546,7 @@ def test_the_approval_column_is_added_once_and_defaults_to_no(tmp_path, monkeypa
         memory = Memory(path)
         with memory.connect() as database:
             session_schema.migrate(database)
-    assert {client["id"]: client["permissions"] for client in memory.clients()} == {"old": [], "own": ["sessions"]}
+    assert {client["id"]: client["permissions"] for client in memory.clients()} == {"old": [], "own": list(PERMISSIONS)}
 
 
 # Approval per token
@@ -568,7 +568,7 @@ def test_only_approved_agents_and_the_owner_may_read_sessions(memory):
             return client.post(f"/v1/clients/{target}/permissions", headers=as_[name], json={"permission": "sessions", "granted": approved})
 
         def listed():
-            return {item["id"]: item["permissions"] == ["sessions"] for item in client.get("/v1/clients", headers=as_["owner"]).json()}
+            return {item["id"]: "sessions" in item["permissions"] for item in client.get("/v1/clients", headers=as_["owner"]).json()}
 
         assert reads("agent") == [403, 403] and reads("company") == [403, 403] and reads("owner") == [200, 200]
         assert "not approved" in client.get("/v1/search?q=zebra", headers=as_["agent"]).json()["detail"]

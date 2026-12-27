@@ -227,7 +227,7 @@ def test_deleting_a_page_source_removes_it_from_the_index(memory, private):
 def test_manifest_lets_a_client_send_only_changes(memory, company):
     sync(memory, company, [page("patterns/queue-retry.md", PATTERN)])
     manifest = vault.manifest(memory, company)
-    assert manifest["pages"] == {"patterns/queue-retry.md": hashlib.sha256(PATTERN.encode()).hexdigest()}
+    assert manifest["pages"] == {"patterns/queue-retry.md": {"digest": hashlib.sha256(PATTERN.encode()).hexdigest(), "revision": "r1"}}
     assert (manifest["namespace"], manifest["scope_id"], manifest["revision"]) == ("hexera-brain", "company", "r1")
 
 

@@ -17,8 +17,8 @@ class PageSync(BaseModel):
     namespace: str
     revision: str = Field(min_length=1, max_length=100)
     base: str | None = None
-    upserts: list[PageUpsert] = Field(default_factory=list, max_length=5000)
-    deletes: list[str] = Field(default_factory=list, max_length=5000)
+    upserts: list[PageUpsert] = Field(default_factory=list, max_length=vault.SYNC_PAGES)
+    deletes: list[str] = Field(default_factory=list, max_length=vault.SYNC_PAGES)
 
 
 def vault_routes(memory, identify, reader, audiences):
@@ -31,7 +31,9 @@ def vault_routes(memory, identify, reader, audiences):
         return principal
 
     def page_reader(principal=Depends(reader)):
-        return enabled(principal)
+        if "pages" not in enabled(principal)["permissions"]:
+            raise HTTPException(status_code=403, detail="This token is not approved for vault pages; the owner can approve it under Agents")
+        return principal
 
     def sync_client(principal=Depends(identify)):
         found = vault.sync_principal(memory, principal)

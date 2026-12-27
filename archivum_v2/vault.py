@@ -19,6 +19,7 @@ SYNC_PURPOSE = "vault-sync"
 GENERATED_MARKER = "<!-- archivum:generated -->"
 SECTION_CHARS = 2000
 PAGE_CHARS = 200_000
+SYNC_PAGES = 5000  # changed pages, and deleted pages, in one sync
 RECALL_PAGES = 5  # pages returned beside facts by the MCP recall tools
 PATH_CHARS = 400
 HEADING_CHARS = 200  # of each name in a section's heading path
@@ -191,13 +192,13 @@ def sync_principal(memory, client):
 
 
 def manifest(memory, principal):
-    """What the server holds for this namespace: the last synced revision and a digest per live page."""
+    """What the server holds for this namespace: the last synced revision and a digest and revision per live page."""
     with memory.connect() as database:
         row = database.execute("SELECT namespace, scope_id, revision FROM vault_namespaces WHERE namespace = ? AND scope_id = ?",
                                (principal["namespace"], principal["scope_id"])).fetchone()
-        pages = database.execute("SELECT path, digest FROM pages WHERE namespace = ? AND scope_id = ? AND deleted_at IS NULL ORDER BY path",
+        pages = database.execute("SELECT path, digest, revision FROM pages WHERE namespace = ? AND scope_id = ? AND deleted_at IS NULL ORDER BY path",
                                  (principal["namespace"], principal["scope_id"])).fetchall()
-    return {**dict(row), "pages": {page["path"]: page["digest"] for page in pages}}
+    return {**dict(row), "pages": {page["path"]: {"digest": page["digest"], "revision": page["revision"]} for page in pages}}
 
 
 def sync(memory, principal, revision, base, upserts, deletes):
