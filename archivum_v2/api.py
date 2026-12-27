@@ -76,9 +76,9 @@ def next_piece(text, start, limit=PIECE_CHARS):
     return line_break + 1 if line_break > start else end
 
 
-def process_pending(memory, extractor):
+def process_pending(memory, extractor, company_provider_approved=False):
     for source in memory.pending(due_only=True):
-        if source.get("scope_id", DEFAULT_SCOPE) != DEFAULT_SCOPE:
+        if source.get("scope_id", DEFAULT_SCOPE) != DEFAULT_SCOPE and not company_provider_approved:
             continue
         text, start = source["text"], source["processed"]
         try:
@@ -104,14 +104,16 @@ def source_context(source):
     }
 
 
-def embed_pending(memory, embedder, batch=32, max_batches=None):
+def embed_pending(memory, embedder, batch=32, max_batches=None, company_provider_approved=False):
     """Store vectors for current facts that have none for the embedder's model."""
-    for _ in itertools.count() if max_batches is None else range(max_batches):
-        pending = memory.facts_without_vectors(embedder.model, batch, scope_id=DEFAULT_SCOPE)
-        if not pending:
-            return
-        vectors = embedder([f"{fact['topic'] or ''} {fact['text']}".strip() for fact in pending], timeout=EMBED_BATCH_TIMEOUT)
-        memory.store_vectors(embedder.model, [(fact["id"], vector, fact["topic"]) for fact, vector in zip(pending, vectors)])
+    scopes = [DEFAULT_SCOPE] + (["company"] if company_provider_approved else [])
+    for scope_id in scopes:
+        for _ in itertools.count() if max_batches is None else range(max_batches):
+            pending = memory.facts_without_vectors(embedder.model, batch, scope_id=scope_id)
+            if not pending:
+                break
+            vectors = embedder([f"{fact['topic'] or ''} {fact['text']}".strip() for fact in pending], timeout=EMBED_BATCH_TIMEOUT)
+            memory.store_vectors(embedder.model, [(fact["id"], vector, fact["topic"]) for fact, vector in zip(pending, vectors)])
 
 
 def summarize_dirty(memory, summarizer, limit=SUMMARIES_PER_CYCLE):
@@ -132,14 +134,15 @@ def summarize_dirty(memory, summarizer, limit=SUMMARIES_PER_CYCLE):
             memory.summary_failure(entity["key"])
 
 
-def worker_cycle(memory, extractor, summarizer=None):
+def worker_cycle(memory, extractor, summarizer=None, company_provider_approved=False):
     """Extraction first, so new sources never wait behind embeddings or summaries.
 
     Never raises: the worker loop must outlive any one failing step, or extraction stops.
     """
-    steps = [("extraction", lambda: process_pending(memory, extractor))]
+    steps = [("extraction", lambda: process_pending(memory, extractor, company_provider_approved=company_provider_approved))]
     if memory.embedder:  # failures are retried next cycle; recall stays keyword for unembedded facts
-        steps.append(("embedding", lambda: embed_pending(memory, memory.embedder, max_batches=EMBED_BATCHES_PER_CYCLE)))
+        steps.append(("embedding", lambda: embed_pending(memory, memory.embedder, max_batches=EMBED_BATCHES_PER_CYCLE,
+                                                        company_provider_approved=company_provider_approved)))
     if summarizer:
         steps.append(("summaries", lambda: summarize_dirty(memory, summarizer)))
     for name, step in steps:
@@ -236,8 +239,9 @@ def brief_text(memory, q="", repo=None, scope_id=DEFAULT_SCOPE):
     return clip(text, BRIEF_CHARS)
 
 
-def create_app(memory, extractor, worker=True, public_url=None, summarizer=None, company_capture_enabled=False):
+def create_app(memory, extractor, worker=True, public_url=None, summarizer=None, company_capture_enabled=False, company_provider_approved=False):
     """`public_url` (the address remote agents use) enables the OAuth MCP endpoint at /mcp."""
+    memory.company_provider_approved = bool(company_provider_approved)
     remote, provider = create_remote_mcp(memory, public_url, lambda q, repo="", scope_id=DEFAULT_SCOPE: brief_text(memory, q, repo or None, scope_id=scope_id)) if public_url else (None, None)
     remote_app = remote.streamable_http_app() if remote else None
 
@@ -246,7 +250,7 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
         async def run():
             while True:
                 try:
-                    await asyncio.to_thread(worker_cycle, memory, extractor, summarizer)
+                    await asyncio.to_thread(worker_cycle, memory, extractor, summarizer, company_provider_approved=company_provider_approved)
                 except Exception:  # worker_cycle catches its own; this guards against anything else
                     log.exception("worker cycle failed")
                 await asyncio.sleep(30)
@@ -506,4 +510,5 @@ def create_default_app():
         public_url=os.environ.get("ARCHIVUM_PUBLIC_URL") or None,
         summarizer=summarizer,
         company_capture_enabled=os.environ.get("ARCHIVUM_COMPANY_CAPTURE") == "1",
+        company_provider_approved=os.environ.get("ARCHIVUM_COMPANY_PROVIDER_APPROVED") == "1",
     )
