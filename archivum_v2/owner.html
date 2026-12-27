@@ -492,6 +492,11 @@
     $("#main").querySelectorAll(".row").forEach((row, index) => { if (replaced.has(changes[index].id)) row.classList.add("superseded"); });
   }
 
+  // What can be approved per agent; the names are `PERMISSIONS` in memory.py.
+  const PERMISSIONS = {
+    sessions: { shown: "can read sessions", allow: "Allow sessions", stop: "Stop sessions", ask: "read excerpts of your past sessions, tool errors and problem records" },
+  };
+
   async function agentsView() {
     loading();
     const clients = await api("/v1/clients");
@@ -500,8 +505,13 @@
     const card = client => h("div", { class: "row", style: { cursor: "default" } },
       h("div", { class: "when" }, day(client.created_at)),
       h("div", {}, h("strong", { style: { fontWeight: 500 } }, client.label), " ", h("span", { class: "badge", style: { "--c": client.role === "owner" ? "var(--accent)" : "var(--muted)" } }, client.role),
-        client.revoked_at ? h("span", { class: "faint", style: { fontSize: "12px", marginLeft: "8px" } }, `revoked ${day(client.revoked_at)}`) : null),
-      h("div", { class: "side" }, client.revoked_at || client.role === "owner" ? null : h("button", { class: "btn danger", onclick: async () => {
+        client.revoked_at ? h("span", { class: "faint", style: { fontSize: "12px", marginLeft: "8px" } }, `revoked ${day(client.revoked_at)}`) : null,
+        ...(client.revoked_at ? [] : client.permissions).map(name => h("span", { class: "faint", style: { fontSize: "12px", marginLeft: "8px" } }, PERMISSIONS[name]?.shown || name))),
+      h("div", { class: "side" }, ...(client.revoked_at || client.role === "owner" ? [] : Object.entries(PERMISSIONS)).map(([permission, { ask, allow, stop }]) => h("button", { class: "btn", onclick: async () => {
+        const granted = !client.permissions.includes(permission);
+        if (granted && !confirm(`Let ${client.label} ${ask}?`)) return;
+        try { await api(`/v1/clients/${encodeURIComponent(client.id)}/permissions`, { method: "POST", body: JSON.stringify({ permission, granted }) }); toast(granted ? "Approved." : "Withdrawn. It applies immediately."); agentsView(); } catch (error) { toast(error.message); }
+      } }, client.permissions.includes(permission) ? stop : allow)), client.revoked_at || client.role === "owner" ? null : h("button", { class: "btn danger", onclick: async () => {
         if (!confirm(`Revoke ${client.label}? It loses access immediately.`)) return;
         try { await api(`/v1/clients/${encodeURIComponent(client.id)}/revoke`, { method: "POST" }); toast("Access revoked."); agentsView(); } catch (error) { toast(error.message); }
       } }, "Revoke")));

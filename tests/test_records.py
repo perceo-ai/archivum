@@ -173,8 +173,9 @@ def test_deleting_the_source_of_a_fix_removes_its_links(records, memory):
     assert listed["fixes"] == [] and listed["status"] == "resolved"
 
 
-def test_problems_stay_out_of_entity_summaries(records, memory):
+def test_records_stay_out_of_entity_summaries(records, memory):
     records.add_problem(RETRY, project="side")
+    records.add_fix(RETRY_FIX, project="side")
     source = memory.capture("m", "f", "text")
     memory.apply(source, [{"text": "Side uses Redis", "topic": "project:side:broker"}])
     given = []
@@ -196,7 +197,9 @@ def test_open_problems_in_the_brief_name_advice_and_drop_when_resolved(records):
 
 def test_http_and_mcp_record_and_resolve(memory):
     owner = memory.issue_client("owner", "owner")["token"]
-    company = memory.issue_client("b", "agent", scope_id=COMPANY, user_id="bob")["token"]
+    company = memory.issue_client("b", "agent", scope_id=COMPANY, user_id="bob")
+    memory.set_permission(company["id"], "sessions", True, scope_id=COMPANY)
+    company = company["token"]
     app = create_app(memory, lambda text, candidates: [], worker=False, public_url=PUBLIC, transcripts=Transcripts(memory, {"private", COMPANY}))
     with TestClient(app, base_url=PUBLIC) as client:
         headers = {"Authorization": f"Bearer {company}"}
@@ -221,10 +224,69 @@ def test_http_and_mcp_record_and_resolve(memory):
         assert client.post(f"/v1/problems/{problem_id}/status", headers=headers, json={"status": "resolved"}).status_code == 403
         assert client.get("/v1/problems", headers=headers).json() == []
         assert "## Open problems" in client.get("/v1/brief?repo=alpha", headers={"Authorization": f"Bearer {owner}"}).json()["text"]
-        agent = approve(client, owner, register(client))["access_token"]
+        agent = approve(client, owner, register(client), permission="sessions")["access_token"]
         remote = payload(call(client, agent, "record_problem", {"text": "Remote found issue", "project": "alpha"}))
         payload(call(client, agent, "set_problem_status", {"problem_id": remote["id"], "status": "resolved"}))
         assert payload(call(client, agent, "problems", {"status": "open"}))["problems"][0]["id"] == problem_id
+
+
+def test_an_unapproved_agent_finds_records_in_no_way(memory):
+    on = Transcripts(memory, {"private", COMPANY})
+    records = Records(memory, on)
+    ordinary = memory.capture("m", "f", "text")
+    memory.apply(ordinary, [{"text": "Alpha queue runs on Redis", "topic": "project:alpha:broker"}])
+    problem = records.add_problem("Queue zebraproblem is stuck", project="alpha")
+    records.add_fix("Restart cures zebrafix", problem_id=problem["id"])
+    shared = records.add_problem("Queue zebraproblem company", project="alpha", scope_id=COMPANY, author_id="alice")
+    owner = memory.issue_client("owner", "owner")["token"]
+    agent, member = memory.issue_client("agent", "agent"), memory.issue_client("b", "agent", scope_id=COMPANY, user_id="bob")
+    app = create_app(memory, lambda text, candidates: [], worker=False, public_url=PUBLIC, transcripts=on)
+    with TestClient(app, base_url=PUBLIC) as client:
+        remote = approve(client, owner, register(client))["access_token"]
+        remote_id, = [item["id"] for item in memory.clients() if item["label"].startswith("oauth:")]
+
+        def use(token, name, arguments):
+            try:
+                return asyncio.run(create_mcp(PUBLIC, token, client, session_search=True).call_tool(name, arguments))[0].text
+            except Exception as error:
+                return str(error)
+
+        def seen(token):
+            headers = {"Authorization": f"Bearer {token}"}
+            paths = ("/v1/problems", "/v1/facts", "/v1/facts?q=queue", "/v1/facts?q=zebraproblem", "/v1/facts?entity=project:alpha",
+                     "/v1/facts?since=2020-01-01", "/v1/brief", "/v1/brief?repo=alpha", "/v1/brief?q=queue", "/v1/entities/project:alpha")
+            texts = [client.get(path, headers=headers).text for path in paths]
+            texts += [use(token, name, arguments) for name, arguments in (("problems", {}), ("recall", {"query": "queue"}), ("brief", {"repo": "alpha"}))]
+            return ["zebra" in text for text in texts]
+
+        def hosted():
+            return ["zebra" in call(client, remote, name, arguments).text
+                    for name, arguments in (("problems", {}), ("recall", {"query": "queue"}), ("brief", {"repo": "alpha"}))]
+
+        writes = [("/v1/problems", {"text": "x"}), ("/v1/fixes", {"text": "x"}), (f"/v1/problems/{problem['id']}/status", {"status": "resolved"})]
+        headers = {"Authorization": f"Bearer {agent['token']}"}
+        assert not any(seen(agent["token"]) + seen(member["token"]) + hosted())
+        assert [client.post(path, headers=headers, json=body).status_code for path, body in writes] == [403] * 3
+        assert "Redis" in client.get("/v1/facts?q=queue", headers=headers).text  # ordinary facts are unaffected
+        correct = lambda: client.post(f"/v1/facts/{shared['id']}/correct", headers={"Authorization": f"Bearer {member['token']}"}, json={"text": "changed"}).status_code
+        assert correct() == 404
+        assert all(seen(owner))
+        fixed = client.post(f"/v1/facts/{problem['id']}/correct", headers={"Authorization": f"Bearer {owner}"}, json={"text": "Queue zebraproblem corrected"})
+        assert fixed.status_code == 200 and not any(seen(agent["token"]))  # a corrected record is still a record
+        for target, scope in ((agent["id"], "private:owner"), (remote_id, "private:owner"), (member["id"], COMPANY)):
+            memory.set_permission(target, "sessions", True, scope_id=scope)
+        assert all(seen(agent["token"]) + hosted())
+        assert correct() == 200
+
+
+def test_hidden_records_do_not_use_up_a_limit(memory):
+    source = memory.capture("m", "f", "text")
+    memory.apply(source, [{"text": "Zebra runs on Redis"}])
+    records = Records(memory, Transcripts(memory, {"private"}))
+    for number in range(5):
+        records.add_problem(f"Zebra zebra problem {number}")
+    for query in ("", "zebra"):
+        assert [fact["text"] for fact in memory.recall(query, 1, records=False)] == ["Zebra runs on Redis"]
 
 
 def test_http_records_are_off_by_default(memory):

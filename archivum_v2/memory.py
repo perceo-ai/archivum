@@ -31,6 +31,10 @@ DEFAULT_SCOPE = "private:owner"
 DEFAULT_USER = "owner"
 
 
+def is_record(fact):
+    return fact["kind"] in ("problem", "fix") and fact["agent"] == RECORD_AGENT
+
+
 class SourceConflict(ValueError):
     pass
 
@@ -53,6 +57,9 @@ def event_time(value):
     return parsed.astimezone(timezone.utc)
 
 
+# What the owner can approve per agent token. Every agent starts with none; the owner role has all.
+PERMISSIONS = ("sessions",)
+RECORD_AGENT = "record"  # the source of a problem or fix that was recorded deliberately
 CURRENT = "NOT EXISTS (SELECT 1 FROM facts child WHERE child.scope_id = f.scope_id AND child.supersedes = f.id)"
 FACT_SELECT = (
     "SELECT f.*, s.agent, s.external_id, (SELECT GROUP_CONCAT(source_id) FROM fact_sources WHERE scope_id = f.scope_id AND fact_id = f.id) AS source_ids "
@@ -364,6 +371,7 @@ class Memory:
         database = sqlite3.connect(self.path, timeout=30)
         database.row_factory = sqlite3.Row
         database.execute("PRAGMA foreign_keys = ON")
+        database.execute("PRAGMA secure_delete = ON")  # overwrite deleted text instead of leaving it in the file
         try:
             yield database
             database.commit()
@@ -546,7 +554,7 @@ class Memory:
     def authenticate(self, token):
         with self.connect() as database:
             row = database.execute(
-                "SELECT c.id, c.label, c.role, c.scope_id, c.user_id, c.permitted_audiences, c.purpose "
+                "SELECT c.id, c.label, c.role, c.scope_id, c.user_id, c.permitted_audiences, c.purpose, c.permissions "
                 "FROM clients c JOIN users u ON u.id = c.user_id "
                 "WHERE c.token_hash = ? AND c.revoked_at IS NULL AND u.state = 'active'",
                 (hashlib.sha256(token.encode()).hexdigest(),),
@@ -557,14 +565,14 @@ class Memory:
         scope_id = require_scope(scope_id)
         with self.connect() as database:
             return [self._client_dict(row) for row in database.execute(
-                "SELECT id, label, role, scope_id, user_id, permitted_audiences, purpose, created_at, revoked_at FROM clients WHERE scope_id = ? ORDER BY created_at",
+                "SELECT id, label, role, scope_id, user_id, permitted_audiences, purpose, permissions, created_at, revoked_at FROM clients WHERE scope_id = ? ORDER BY created_at",
                 (scope_id,),
             )]
 
     def client(self, client_id):
         with self.connect() as database:
             row = database.execute(
-                "SELECT id, label, role, scope_id, user_id, permitted_audiences, purpose, created_at, revoked_at FROM clients WHERE id = ?",
+                "SELECT id, label, role, scope_id, user_id, permitted_audiences, purpose, permissions, created_at, revoked_at FROM clients WHERE id = ?",
                 (client_id,),
             ).fetchone()
         return self._client_dict(row) if row else None
@@ -573,7 +581,25 @@ class Memory:
     def _client_dict(row):
         client = dict(row)
         client["permitted_audiences"] = json.loads(client["permitted_audiences"])
+        granted = json.loads(client["permissions"])
+        client["permissions"] = [name for name in PERMISSIONS if client["role"] == "owner" or name in granted]
         return client
+
+    def set_permission(self, client_id, permission, granted, scope_id=DEFAULT_SCOPE):
+        """Grant one named permission to an active agent of this audience, or withdraw it.
+        Returns the names it now holds, or None when there is no such agent."""
+        if permission not in PERMISSIONS:
+            raise ValueError("unknown permission")
+        with self.connect() as database:
+            database.execute("BEGIN IMMEDIATE")
+            row = database.execute("SELECT role, permitted_audiences, permissions FROM clients WHERE id = ? AND scope_id = ? AND role = 'agent' AND revoked_at IS NULL",
+                                   (client_id, require_scope(scope_id))).fetchone()
+            if not row:
+                return None
+            held = set(json.loads(row["permissions"])) - {permission} | ({permission} if granted else set())
+            stored = json.dumps(sorted(held))
+            database.execute("UPDATE clients SET permissions = ? WHERE id = ?", (stored, client_id))
+            return self._client_dict({**dict(row), "permissions": stored})["permissions"]
 
     def revoke_client(self, client_id, scope_id=None):
         with self.connect() as database:
@@ -1057,13 +1083,14 @@ class Memory:
                 f"SELECT id FROM facts f WHERE f.scope_id = ? {project_where} AND ({clause}) AND {CURRENT} ORDER BY f.recorded_at DESC LIMIT ?",
                 (scope_id, *project_values, *values, limit))]
 
-    def recall(self, query="", limit=20, since=None, until=None, entity=None, mode="auto", scope_id=DEFAULT_SCOPE, project_id=None):
+    def recall(self, query="", limit=20, since=None, until=None, entity=None, mode="auto", scope_id=DEFAULT_SCOPE, project_id=None, records=True):
         """Current facts for a query, best first, each with a `score`.
 
         Rankings from BM25, embeddings (when an embedder is attached and answers within a
         second) and entities the query names are fused by RRF. `since`/`until` keep facts whose
         event date falls in the window (undated facts are dropped only when a window is given);
-        `entity` keeps only that entity's facts. Sets `last_recall_mode`.
+        `entity` keeps only that entity's facts; without `records`, problem and fix records are
+        left out. Sets `last_recall_mode`.
         """
         if mode not in RECALL_MODES:
             raise ValueError("mode must be auto, keyword or hybrid")
@@ -1079,6 +1106,8 @@ class Memory:
         filtered = bool(start or end or entity)
 
         def keep(fact):
+            if not records and is_record(fact):
+                return False
             if project_id is not None and fact["project_id"] != project_id:
                 return False
             if entity and not entity_matches(fact["topic"], entity):
@@ -1096,6 +1125,8 @@ class Memory:
             if project_id is not None:
                 where += " AND f.project_id IS ?"
                 values.append(project_id)
+            if not records:
+                where += " AND NOT (f.kind IN ('problem', 'fix') AND s.agent = 'record')"
             # Without a window (or a bare-name entity) the newest `limit` rows are the answer.
             bounded = not windowed and (not entity or prefix)
             with self.connect() as database:
@@ -1162,7 +1193,7 @@ class Memory:
         with self.connect() as database:
             database.execute("BEGIN IMMEDIATE")
             old = database.execute(
-                f"SELECT * FROM facts f WHERE f.scope_id = ? AND id = ? AND {CURRENT}",
+                f"SELECT f.*, s.agent FROM facts f JOIN sources s ON s.id = f.source_id WHERE f.scope_id = ? AND f.id = ? AND {CURRENT}",
                 (scope_id, fact_id),
             ).fetchone()
             if old is None:
@@ -1172,8 +1203,8 @@ class Memory:
             now = timestamp()
             database.execute(
                 "INSERT INTO sources(id, scope_id, agent, external_id, text, digest, recorded_at, status, author_id, client_id) "
-                "VALUES (?, ?, 'owner', ?, ?, ?, ?, 'done', ?, ?)",
-                (source_id, scope_id, source_id, text.strip(), hashlib.sha256(text.encode()).hexdigest(), now, author_id, client_id),
+                "VALUES (?, ?, ?, ?, ?, ?, ?, 'done', ?, ?)",
+                (source_id, scope_id, RECORD_AGENT if is_record(old) else "owner", source_id, text.strip(), hashlib.sha256(text.encode()).hexdigest(), now, author_id, client_id),
             )
             database.execute(
                 "INSERT INTO facts(id, scope_id, text, occurred_at, recorded_at, source_id, supersedes, topic, author_id, project_id, kind, status) "

@@ -54,7 +54,10 @@ def scenario(root, forbidden):
     memory.map_repo("github.com/hexera/queue", "queue")
     memory.map_repo("github.com/hexera/billing", "billing")
     alice = memory.issue_client("alice", "agent", scope_id=COMPANY, user_id="alice")
-    bob = memory.issue_client("bob", "owner", scope_id=COMPANY, user_id="bob")["token"]
+    bob = memory.issue_client("bob", "agent", scope_id=COMPANY, user_id="bob")
+    memory.set_permission(bob["id"], "sessions", True, scope_id=COMPANY)
+    bob = bob["token"]
+    company_owner = memory.issue_client("bob's own", "owner", scope_id=COMPANY, user_id="bob")["token"]
     records = Records(memory, on)
     canary = "OperationalError database locked canary"
 
@@ -127,7 +130,7 @@ def scenario(root, forbidden):
                     ("search", {"query": "OperationalError canary"}), ("problems", {}), ("brief", {"repo": "queue"}))]
 
             seen["stdio"] = asyncio.run(stdio())
-            token = approve(client, bob, register(client))["access_token"]
+            token = approve(client, company_owner, register(client), permission="sessions")["access_token"]
             seen["remote"] = [payload(call(client, token, name, arguments)) for name, arguments in (
                 ("search", {"query": "OperationalError canary"}), ("problems", {}), ("brief", {"repo": "queue"}))]
         with memory.connect() as database:

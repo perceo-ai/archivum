@@ -9,7 +9,7 @@ import re
 import uuid
 
 from .entities import entity_key, normalize_name
-from .memory import CURRENT, DEFAULT_SCOPE, DEFAULT_USER, keyword_key, timestamp
+from .memory import CURRENT, DEFAULT_SCOPE, DEFAULT_USER, RECORD_AGENT, keyword_key, timestamp
 from .redaction import redact
 from .topics import normalize_topic
 from .transcripts import COMPANY, one_line
@@ -83,8 +83,8 @@ class Records:
         source_id, fact_id, now = uuid.uuid4().hex, uuid.uuid4().hex, timestamp()
         database.execute(
             "INSERT INTO sources(id, scope_id, agent, external_id, text, digest, recorded_at, status, author_id, client_id, project_id, kind) "
-            "VALUES (?, ?, 'record', ?, ?, ?, ?, 'done', ?, ?, ?, 'manual')",
-            (source_id, scope_id, source_id, text, hashlib.sha256(text.encode()).hexdigest(), now, author_id, client_id, project_id))
+            "VALUES (?, ?, ?, ?, ?, ?, ?, 'done', ?, ?, ?, 'manual')",
+            (source_id, scope_id, RECORD_AGENT, source_id, text, hashlib.sha256(text.encode()).hexdigest(), now, author_id, client_id, project_id))
         database.execute(
             "INSERT INTO facts(id, scope_id, text, occurred_at, recorded_at, source_id, topic, author_id, project_id, kind, status) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
