@@ -106,6 +106,12 @@ class Transcripts:
         with self.memory.connect() as database:
             database.execute("DELETE FROM transcript_consents WHERE scope_id = ? AND author_id = ?", (require_scope(scope_id), author_id))
 
+    def agreements(self, scope_id=COMPANY):
+        """Since when each author has agreed."""
+        with self.memory.connect() as database:
+            return dict(tuple(row) for row in database.execute(
+                "SELECT author_id, agreed_at FROM transcript_consents WHERE scope_id = ? ORDER BY author_id", (require_scope(scope_id),)))
+
     # Capture
 
     def recorder(self, chunks, scope_id):
