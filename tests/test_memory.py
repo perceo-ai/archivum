@@ -506,6 +506,63 @@ m.correct(previous, "Rollback corrected private phrase")
         assert "scope_id" not in {row[1] for row in database.execute("PRAGMA table_info(sources)")}
 
 
+def write_restore_fixture(path, text):
+    with sqlite3.connect(path) as database:
+        database.execute("CREATE TABLE sources (id TEXT PRIMARY KEY, text TEXT NOT NULL)")
+        database.execute("INSERT INTO sources VALUES ('s1', ?)", (text,))
+
+
+@pytest.mark.parametrize("backup_name,content", [
+    ("missing.sqlite", None),
+    ("empty.sqlite", b""),
+    ("not-archivum.sqlite", "invalid-schema"),
+])
+def test_restore_backup_validates_snapshot_before_touching_target(tmp_path, backup_name, content):
+    target = tmp_path / "brain.sqlite"
+    write_restore_fixture(target, "target survives")
+    before = target.read_bytes()
+    snapshot = tmp_path / backup_name
+    if content == b"":
+        snapshot.write_bytes(content)
+    elif content == "invalid-schema":
+        with sqlite3.connect(snapshot) as database:
+            database.execute("CREATE TABLE unrelated (id TEXT)")
+
+    with pytest.raises(ValueError):
+        backup.restore_backup(snapshot, target)
+
+    assert target.read_bytes() == before
+    with sqlite3.connect(target) as database:
+        assert database.execute("SELECT text FROM sources").fetchone()[0] == "target survives"
+
+
+def test_restore_backup_refuses_to_restore_a_file_over_itself(tmp_path):
+    target = tmp_path / "brain.sqlite"
+    write_restore_fixture(target, "target survives")
+    before = target.read_bytes()
+
+    with pytest.raises(ValueError):
+        backup.restore_backup(target, target)
+
+    assert target.read_bytes() == before
+
+
+def test_restore_backup_moves_current_database_and_sidecars_aside(tmp_path):
+    target = tmp_path / "brain.sqlite"
+    snapshot = tmp_path / "snapshot.sqlite"
+    write_restore_fixture(target, "old target")
+    write_restore_fixture(snapshot, "restored snapshot")
+    sidecar = tmp_path / "brain.sqlite-journal"
+    sidecar.write_bytes(b"sidecar bytes")
+
+    backup.restore_backup(snapshot, target)
+
+    with sqlite3.connect(target) as database:
+        assert database.execute("SELECT text FROM sources").fetchone()[0] == "restored snapshot"
+    assert not sidecar.exists()
+    assert any(path.read_bytes() == b"sidecar bytes" for path in tmp_path.rglob("*") if path.is_file())
+
+
 def test_supersession_requires_newer_event_and_keeps_history(memory):
     old_source = memory.capture("claude", "s/0", "Moved to Seattle")
     memory.apply(old_source, [{"text": "Lives in Seattle", "topic": "owner:residence", "occurred_at": "2025-01-01"}])

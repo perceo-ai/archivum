@@ -1,6 +1,7 @@
 import os
 import sqlite3
 import sys
+import uuid
 from pathlib import Path
 
 
@@ -18,18 +19,59 @@ def _row_counts(database):
     return {table: database.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0] for table in tables}
 
 
+def _validate_snapshot(path):
+    path = Path(path)
+    if not path.is_file() or path.stat().st_size == 0:
+        raise ValueError("Backup snapshot is missing or empty")
+    with sqlite3.connect(_readonly_uri(path), uri=True) as database:
+        integrity = database.execute("PRAGMA integrity_check").fetchone()[0]
+        if integrity != "ok":
+            raise ValueError("Backup snapshot failed integrity check")
+        counts = _row_counts(database)
+    if "sources" not in counts:
+        raise ValueError("Backup snapshot is not an Archivum database")
+    return counts
+
+
+def _copy_file(source, target):
+    descriptor = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    with os.fdopen(descriptor, "wb") as destination, Path(source).open("rb") as source_file:
+        while chunk := source_file.read(1024 * 1024):
+            destination.write(chunk)
+
+
+def _sidecar(path, suffix):
+    return path.with_name(path.name + suffix)
+
+
 def restore_backup(backup, target):
     backup, target = Path(backup), Path(target)
-    for suffix in ("", "-journal", "-wal", "-shm"):
-        target.with_name(target.name + suffix).unlink(missing_ok=True)
-    descriptor = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    os.close(descriptor)
+    if backup.resolve(strict=False) == target.resolve(strict=False):
+        raise ValueError("Backup and target must be different files")
+    expected = _validate_snapshot(backup)
+    staging = target.with_name(f".{target.name}.restore-{uuid.uuid4().hex}")
+    aside = target.with_name(f".{target.name}.replaced-{uuid.uuid4().hex}")
+    moved = []
     try:
-        with backup.open("rb") as source, target.open("wb") as destination:
-            while chunk := source.read(1024 * 1024):
-                destination.write(chunk)
+        _copy_file(backup, staging)
+        with sqlite3.connect(staging) as staged:
+            if _row_counts(staged) != expected:
+                raise ValueError("Restored snapshot row counts did not match backup")
+        aside.mkdir(mode=0o700)
+        for suffix in ("", "-journal", "-wal", "-shm"):
+            current = _sidecar(target, suffix)
+            if current.exists():
+                saved = aside / current.name
+                os.replace(current, saved)
+                moved.append((saved, current))
+        os.replace(staging, target)
+        target.chmod(0o600)
     except Exception:
-        target.unlink(missing_ok=True)
+        if staging.exists():
+            staging.unlink()
+        for saved, original in reversed(moved):
+            if saved.exists():
+                os.replace(saved, original)
         raise
 
 
