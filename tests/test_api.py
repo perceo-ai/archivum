@@ -78,6 +78,43 @@ def test_capture_scope_metadata_comes_from_credential(tmp_path):
     assert memory.sources(scope_id="company") == []
 
 
+def test_enabled_company_capture_requires_registered_repo_policy(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    memory.upsert_user("alice", "Alice", workspace_role="member")
+    project = memory.upsert_project("project-a", "Project A")
+    memory.map_repo("git@github.com:hexera/project-a.git", project["id"])
+    company = memory.issue_client("company", "agent", scope_id="company", user_id="alice")
+    headers = {"Authorization": f"Bearer {company['token']}"}
+    payload = {
+        "agent": "codex",
+        "external_id": "session",
+        "text": "Company-scoped fact",
+        "scope_id": "company",
+        "project_id": project["id"],
+        "repo_id": "https://github.com/hexera/project-a",
+        "session_id": "session",
+        "branch": "main",
+    }
+    app = create_app(memory, lambda text, candidates: [], worker=False, company_capture_enabled=True)
+    with TestClient(app) as client:
+        response = client.post("/v1/sources", headers=headers, json=payload)
+        assert response.status_code == 202
+        mismatched = client.post(
+            "/v1/sources",
+            headers=headers,
+            json={**payload, "external_id": "wrong", "repo_id": "github.com/hexera/other"},
+        )
+        assert mismatched.status_code == 403
+
+    sources = memory.sources(scope_id="company")
+    assert [source["text"] for source in sources] == ["Company-scoped fact"]
+    assert sources[0]["author_id"] == "alice"
+    assert sources[0]["client_id"] == company["id"]
+    assert sources[0]["project_id"] == project["id"]
+    assert sources[0]["repo_id"] == "github.com/hexera/project-a"
+    assert all("other" not in source["text"] for source in sources)
+
+
 def test_company_brief_does_not_reuse_private_entity_summary(tmp_path):
     memory = Memory(tmp_path / "brain.sqlite")
     company_token = memory.issue_client("company agent", "agent", scope_id="company")["token"]
