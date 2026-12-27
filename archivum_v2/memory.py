@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from .claims import claim_subject, claim_topic, may_replace, member_key
 from .entities import entity_key, entity_matches, named_in, normalize_name
 from .migrations import run as run_migrations
 from .redaction import redact
@@ -38,6 +39,10 @@ def is_record(fact):
 
 
 class SourceConflict(ValueError):
+    pass
+
+
+class NotYourClaim(ValueError):
     pass
 
 
@@ -93,22 +98,6 @@ def require_scope(scope_id):
     if scope_id != "company" and not scope_id.startswith("private:"):
         raise ValueError("scope_id must be company or private:<user_id>")
     return scope_id
-
-
-def _first_person_text(text):
-    return bool(re.search(r"\b(i|i'm|i’ve|i've|me|my|mine)\b", text.lower(), flags=re.UNICODE))
-
-
-def author_scoped_topic(topic, content, author_id):
-    topic = normalize_topic(redact(topic)) if isinstance(topic, str) else None
-    if not topic or author_id == DEFAULT_USER:
-        return topic
-    if topic.startswith("owner:"):
-        return normalize_topic(f"person:{author_id}:{topic.removeprefix('owner:')}")
-    match = re.match(r"person:([^:]+):(.+)", topic)
-    if match and match.group(1) != author_id and _first_person_text(content):
-        return normalize_topic(f"person:{author_id}:{match.group(2)}")
-    return topic
 
 
 class Memory:
@@ -387,6 +376,9 @@ class Memory:
         if handle == DEFAULT_USER and state == "disabled":
             raise ValueError("owner cannot be disabled")
         with self.connect() as database:
+            database.execute("BEGIN IMMEDIATE")
+            if any(other != handle and member_key(other) == member_key(handle) for other in self._members(database)):
+                raise ValueError("user handle is too similar to an existing one")
             existing = database.execute("SELECT state FROM users WHERE id = ?", (handle,)).fetchone()
             state = state or (existing["state"] if existing else "active")
             database.execute(
@@ -397,6 +389,10 @@ class Memory:
             )
             row = database.execute("SELECT * FROM users WHERE id = ?", (handle,)).fetchone()
         return dict(row)
+
+    @staticmethod
+    def _members(database):
+        return [row[0] for row in database.execute("SELECT id FROM users")]
 
     def users(self):
         with self.connect() as database:
@@ -686,18 +682,21 @@ class Memory:
                 raise ValueError("source is not in scope")
             if source["status"] == "done":
                 return
+            company, author = source_scope == "company", source["author_id"]
+            members = self._members(database) if company else []
             for fact in facts:
                 content = redact(fact["text"].strip())
-                topic = (
-                    author_scoped_topic(fact.get("topic"), content, source["author_id"])
-                    if source_scope == "company"
-                    else normalize_topic(redact(fact["topic"])) if isinstance(fact.get("topic"), str) else None
-                )
+                named = redact(fact["topic"]) if isinstance(fact.get("topic"), str) else None
+                topic = claim_topic(named, fact.get("subject"), author, members) if company else normalize_topic(named)
                 topic = self._redirect(database, topic, source_scope)
-                topic_where = "AND f.topic IS ?" if source_scope == "company" else ""
-                values = [source_scope, source["project_id"]]
-                if source_scope == "company":
+                topic_where, values = "", [source_scope, source["project_id"]]
+                if company:
+                    topic_where = "AND f.topic IS ?"
                     values.append(topic)
+                    if claim_subject(topic, author, members):
+                        # Another member saying the same personal thing is a separate claim, not evidence.
+                        topic_where += " AND f.author_id = ?"
+                        values.append(author)
                 values.append(content)
                 existing = database.execute(
                     f"SELECT id, occurred_at, topic, kind, status FROM facts f WHERE f.scope_id = ? AND f.project_id IS ? {topic_where} AND f.text = ? COLLATE NOCASE "
@@ -716,6 +715,8 @@ class Memory:
                     "AND NOT EXISTS (SELECT 1 FROM facts child WHERE child.scope_id = f.scope_id AND child.supersedes = f.id)",
                     (source_scope, source["project_id"], predecessor_id),
                 ).fetchone() if predecessor_id else None
+                if predecessor and company and not may_replace(author, predecessor, members):
+                    predecessor = None
                 old_time = event_time(predecessor["occurred_at"]) if predecessor else None
                 # Stored keys may predate normalization, so compare normalized forms.
                 if not predecessor or not topic or topic != normalize_topic(predecessor["topic"]) or not new_time or not old_time or new_time <= old_time:
@@ -1228,6 +1229,8 @@ class Memory:
             ).fetchone()
             if old is None:
                 raise ValueError("fact is missing or already superseded")
+            if scope_id == "company" and not may_replace(author_id, old, self._members(database)):
+                raise NotYourClaim("Cannot correct another member's personal claim")
             source_id = uuid.uuid4().hex
             fact_id = uuid.uuid4().hex
             now = timestamp()

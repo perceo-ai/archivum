@@ -16,7 +16,7 @@ from pydantic import BaseModel, Field
 from .entities import Summarizer
 from .extraction import Extractor, parse_extra_body
 from .knowledge_map import KnowledgeMap, fact_versions, topic_facts
-from .memory import DEFAULT_SCOPE, Memory, SourceConflict, canonical_repo, is_record
+from .memory import DEFAULT_SCOPE, Memory, NotYourClaim, SourceConflict, canonical_repo, is_record
 from .oauth import agent_name, consent_page, create_remote_mcp
 from .records import Records
 from .search import Embedder
@@ -242,15 +242,6 @@ def _format_fact(fact, memory=None):
     detail = ", ".join(attribution) if attribution else f"source {fact['source_id']}"
     label = f"{(fact.get('status') or 'open').capitalize()} problem: " if fact.get("kind") == "problem" else ""
     return f"- {label}{fact['text']} ({detail}, occurred {fact['occurred_at'] or 'unknown'})"
-
-
-def _personal_topic_owner(topic):
-    if not isinstance(topic, str):
-        return None
-    if not topic.startswith("person:"):
-        return None
-    _prefix, subject, _rest = topic.split(":", 2) if topic.count(":") >= 2 else (None, None, None)
-    return subject
 
 
 def brief_text(memory, q="", repo=None, scope_id=DEFAULT_SCOPE, recent="", records=True):
@@ -744,9 +735,6 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
             fact = memory.current_fact(fact_id, scope_id=principal["scope_id"])
             if not fact or (is_record(fact) and "sessions" not in principal["permissions"]):
                 raise HTTPException(status_code=404, detail="Fact not found")
-            personal_owner = _personal_topic_owner(fact.get("topic"))
-            if personal_owner and personal_owner != principal.get("user_id"):
-                raise HTTPException(status_code=403, detail="Cannot correct another member's personal claim")
         try:
             return {"id": memory.correct(
                 fact_id,
@@ -755,6 +743,8 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
                 author_id=principal.get("user_id") or "owner",
                 client_id=principal["id"],
             )}
+        except NotYourClaim as error:
+            raise HTTPException(status_code=403, detail=str(error)) from error
         except ValueError as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
 
