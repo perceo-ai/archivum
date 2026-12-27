@@ -412,6 +412,10 @@ class Memory:
         audiences = permitted_audiences or [scope_id]
         for audience in audiences:
             require_scope(audience)
+        if scope_id.startswith("private:") and scope_id != f"private:{user_id}":
+            raise ValueError("private client scope must match user")
+        if audiences != [scope_id]:
+            raise ValueError("permitted audiences must match the client scope")
         token = "av2_" + secrets.token_urlsafe(32)
         client_id = uuid.uuid4().hex
         with self.connect() as database:
@@ -1022,7 +1026,7 @@ class Memory:
             return len(words & set(re.findall(r"\w+", f"{fact['text']} {fact['topic'] or ''}".lower(), flags=re.UNICODE)))
         return sorted(facts, key=overlap, reverse=True)[:limit]
 
-    def correct(self, fact_id, text, scope_id=DEFAULT_SCOPE):
+    def correct(self, fact_id, text, scope_id=DEFAULT_SCOPE, author_id=DEFAULT_USER, client_id=None):
         if not isinstance(text, str) or not text.strip():
             raise ValueError("text is required")
         scope_id = require_scope(scope_id)
@@ -1039,13 +1043,14 @@ class Memory:
             fact_id = uuid.uuid4().hex
             now = timestamp()
             database.execute(
-                "INSERT INTO sources(id, scope_id, agent, external_id, text, digest, recorded_at, status) VALUES (?, ?, 'owner', ?, ?, ?, ?, 'done')",
-                (source_id, scope_id, source_id, text.strip(), hashlib.sha256(text.encode()).hexdigest(), now),
+                "INSERT INTO sources(id, scope_id, agent, external_id, text, digest, recorded_at, status, author_id, client_id) "
+                "VALUES (?, ?, 'owner', ?, ?, ?, ?, 'done', ?, ?)",
+                (source_id, scope_id, source_id, text.strip(), hashlib.sha256(text.encode()).hexdigest(), now, author_id, client_id),
             )
             database.execute(
                 "INSERT INTO facts(id, scope_id, text, occurred_at, recorded_at, source_id, supersedes, topic, author_id, project_id, kind, status) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (fact_id, scope_id, text.strip(), old["occurred_at"], now, source_id, old["id"], old["topic"], old["author_id"], old["project_id"], old["kind"], old["status"]),
+                (fact_id, scope_id, text.strip(), old["occurred_at"], now, source_id, old["id"], old["topic"], author_id, old["project_id"], old["kind"], old["status"]),
             )
             database.execute("INSERT INTO fact_sources(scope_id, fact_id, source_id) VALUES (?, ?, ?)", (scope_id, fact_id, source_id))
             self._sync_index(database)

@@ -330,7 +330,13 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None)
     @app.post("/v1/facts/{fact_id}/correct", dependencies=[Depends(owner)])
     def correct(fact_id: str, payload: Correction, principal=Depends(owner)):
         try:
-            return {"id": memory.correct(fact_id, payload.text, scope_id=principal["scope_id"])}
+            return {"id": memory.correct(
+                fact_id,
+                payload.text,
+                scope_id=principal["scope_id"],
+                author_id=principal.get("user_id") or "owner",
+                client_id=principal["id"],
+            )}
         except ValueError as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
 
@@ -367,6 +373,7 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None)
                 decision == "approve",
                 client.client_name or client.client_id,
                 scope_id=principal["scope_id"] if decision == "approve" else DEFAULT_SCOPE,
+                user_id=principal.get("user_id") if decision == "approve" else None,
             )
             if not target:
                 raise HTTPException(status_code=404, detail="Authorization request not found or expired")

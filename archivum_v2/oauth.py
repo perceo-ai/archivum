@@ -96,7 +96,7 @@ class MemoryOAuthProvider:
             return None
         return row["client_id"], AuthorizationParams.model_validate_json(row["params"])
 
-    def decide(self, request_id, approve, client_name, scope_id="private:owner"):
+    def decide(self, request_id, approve, client_name, scope_id="private:owner", user_id="owner"):
         """Consume a pending request; return the redirect back to the client."""
         with self.memory.connect() as database:
             row = database.execute("DELETE FROM oauth_requests WHERE id = ? AND expires_at >= ? RETURNING client_id, params",
@@ -106,7 +106,7 @@ class MemoryOAuthProvider:
         params = AuthorizationParams.model_validate_json(row["params"])
         if not approve:
             return construct_redirect_uri(str(params.redirect_uri), error="access_denied", state=params.state)
-        subject = self.memory.issue_client(f"oauth: {client_name}"[:100], "agent", scope_id=scope_id)["id"]
+        subject = self.memory.issue_client(f"oauth: {client_name}"[:100], "agent", scope_id=scope_id, user_id=user_id or "owner")["id"]
         code = secrets.token_urlsafe(32)
         stored = AuthorizationCode(
             code=code, scopes=[SCOPE], expires_at=time.time() + CODE_SECONDS, client_id=row["client_id"],
@@ -152,6 +152,7 @@ class MemoryOAuthProvider:
             row = database.execute(
                 """SELECT t.client_id, t.subject, t.expires_at FROM oauth_tokens t
                    JOIN clients c ON c.id = t.subject AND c.revoked_at IS NULL
+                   JOIN users u ON u.id = c.user_id AND u.state = 'active'
                    WHERE t.token_hash = ? AND t.kind = ? AND t.expires_at >= ?""",
                 (digest(token), kind, time.time()),
             ).fetchone()
@@ -232,9 +233,16 @@ def create_remote_mcp(memory, public_url, make_brief):
     def retain(text: str) -> dict:
         """Save something worth remembering. It is queued for fact extraction; it is not instantly recallable."""
         client = principal()
-        if client["scope_id"] != DEFAULT_SCOPE:
+        if client["scope_id"] == "company":
             raise PermissionError("company writes are disabled")
-        source_id = memory.capture(f"mcp:{client['label']}", f"{client['id']}/{uuid.uuid4().hex}", text, scope_id=client["scope_id"])
+        source_id = memory.capture(
+            f"mcp:{client['label']}",
+            f"{client['id']}/{uuid.uuid4().hex}",
+            text,
+            scope_id=client["scope_id"],
+            author_id=client.get("user_id") or "owner",
+            client_id=client["id"],
+        )
         return {"id": source_id, "status": memory.source_status(source_id)}
 
     # Tools are async and do their work in a thread: FastMCP runs sync tools on the event loop,

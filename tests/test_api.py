@@ -148,6 +148,29 @@ def test_company_owner_cannot_manage_private_clients(tmp_path):
     assert memory.authenticate(private_owner["token"]) is not None
 
 
+def test_corrections_are_attributed_to_the_authenticated_user(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    memory.upsert_user("alice", "Alice", workspace_role="member")
+    memory.upsert_user("bob", "Bob", workspace_role="admin")
+    bob = memory.issue_client("bob company owner", "owner", scope_id="company", user_id="bob")
+    source = memory.capture("manual", "alice-fact", "Alice source", scope_id="company", author_id="alice")
+    memory.apply(source, [{"text": "Company deploy uses rsync", "topic": "project:deploy:tool"}], scope_id="company")
+    fact_id = memory.recall("rsync", scope_id="company")[0]["id"]
+
+    app = create_app(memory, lambda text, candidates: [], worker=False)
+    with TestClient(app) as client:
+        response = client.post(
+            f"/v1/facts/{fact_id}/correct",
+            headers={"Authorization": f"Bearer {bob['token']}"},
+            json={"text": "Company deploy uses uv"},
+        )
+
+    assert response.status_code == 200
+    corrected = memory.recall("uv", scope_id="company")[0]
+    assert corrected["text"] == "Company deploy uses uv"
+    assert corrected["author_id"] == "bob"
+
+
 def test_company_entities_do_not_expose_private_aliases(tmp_path):
     memory = Memory(tmp_path / "brain.sqlite")
     company_token = memory.issue_client("company agent", "agent", scope_id="company")["token"]

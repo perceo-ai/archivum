@@ -129,10 +129,22 @@ def test_owner_topics_are_normalized_to_the_authenticated_author(memory):
 
 def test_disabled_users_cannot_authenticate_clients(memory):
     memory.upsert_user("bob", "Bob", workspace_role="member")
-    client = memory.issue_client("bob laptop", "agent", user_id="bob")
+    client = memory.issue_client("bob laptop", "agent", scope_id="private:bob", user_id="bob")
     assert memory.authenticate(client["token"]) is not None
     memory.upsert_user("bob", "Bob", state="disabled", workspace_role="member")
     assert memory.authenticate(client["token"]) is None
+
+
+def test_private_clients_must_match_their_user_scope(memory):
+    memory.upsert_user("bob", "Bob", workspace_role="member")
+
+    with pytest.raises(ValueError, match="private client scope must match user"):
+        memory.issue_client("bob wrong private", "agent", scope_id="private:owner", user_id="bob")
+    with pytest.raises(ValueError, match="permitted audiences must match"):
+        memory.issue_client("bob broad", "agent", scope_id="private:bob", user_id="bob", permitted_audiences=["private:bob", "company"])
+
+    client = memory.issue_client("bob private", "agent", scope_id="private:bob", user_id="bob")
+    assert memory.authenticate(client["token"])["scope_id"] == "private:bob"
 
 
 def test_private_entity_redirect_does_not_rewrite_company_topics(memory):
