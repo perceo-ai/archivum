@@ -271,6 +271,30 @@ MCP endpoint above, since Instinct can connect to OAuth MCP servers. The OAuth
 flow is covered by automated tests with a simulated client; a real Instinct
 connection has not been run yet.
 
+## Company sharing switch-on checklist
+
+Company capture is off by default. Before enabling it for the team, the owner
+must complete these steps in order:
+
+1. Get explicit team agreement for company fact capture and provider handling.
+   Transcript search and vault export need separate later agreements.
+2. Register the initial members with `POST /v1/company/users`.
+3. Register at least two pilot projects with `POST /v1/company/projects`.
+4. Register each approved checkout with `POST /v1/company/repo-mappings`, using
+   the canonical `host/owner/repo` remote.
+5. Issue company-scoped credentials only for approved agents and keep private
+   credentials private-only.
+6. Confirm `GET /v1/company/capture-pause` returns `false`; set it back to
+   `true` to pause capture without changing hooks.
+7. Set `ARCHIVUM_COMPANY_CAPTURE=1` only on approved company hook sessions, with
+   `ARCHIVUM_SCOPE=company`, `ARCHIVUM_PROJECT_ID`, `ARCHIVUM_REPO_ID` and
+   `ARCHIVUM_CLIENT_ID`.
+8. Set `ARCHIVUM_COMPANY_PROVIDER_APPROVED=1` only after the model-provider
+   handling is approved for company extraction and company query embeddings.
+9. Verify with synthetic text first: company capture stores only company sources,
+   private recall still sees private data, company recall does not, and revoked
+   or wrong-scope clients get no access.
+
 ## Backup and tests
 
 With `ARCHIVUM_DB` set as on the server, create a new, mode-`0600` consistent
