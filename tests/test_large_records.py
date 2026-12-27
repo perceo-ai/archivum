@@ -159,6 +159,88 @@ def test_uploading_stops_when_the_hook_has_no_time_left(session, monkeypatch):
     assert len(session.queued()) == 1
 
 
+# Ordinary records that cannot be read, e.g. one cut off when the disk was full.
+
+UNREADABLE = {"cut off": '{"type": "user", "message": {"role": "user", "content": "cut o', "blank": "", "zeros": "\0" * 50,
+              "long number": '{"n": ' + "9" * 5000 + "}", "list for payload": '{"type": "response_item", "payload": ["message"]}',
+              "deeply nested": "[" * 100_000 + "]" * 100_000}
+
+
+@pytest.mark.parametrize("search", [False, True])
+@pytest.mark.parametrize("record", UNREADABLE.values(), ids=UNREADABLE)
+def test_an_unreadable_record_is_passed(session, record, search):
+    session.spool.mark_searchable("claude", "s", "private:owner", True)
+    session.add(said("before"), record)
+    assert "before" in "".join(session.capture(search=search))
+    assert session.position() == session.path.stat().st_size
+    session.add(said("after"))
+    assert "after" in "".join(session.capture(search=search)) and "cut o" not in "".join(session.queued())
+
+
+def test_a_line_without_its_end_is_still_waited_for(session):
+    session.add(said("before"))
+    with session.path.open("a") as stream:
+        stream.write(json.dumps(said("late"))[:-5])
+    session.capture()
+    with session.path.open("a") as stream:
+        stream.write(json.dumps(said("late"))[-5:] + "\n")
+    assert "late" in "".join(session.capture())
+
+
+def test_passing_a_record_is_noted_without_its_text(session, capsys):
+    session.add(said("before"), UNREADABLE["cut off"], said("after"))
+    session.capture()
+    notes = capsys.readouterr().err
+    assert notes.count("passed 1 unreadable") == 1 and "cut o" not in notes
+    session.add(said("more"))
+    session.capture()
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize("filler", ["", "x" * 1_100_000], ids=["ordinary", "oversized"])
+def test_a_private_key_is_followed_through_an_unreadable_record(session, filler):
+    session.add(said("before"), '{"text": "' + filler + ' -----BEGIN PRIVATE KEY-----\\nsecret', said("secretsecret"),
+                '{"text": "' + filler + 'secret -----END PRIVATE KEY-----', said("after"))
+    text = "".join(session.capture())
+    assert "before" in text and "after" in text and "secret" not in text
+
+
+def test_text_from_a_pause_is_never_sent_later(session, monkeypatch):
+    """A paused Stop cut short, and then an unpaused one without a start hook between."""
+    session.add(said("before"))
+    session.capture()
+    session.add(*(said(f"paused {number}") for number in range(20)))
+    monkeypatch.setattr(hooks, "STEP_SECONDS", 0)
+    session.spool.capture("claude", "s", session.path, enabled=False)  # killed after its first step
+    assert session.position() < session.path.stat().st_size
+    session.add(said("resumed"))
+    text = "".join(session.capture())
+    assert "before" in text and "resumed" in text and "paused" not in text
+
+
+def test_a_tool_error_from_a_pause_never_becomes_searchable(session, monkeypatch):
+    failed = {"type": "user", "timestamp": "2099-01-01T00:00:00Z", "message": {"role": "user", "content": [
+        {"type": "tool_result", "is_error": True, "content": "paused failure"}]}}
+    session.add(said("before"))
+    session.capture()
+    session.add(said("paused"), failed)
+    monkeypatch.setattr(hooks, "STEP_SECONDS", 0)
+    session.spool.capture("claude", "s", session.path, enabled=False)
+    session.add({**said("resumed"), "timestamp": "2099-01-01T00:00:00Z"})
+    session.spool.mark_searchable("claude", "s", "private:owner", True)
+    monkeypatch.setattr(hooks, "STEP_SECONDS", 5)
+    session.capture(search=True)
+    assert [chunk["text"] for row in session.spool.pending() for chunk in row.get("chunks", [])] == ["resumed"]
+
+
+def test_a_paused_stop_reads_to_the_end_however_long_it_takes(session, monkeypatch):
+    session.add(*(said(f"paused {number}") for number in range(20)))
+    monkeypatch.setattr(hooks, "STEP_SECONDS", 0)
+    monkeypatch.setattr(hooks, "CAPTURE_SECONDS", 0)
+    assert session.capture(enabled=False) == []
+    assert session.position() == session.path.stat().st_size
+
+
 # The Stop hook itself.
 
 @pytest.fixture
@@ -182,7 +264,11 @@ def stop(session, monkeypatch, capsys):
 def test_a_position_that_stops_moving_is_shown_at_the_second_stop_and_then_hourly(session, stop, monkeypatch):
     session.add(said("fine"))
     assert stop() == ""
-    session.add("not json", said("unsaved"))
+    session.add(said("unsaved"))
+
+    def refused(*args, **options):
+        raise ValueError("refused")
+    monkeypatch.setattr(hooks.Spool, "capture", refused)
     assert stop() == ""
     assert "not being saved" in stop()
     assert stop() == ""
@@ -209,6 +295,25 @@ def test_watching_the_position_never_stops_capture(session, stop, monkeypatch):
     monkeypatch.setattr(hooks.Spool, "unmoved", locked)
     session.add(said("text"))
     assert stop() == "" and session.position() == session.path.stat().st_size
+
+
+def test_a_transcript_that_got_shorter_is_shown_at_once(session, stop):
+    session.add(said("a long first message " * 20))
+    assert stop() == ""
+    session.path.write_text(json.dumps(said("short")) + "\n")
+    assert "shorter" in stop()
+    assert stop() == ""  # at most hourly
+
+
+@pytest.mark.parametrize("place", ["capture_all", "wait_for_reply"])
+def test_a_crash_is_shown_at_once_and_then_hourly(session, stop, monkeypatch, capsys, place):
+    def crash(*args, **options):
+        raise AttributeError("secret detail")
+    monkeypatch.setattr(hooks, place, crash)
+    session.add(said("text"))
+    shown = stop()
+    assert "AttributeError" in shown and "secret detail" not in shown
+    assert stop() == ""
 
 
 def test_a_moving_or_idle_position_is_not_shown(session, stop):

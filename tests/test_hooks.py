@@ -39,6 +39,7 @@ def test_spool_tracks_appends_and_retry(tmp_path):
 
 
 def test_malformed_transcript_is_not_acknowledged(tmp_path):
+    """Nothing in it can be read yet, so nothing is passed."""
     transcript = tmp_path / "session.jsonl"
     transcript.write_text('{"type": invalid}\n')
     spool = Spool(tmp_path / "spool.sqlite")
