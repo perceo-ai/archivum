@@ -2,6 +2,7 @@
 import json
 import shutil
 import sqlite3
+import threading
 
 import pytest
 
@@ -32,23 +33,13 @@ def test_a_recorded_turn_is_shared_once(company):
 
 def test_a_codex_turn_is_shared(company):
     session = Session(company, agent="codex").open()
-    session.hook("prompt")
-    with session.file.open("a") as stream:
-        now = "2099-01-01T00:00:00Z"
-        stream.write(json.dumps({"type": "turn_context", "timestamp": now, "payload": {"cwd": str(session.cwd)}}) + "\n")
-        stream.write(json.dumps({"type": "response_item", "timestamp": now, "payload": {
-            "type": "message", "role": "user", "content": [{"type": "input_text", "text": "codex work"}]}}) + "\n")
-    session.hook("stop")
-    assert shared(company) == ["user: codex work"]
+    session.turn("codex work", reply="codex answer")
+    assert shared(company) == ["user: codex work", "assistant: codex answer"]
 
 
 def test_the_working_directory_counts_when_records_do_not_name_it(company):
     session = Session(company, agent="codex").open()
-    session.hook("prompt", cwd=company.diary)
-    with session.file.open("a") as stream:
-        stream.write(json.dumps({"type": "response_item", "timestamp": "2099-01-01T00:00:00Z", "payload": {
-            "type": "message", "role": "user", "content": "dear diary"}}) + "\n")
-    session.hook("stop")
+    session.turn("dear diary", cwd=company.diary)
     assert shared(company) == []
 
 
@@ -60,10 +51,43 @@ def test_the_prompt_hook_prints_nothing_into_the_conversation(company):
 
 # Skipped turns: this turn is lost, the session goes on.
 
-def test_a_first_turn_whose_transcript_appears_late_is_skipped(company):
+@pytest.mark.parametrize("agent", ["claude", "codex"])
+def test_the_first_turn_is_never_shared(company, agent):
+    session = Session(company, agent=agent).open()
+    assert shared(company) == []
+    session.turn("work two")
+    assert shared(company) == ["user: work two"]
+
+
+def test_the_first_turn_lasts_until_the_agent_first_stops(company):
     session = Session(company)
     session.start()
-    session.turn("late first turn")
+    session.hook("prompt")
+    session.write("opening question")
+    session.hook("prompt")  # typed while the first turn was still running, or after interrupting it
+    session.write("follow-up")
+    session.write("answer to both", role="assistant")
+    session.hook("stop")
+    session.turn("work two")
+    assert shared(company) == ["user: work two"]
+
+
+def test_a_reply_written_just_after_stop_is_waited_for(company):
+    session = Session(company).open()
+    session.hook("prompt")
+    session.write("work one")
+    late = threading.Timer(0.8, session.write, ["done one"], {"role": "assistant"})
+    late.start()
+    session.hook("stop", last_assistant_message="done one")
+    late.join()
+    assert shared(company) == ["user: work one", "assistant: done one"]
+
+
+def test_a_turn_whose_reply_never_appears_is_skipped(company):
+    session = Session(company).open()
+    session.hook("prompt")
+    session.write("work one")
+    session.hook("stop", last_assistant_message="done one")
     session.turn("work two")
     assert shared(company) == ["user: work two"]
 
@@ -140,6 +164,78 @@ def test_a_compaction_summary_is_never_shared(company):
     session.write("done", role="assistant")
     session.hook("stop")
     assert shared(company) == ["user: work one", "assistant: done"]
+
+
+# Text the agent itself adds as a "user" message.
+
+@pytest.mark.parametrize("fields", [
+    {"isMeta": True, "origin": None, "promptSource": None},
+    {"origin": {"kind": "task-notification"}, "promptSource": "system"},
+], ids=["skill or notice", "background task"])
+def test_text_claude_adds_is_not_shared(company, fields):
+    session = Session(company).open()
+    session.hook("prompt")
+    session.write("work one")
+    session.write("added by the agent", **fields)
+    session.hook("stop")
+    assert shared(company) == ["user: work one"]
+
+
+@pytest.mark.parametrize("kind", ["agents_md.instructions", "environments.environment_context"])
+def test_text_codex_adds_is_not_shared(company, kind):
+    session = Session(company, agent="codex").open()
+    session.hook("prompt")
+    session.write("work one")
+    session.write("added by the agent", kind=kind)  # as after a compaction in the middle of a turn
+    session.hook("stop")
+    assert shared(company) == ["user: work one"]
+
+
+@pytest.mark.parametrize("agent, labels", [("claude", None), ("codex", None), ("codex", ["user.text"])],
+                         ids=["claude", "codex", "codex with a label missing"])
+def test_a_message_that_does_not_say_who_wrote_it_skips_its_turn(company, agent, labels):
+    session = Session(company, agent=agent).open()
+    session.hook("prompt")
+    if agent == "claude":
+        session.write("by whom?", origin=None, promptSource=None)
+    else:
+        session.append({"type": "response_item", "payload": {
+            "type": "message", "role": "user", "content": [{"type": "input_text", "text": text} for text in ("typed", "by whom?")],
+            "internal_chat_message_metadata_passthrough": {"content_item_kinds": labels} if labels else None}})
+    session.hook("stop")
+    session.turn("work two")
+    assert shared(company) == ["user: work two"]
+
+
+def test_a_message_from_another_agent_ends_sharing(company):
+    session = Session(company).open()
+    session.hook("prompt")
+    session.write("work one")
+    session.write("from a private session", isMeta=True, origin={"kind": "peer"}, promptSource="system")
+    session.hook("stop")
+    session.turn("as the other agent said")
+    assert shared(company) == []
+
+
+def test_a_message_another_agent_sends_during_a_turn_ends_sharing(company):
+    session = Session(company).open()
+    session.hook("prompt")
+    session.write("work one")
+    session.append({"type": "attachment", "sessionId": session.name, "cwd": str(session.cwd), "attachment": {
+        "type": "queued_command", "prompt": "from a private session", "isMeta": True, "origin": {"kind": "peer"}}})
+    session.write("the other agent said", role="assistant")
+    session.hook("stop")
+    session.turn("work two")
+    assert shared(company) == []
+
+
+def test_leaving_with_a_command_does_not_end_a_resumed_session(company):
+    session = Session(company).open()
+    for text in ("<command-name>/exit</command-name>", "<local-command-stdout>Bye</local-command-stdout>"):
+        session.write(text, origin=None, promptSource=None)
+    session.start(source="resume")
+    session.turn("work two")
+    assert shared(company) == ["user: work two"]
 
 
 def test_a_record_still_being_written_at_turn_start_skips_the_turn(company):

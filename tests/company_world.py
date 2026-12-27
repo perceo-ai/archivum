@@ -103,21 +103,32 @@ class Session:
         return subprocess.run([sys.executable, "-m", "archivum_v2.hooks", operation, self.agent], input=json.dumps(body), text=True,
                               capture_output=True, check=True, cwd=ROOT, env={**base, **self.env, **(env or {})})
 
-    def write(self, text, role="user", cwd=None, at=None, **fields):
-        """Append one transcript record the way Claude Code writes it."""
+    def append(self, record, at=None):
         when = (at or datetime.now(timezone.utc)).isoformat().replace("+00:00", "Z")
-        record = {"type": role, "message": {"role": role, "content": text}, "timestamp": when,
-                  "sessionId": self.name, "cwd": str(cwd or self.cwd), **fields}
         with self.file.open("a") as stream:
-            stream.write(json.dumps(record) + "\n")
+            stream.write(json.dumps({"timestamp": when, **record}) + "\n")
+
+    def write(self, text, role="user", cwd=None, at=None, **fields):
+        """Append one message the way the installed agents were seen to write it (Claude Code 2.1.358, Codex 0.155.1)."""
+        if self.agent == "codex":
+            kind = {"content_item_kinds": [fields.get("kind", "user.text")]} if role == "user" else {}
+            return self.append({"type": "response_item", "payload": {
+                "type": "message", "role": role, "content": [{"type": "input_text" if role == "user" else "output_text", "text": text}],
+                "internal_chat_message_metadata_passthrough": {"turn_id": "t", **kind}}}, at)
+        author = {"origin": {"kind": "human"}, "promptSource": "typed"} if role == "user" else {}
+        self.append({"type": role, "message": {"role": role, "content": text}, "sessionId": self.name, "cwd": str(cwd or self.cwd),
+                     **author, **fields}, at)
 
     def start(self, source="startup", **options):
         return self.hook("start", source=source, **options)
 
     def open(self):
-        """A new session whose transcript already exists, still without conversation."""
-        self.file.write_text(json.dumps({"type": "summary", "sessionId": self.name}) + "\n")
+        """A new session after its opening turn, which is never shared."""
+        if self.agent == "codex":  # its transcript exists before the hook runs, instructions included
+            self.append({"type": "session_meta", "payload": {"cwd": str(self.cwd)}})
+            self.write("my personal instructions", kind="agents_md.instructions")
         self.start()
+        self.turn("opening question", reply="opening answer")
         return self
 
     def turn(self, text, reply=None, cwd=None, env=None):
@@ -125,7 +136,7 @@ class Session:
         self.write(text, cwd=cwd)
         if reply:
             self.write(reply, role="assistant", cwd=cwd)
-        return self.hook("stop", cwd=cwd, env=env)
+        return self.hook("stop", cwd=cwd, env=env, last_assistant_message=reply)
 
 
 def long_ago():
