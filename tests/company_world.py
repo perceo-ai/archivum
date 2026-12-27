@@ -15,6 +15,7 @@ import uvicorn
 
 from archivum_v2.api import create_app
 from archivum_v2.memory import Memory
+from archivum_v2.transcripts import Transcripts
 
 ROOT = Path(__file__).parents[1]
 
@@ -53,9 +54,11 @@ class Company:
     def __init__(self, path, url=None):
         self.path, self.url = path, url
         self.memory = Memory(path / "brain.sqlite")
+        self.transcripts = Transcripts(self.memory, ("company",))
         self.owner = self.memory.issue_client("owner", "owner")
         for user in ("alice", "bob"):
             self.memory.upsert_user(user, user.title())
+            self.transcripts.consent(user)
         self.projects, self.repos = {}, {}
         for name in ("a", "b"):
             self.projects[name] = self.memory.upsert_project(f"project-{name}", f"Project {name.upper()}")["id"]
@@ -65,7 +68,7 @@ class Company:
         self.clients = {user: self.memory.issue_client(user, "agent", scope_id="company", user_id=user) for user in ("alice", "bob")}
 
     def app(self, extractor=lambda text, candidates: [], **options):
-        return create_app(self.memory, extractor, worker=False, **{"company_capture_enabled": True, **options})
+        return create_app(self.memory, extractor, worker=False, **{"company_capture_enabled": True, "transcripts": self.transcripts, **options})
 
     def admin(self, path, body):
         response = httpx.post(self.url + path, json=body, headers={"Authorization": f"Bearer {self.owner['token']}"})
@@ -78,6 +81,13 @@ class Company:
     def stored(self):
         """Company source texts, oldest first."""
         return [source["text"] for source in reversed(self.memory.sources(scope_id="company"))]
+
+    def searchable(self):
+        """Every company message that session search holds: author, role and text."""
+        with self.memory.connect() as database:
+            return [tuple(row) for row in database.execute(
+                "SELECT t.author_id, k.role, k.text FROM source_chunks k JOIN transcript_sources t ON t.source_id = k.source_id "
+                "WHERE k.scope_id = 'company' ORDER BY k.id")]
 
 
 class Session:

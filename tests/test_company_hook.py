@@ -25,6 +25,15 @@ def shared(company):
     return [line.split("] ", 1)[-1] for text in company.stored() for line in text.split("\n\n")]
 
 
+def failed_tool(session, text):
+    """A failed tool call, as each agent records it."""
+    if session.agent == "codex":
+        session.append({"type": "response_item", "payload": {"type": "function_call_output", "call_id": "c", "output": f"Exit code: 1\nOutput:\n{text}"}})
+    else:
+        session.append({"type": "user", "sessionId": session.name, "cwd": str(session.cwd), "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "t", "is_error": True, "content": text}]}})
+
+
 def test_a_recorded_turn_is_shared_once(company):
     session = Session(company).open()
     session.turn("work one", reply="done one")
@@ -37,6 +46,38 @@ def test_a_codex_turn_is_shared(company):
     session = Session(company, agent="codex").open()
     session.turn("codex work", reply="codex answer")
     assert shared(company) == ["user: codex work", "assistant: codex answer"]
+
+
+@pytest.mark.parametrize("agent", ["claude", "codex"])
+def test_only_the_shared_messages_become_searchable(company, agent):
+    search = {"ARCHIVUM_SESSION_SEARCH": "1"}
+    session = Session(company, agent=agent)
+    session.env.update(search)
+    session.open()
+    session.hook("prompt")
+    session.write("fix the lock, password: hunter2")
+    failed_tool(session, "dear diary: database is locked")
+    session.write("a timeout fixes it", role="assistant")
+    session.hook("stop", last_assistant_message="a timeout fixes it")
+    assert company.searchable() == [("alice", "user", "fix the lock, password: [REDACTED]"), ("alice", "assistant", "a timeout fixes it")]
+
+
+def test_sessions_are_searchable_only_where_the_machine_turned_search_on(company):
+    Session(company).open().turn("work two", reply="done two")
+    assert shared(company) == ["user: work two", "assistant: done two"] and company.searchable() == []
+
+
+def test_a_turn_cut_by_a_private_key_is_shared_but_not_searchable(company):
+    session = Session(company)
+    session.env["ARCHIVUM_SESSION_SEARCH"] = "1"
+    session.open()
+    session.hook("prompt")
+    session.write("-----BEGIN PRIVATE KEY-----\nabc")
+    session.write("def\n-----END PRIVATE KEY-----\nwork two", role="assistant")
+    session.hook("stop")
+    [text] = company.stored()
+    assert "work two" in text and "abc" not in text and "def" not in text
+    assert company.searchable() == []
 
 
 def test_the_working_directory_counts_when_records_do_not_name_it(company):

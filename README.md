@@ -253,6 +253,8 @@ a paused turn (`ARCHIVUM_OFF=1`) or copied from another session is left out. If 
 pause ends without a new session start, later text is not searchable until the next
 start hook, such as a resume; ordinary memory capture is not affected. If a transcript
 file is replaced by a rewritten copy, only messages that are not stored yet are added.
+Company sessions are stricter: only the messages of a shared turn become searchable, never tool
+errors or the branch, and the server refuses search text that differs from the turn's text.
 
 An agent's token needs the owner's approval to read any of this (below). The local
 MCP server and the start hook use such a token, so approve the ones that should see

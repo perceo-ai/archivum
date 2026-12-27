@@ -2,16 +2,16 @@
 error, while private, paused, legacy and not-agreed text, and tool output, never reaches hits, counts,
 excerpts or recent work.
 
-The owner's private session goes through the real hook process and Alice's company turn over HTTP, both
-to a live server, whose company capture is switched on for this test only.
+Alice's company session and the owner's private one both go through the real hook process and over
+HTTP to a live server, whose company capture is switched on for this test only.
 """
 import asyncio
 import json
 import re
 import subprocess
 from datetime import datetime, timezone
+from types import SimpleNamespace
 
-import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -21,6 +21,7 @@ from archivum_v2.memory import Memory
 from archivum_v2.records import Records
 from archivum_v2.transcripts import Transcripts
 
+from company_world import Session
 from test_oauth import PUBLIC, approve, call, payload, register
 from test_session_capture import Rig, say, tool_result
 
@@ -28,19 +29,12 @@ COMPANY = "company"
 SECRET = "sk-ant-" + "q1w2e3r4" * 4
 
 
-def share(rig, client, session, messages, refused=False):
-    """One company turn, sent as a current hook sends it: with tickets, and search text that repeats the turn."""
-    def post(path, **body):
-        body = {"agent": "claude", "session_id": session, "repo_id": "github.com/hexera/queue", **body}
-        return httpx.post(rig.url + path, json=body, headers={"Authorization": f"Bearer {client['token']}"})
-
-    at = datetime.now(timezone.utc).isoformat()
-    chunks = [{"role": role, "at": at, "text": text} for role, text in messages]
-    opened = post("/v1/company/sessions").json()["session"]
-    turn = post("/v1/company/turns", session=opened).json()["turn"]
-    sent = post("/v1/sources", external_id="turn", turn=turn, chunks=chunks,
-                text="\n\n".join(f"[{at}] {role}: {text}" for role, text in messages if role != "error"))
-    assert sent.status_code == (422 if refused else 202), sent.text
+def session(rig, client, name):
+    """An agent session of Alice's, on a machine with company sharing and session search on."""
+    company = SimpleNamespace(path=rig.root, url=rig.url, repos={"queue": rig.checkout}, clients={"alice": client})
+    opened = Session(company, name=name, project="queue")
+    opened.env.update(ARCHIVUM_REPO_ID="github.com/hexera/queue", ARCHIVUM_SESSION_SEARCH="1")
+    return opened
 
 
 def scenario(root, forbidden):
@@ -73,14 +67,29 @@ def scenario(root, forbidden):
             direct("carol-never-agreed", "carol", project_id=queue["id"])
         on.consent("alice")
         on.consent("bob")
-        turn = [("user", f"Fix the stuck queue worker, key {SECRET}"), ("assistant", "OperationalError: a busy timeout fixes the locked database")]
-        share(rig, alice, "a1", turn)
+        off = {"ARCHIVUM_OFF": "1"}
         if forbidden:
-            share(rig, alice, "a2", [*turn, ("error", f"{canary} tool error")], refused=True)
+            paused = session(rig, alice, "a0")
+            paused.start(env=off)
+            paused.turn(f"{canary} paused", reply=f"{canary} paused answer", env=off)
+            paused.turn(f"{canary} after a paused start", reply=f"{canary} answer")
+        shared = session(rig, alice, "a1")
+        shared.start()
+        shared.turn(f"{canary} opening question" if forbidden else "opening question", reply="opening answer")  # never shared
+        shared.hook("prompt")
+        shared.write(f"Fix the stuck queue worker, key {SECRET}")
+        tool_result(shared.file, f"{canary} tool error {SECRET}")
+        tool_result(shared.file, f"{canary} successful output", is_error=False)
+        answer = "OperationalError: a busy timeout fixes the locked database"
+        shared.write(answer, role="assistant")
+        shared.hook("stop", last_assistant_message=answer)
+        if forbidden:
+            shared.turn(f"{canary} paused later", reply=f"{canary} answer", env=off)
+            shared.turn(f"{canary} after the pause", reply=f"{canary} answer")
         with memory.connect() as database:
             uploaded = [tuple(row) for row in database.execute(
-                "SELECT scope_id, author_id, client_id, project_id, repo_id FROM sources WHERE session_id = 'a1'")]
-        assert uploaded and set(uploaded) == {(COMPANY, "alice", alice["id"], queue["id"], "github.com/hexera/queue")}
+                "SELECT scope_id, author_id, client_id, project_id, repo_id FROM sources WHERE session_id LIKE 'a_'")]
+        assert uploaded == [(COMPANY, "alice", alice["id"], queue["id"], "github.com/hexera/queue")]
         problem = records.add_problem("Queue worker sees database locked errors under load", project="queue", scope_id=COMPANY, author_id="alice")
         records.add_fix("Set a busy timeout on every connection", problem_id=problem["id"], confirmed=True, scope_id=COMPANY, author_id="alice")
         records.add_problem("Billing worker sees database locked errors under load", project="billing", scope_id=COMPANY, author_id="bob")

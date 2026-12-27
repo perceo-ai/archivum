@@ -14,6 +14,7 @@ Two outcomes other than uploading:
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import time
 from datetime import datetime
@@ -131,6 +132,14 @@ def message_text(record):
     return extract_line(json.dumps({**record, "timestamp": None}), redact_content=False).partition(": ")[2]
 
 
+def search_chunk(record, text):
+    """One shared message as session search stores it, or None when redaction cut its beginning."""
+    prefix = re.match(r"\[([^\]\n]*)\] (user|assistant): ", text)
+    if not prefix or prefix[1] != record["timestamp"]:
+        return None
+    return {"role": prefix[2], "at": prefix[1], "text": text[prefix.end():]}
+
+
 def words(text):
     return " ".join((text or "").split())
 
@@ -139,7 +148,7 @@ class Transcript:
     """What was appended after a recorded position, once the text before it is proven unchanged."""
 
     def __init__(self, path, state, session_id, in_repo):
-        self.texts, self.readable, self.oldest, self.reply = [], True, None, ""
+        self.texts, self.chunks, self.readable, self.oldest, self.reply = [], [], True, None, ""
         self.typed = 0  # messages from the person
         self.key_open = state["key_open"]
         digest = hashlib.sha256()
@@ -207,6 +216,7 @@ class Transcript:
         text, self.key_open = redact_fragment(text, self.key_open)
         if text:
             self.texts.append(text)
+            self.chunks.append(search_chunk(record, text))
 
 
 class CompanyHook:
@@ -217,6 +227,7 @@ class CompanyHook:
         self.repo = canonical_repo(env.get("ARCHIVUM_REPO_ID"))
         self.paused = env.get("ARCHIVUM_OFF") == "1"
         self.capturing = env.get("ARCHIVUM_COMPANY_CAPTURE") == "1"
+        self.search = env.get("ARCHIVUM_SESSION_SEARCH") == "1"
         self.settings = hashlib.sha256(json.dumps([self.url, self.token, self.repo]).encode()).hexdigest()
         self.store, self.key = Store(spool_path), session_key(agent, event)
         self._repos = {}
@@ -332,7 +343,9 @@ class CompanyHook:
             return
         text = "\n\n".join(found.texts)
         if len(text) <= MAX_TEXT:
-            self.request("/v1/sources", {**self.identity(), "external_id": "turn", "scope_id": "company", "turn": turn["ticket"], "text": text}, timeout=5)
+            # The server takes search text only when it repeats the turn's text exactly.
+            search = {"chunks": found.chunks} if self.search and all(found.chunks) else {}
+            self.request("/v1/sources", {**self.identity(), "external_id": "turn", "scope_id": "company", "turn": turn["ticket"], "text": text, **search}, timeout=5)
 
     def identity(self):
         return {"agent": self.agent, "session_id": self.event["session_id"], "repo_id": self.repo}
