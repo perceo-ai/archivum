@@ -13,7 +13,7 @@ from pydantic import BaseModel, Field
 
 from .entities import Summarizer
 from .extraction import Extractor, parse_extra_body
-from .memory import DEFAULT_SCOPE, Memory, SourceConflict
+from .memory import DEFAULT_SCOPE, Memory, SourceConflict, canonical_repo
 from .oauth import consent_page, create_remote_mcp
 from .search import Embedder
 
@@ -218,7 +218,7 @@ def brief_text(memory, q="", repo=None, scope_id=DEFAULT_SCOPE):
     return clip(text, BRIEF_CHARS)
 
 
-def create_app(memory, extractor, worker=True, public_url=None, summarizer=None):
+def create_app(memory, extractor, worker=True, public_url=None, summarizer=None, company_capture_enabled=False):
     """`public_url` (the address remote agents use) enables the OAuth MCP endpoint at /mcp."""
     remote, provider = create_remote_mcp(memory, public_url, lambda q, repo="", scope_id=DEFAULT_SCOPE: brief_text(memory, q, repo or None, scope_id=scope_id)) if public_url else (None, None)
     remote_app = remote.streamable_http_app() if remote else None
@@ -261,6 +261,18 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None)
             raise HTTPException(status_code=403, detail="Owner access required")
         return principal
 
+    def company_capture_repo(payload):
+        if not company_capture_enabled:
+            raise HTTPException(status_code=403, detail="Company capture is disabled")
+        if payload.scope_id and payload.scope_id != "company":
+            raise HTTPException(status_code=403, detail="Capture scope does not match credential")
+        if not payload.project_id or not payload.repo_id:
+            raise HTTPException(status_code=403, detail="Company capture requires project and repo policy")
+        mapping = memory.repo_mapping(payload.repo_id)
+        if not mapping or mapping["project_id"] != payload.project_id:
+            raise HTTPException(status_code=403, detail="Company capture repo is not registered for this project")
+        return canonical_repo(payload.repo_id)
+
     @app.post("/v1/clients", status_code=201, dependencies=[Depends(owner)])
     def issue_client(payload: ClientRequest, principal=Depends(owner)):
         if principal["scope_id"] != DEFAULT_SCOPE:
@@ -282,8 +294,11 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None)
 
     @app.post("/v1/sources", status_code=202)
     def capture(payload: Capture, principal=Depends(authenticate)):
-        if principal["scope_id"] != DEFAULT_SCOPE:
-            raise HTTPException(status_code=403, detail="Company writes are disabled")
+        repo_id = payload.repo_id
+        if principal["scope_id"] == "company":
+            repo_id = company_capture_repo(payload)
+        elif principal["scope_id"] != DEFAULT_SCOPE:
+            raise HTTPException(status_code=403, detail="Capture is not enabled for this scope")
         try:
             if payload.scope_id and payload.scope_id != principal["scope_id"]:
                 raise HTTPException(status_code=403, detail="Capture scope does not match credential")
@@ -295,7 +310,7 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None)
                 author_id=principal.get("user_id") or "owner",
                 client_id=payload.client_id or principal["id"],
                 project_id=payload.project_id,
-                repo_id=payload.repo_id,
+                repo_id=repo_id,
                 branch=payload.branch,
                 session_id=payload.session_id,
                 kind=payload.kind,
@@ -458,4 +473,10 @@ def create_default_app():
         memory.attach_embedder(Embedder(os.environ.get("ARCHIVUM_LLM_BASE_URL", ""), os.environ.get("ARCHIVUM_LLM_API_KEY", ""),
                                         os.environ["ARCHIVUM_EMBED_MODEL"]))
     summarizer = Summarizer(extractor.url.removesuffix("/chat/completions"), extractor.api_key, extractor.model, extractor.extra_body)
-    return create_app(memory, extractor, public_url=os.environ.get("ARCHIVUM_PUBLIC_URL") or None, summarizer=summarizer)
+    return create_app(
+        memory,
+        extractor,
+        public_url=os.environ.get("ARCHIVUM_PUBLIC_URL") or None,
+        summarizer=summarizer,
+        company_capture_enabled=os.environ.get("ARCHIVUM_COMPANY_CAPTURE") == "1",
+    )
