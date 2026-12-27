@@ -9,13 +9,14 @@ from pathlib import Path
 from typing import Annotated
 
 import httpx
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field
 
 from .entities import Summarizer
 from .extraction import Extractor, parse_extra_body
+from .knowledge_map import KnowledgeMap, fact_versions, topic_facts
 from .memory import DEFAULT_SCOPE, Memory, SourceConflict, canonical_repo, is_record
 from .oauth import agent_name, consent_page, create_remote_mcp
 from .records import Records
@@ -357,9 +358,11 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
     def owner_page():
         return html_page((Path(__file__).parent / "owner.html").read_text())
 
-    @app.get("/assets/passkey.js")
-    def passkey_script():
-        return Response((Path(__file__).parent / "passkey.js").read_text(), media_type="text/javascript", headers={"Cache-Control": "no-cache"})
+    @app.get("/assets/{name}")
+    def script(name: str):
+        if name not in ("passkey.js", "map.js"):
+            raise HTTPException(status_code=404, detail="Not found")
+        return Response((Path(__file__).parent / name).read_text(), media_type="text/javascript", headers={"Cache-Control": "no-cache"})
 
     def authenticate(request: Request, authorization: Annotated[str | None, Header()] = None):
         if authorization:
@@ -656,6 +659,28 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
     @app.get("/v1/history", dependencies=[Depends(owner)])
     def history(principal=Depends(owner)):
         return memory.history(scope_id=principal["scope_id"])
+
+    @app.get("/v1/facts/{fact_id}/versions", dependencies=[Depends(private_owner)])
+    def versions(fact_id: str):
+        found = fact_versions(memory, fact_id)
+        if not found:
+            raise HTTPException(status_code=404, detail="Fact not found")
+        return found
+
+    brain_map = KnowledgeMap(memory)
+    Period = Annotated[str | None, Query(pattern="^(7|30|90)$")]
+
+    @app.get("/v1/map", dependencies=[Depends(private_owner)])
+    def map_of(days: Period = None):
+        return Response(brain_map.map(days and int(days)), media_type="application/json")
+
+    @app.get("/v1/map/link", dependencies=[Depends(private_owner)])
+    def map_link(a: str, b: str, days: Period = None):
+        return brain_map.link(a, b, days and int(days))
+
+    @app.get("/v1/map/topic", dependencies=[Depends(private_owner)])
+    def map_topic(name: str):
+        return topic_facts(memory, name)
 
     @app.post("/v1/facts/{fact_id}/correct", dependencies=[Depends(authenticate)])
     def correct(fact_id: str, payload: Correction, principal=Depends(authenticate)):

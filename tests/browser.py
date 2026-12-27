@@ -62,7 +62,7 @@ class Device:
 
     def __init__(self, browser, size="phone", **options):
         self.context = browser.new_context(**{**SIZES[size], **options})
-        self.context.set_default_timeout(8000)
+        self.context.set_default_timeout(5000)
         self.page = self.context.new_page()
         self.errors, self.urls = [], []
         self.page.on("pageerror", lambda error: self.errors.append(str(error)))
@@ -86,6 +86,14 @@ class Device:
         if folder:
             self.page.wait_for_timeout(350)
             self.page.screenshot(path=str(Path(folder) / f"{name}.png"))
+
+
+def wait_until(page, expression, argument=None, seconds=5):
+    """page.wait_for_function would need eval inside the page, which its security policy forbids."""
+    deadline = time.monotonic() + seconds
+    while not page.evaluate(expression, argument):
+        assert time.monotonic() < deadline, f"never true: {expression}"
+        page.wait_for_timeout(30)
 
 
 def new_memory(path):
