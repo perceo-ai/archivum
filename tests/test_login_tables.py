@@ -17,9 +17,9 @@ from archivum_v2.memory import Memory
 
 from test_web_login import Site, add_passkey, new_link, sign_in
 
-# The unmerged code that takes the next versions. Once a version is on main, any newer commit of it will do.
+# Code from other branches at this schema version or later (older code refuses a newer database).
+# Once a version is on main, any newer commit of it will do.
 OTHER_VERSIONS = {
-    5: "6a682c167fdd9d536674d6ca9ed520a42d8bcf85",  # session search, #98
     6: "f08121ef3d525a7c355c867c4d4bbf98af27e541",  # vault pages, #95
 }
 TABLES = ("web_passkeys", "web_sessions", "web_links")

@@ -4,6 +4,7 @@ import json
 import sqlite3
 import subprocess
 import sys
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -107,6 +108,42 @@ def test_page_text_is_redacted_before_storage(memory, company):
         assert not [line for line in database.iterdump() if secret in line]
 
 
+def test_ordinary_code_is_kept_and_altered_pages_are_named(memory, company):
+    code = "# Retry\n\n```py\nmax_retries = 5\n```"
+    result = sync(memory, company, [page("patterns/retry.md", code), page("problems/leak.md", "# Leak\n\npassword: Tr0ub4dor")])
+    assert "max_retries = 5" in found(memory, "retry")[0]["text"]
+    assert result["altered"] == ["problems/leak.md"]
+
+
+def test_a_credential_in_a_file_name_is_refused_without_repeating_it(memory, company):
+    secret = "ghp_" + "a1" * 18
+    with pytest.raises(ValueError) as refused:
+        sync(memory, company, [page(f"problems/{secret}.md", "# Leak")])
+    assert secret not in str(refused.value)
+
+
+@pytest.mark.parametrize("line, name", [
+    ("# Queue retry", "Queue retry"), ("#\tQueue  retry \t", "Queue  retry"), ("## Queue retry ##", "Queue retry"), ("# C#", "C#"), ("# a # b #", "a # b"),
+])
+def test_heading_names(line, name):
+    assert vault.sections(line)[0]["heading"] == name
+
+
+@pytest.mark.parametrize("text", ["# a" + " " * 190_000 + "b", "# a" + " #" * 95_000 + "b", "#" + " " * 190_000, "# " + "#" * 190_000 + "b"])
+def test_a_hostile_heading_is_split_quickly(text):
+    started = time.perf_counter()
+    vault.parse_page("patterns/a.md", text)
+    assert time.perf_counter() - started < 1
+
+
+@pytest.mark.parametrize("text", ["[[" + "a" * 190_000, "[[a|" * 47_000, "[[" * 95_000, "".join(f"[[p{n}]]" for n in range(20_000))])
+def test_hostile_links_are_resolved_quickly(memory, company, text):
+    sync(memory, company, [page("patterns/links.md", f"# Links\n\nzebra {text}"), *(page(f"patterns/p{n}.md", "# P") for n in range(300))])
+    started = time.perf_counter()
+    assert found(memory, "zebra")
+    assert time.perf_counter() - started < 1
+
+
 def test_pages_are_never_queued_for_extraction(memory, company):
     sync(memory, company, [page("patterns/queue-retry.md", PATTERN)])
     assert memory.pending() == []
@@ -156,6 +193,15 @@ def test_a_tombstone_removes_text_but_remembers_the_path(memory, company):
     assert row["deleted_at"] and row["revision"] == "r2" and row["source_id"] is None
     sync(memory, company, [page("patterns/queue-retry.md", PATTERN, "r3")], revision="r3", base="r2")
     assert found(memory, "jitter")[0]["revision"] == "r3"
+
+
+def test_deleted_text_does_not_stay_in_the_database_file(memory, company):
+    text = PATTERN + "\n" + " ".join(f"marmalade{n}" for n in range(3000))
+    sync(memory, company, [page("patterns/queue-retry.md", text), page("patterns/other.md", "# Other")])
+    assert b"marmalade2999" in memory.path.read_bytes()
+    sync(memory, company, deletes=["patterns/queue-retry.md"], revision="r2", base="r1")
+    left = b"".join(file.read_bytes() for file in memory.path.parent.iterdir())
+    assert b"marmalade" not in left and b"idempotent" not in left
 
 
 def test_deleting_a_page_source_removes_it_from_the_index(memory, private):
@@ -209,6 +255,20 @@ def test_a_generated_file_copied_elsewhere_is_refused(memory, company):
 def test_a_namespace_belongs_to_one_audience_for_ever(memory, company):
     with pytest.raises(ValueError):
         vault.issue_sync_client(memory, "hexera-brain", "private:owner", "owner")
+
+
+@pytest.mark.parametrize("scope_id, user", [("company", "nobody"), ("private:owner", "alice"), ("team", "alice")])
+def test_a_refused_credential_does_not_bind_the_vault_name(memory, scope_id, user):
+    with pytest.raises(ValueError):
+        vault.issue_sync_client(memory, "hexera-brain", scope_id, user)
+    assert principal(memory, "company", "hexera-brain", "alice")["namespace"] == "hexera-brain"
+
+
+def test_a_refused_name_leaves_no_working_credential(memory, company):
+    for name in ("hexera-brain", "Not A Name"):
+        with pytest.raises(ValueError):
+            vault.issue_sync_client(memory, name, "private:owner", "owner")
+    assert [client for client in memory.clients("private:owner") if not client["revoked_at"]] == []
 
 
 def test_a_credential_only_reaches_its_own_namespace(memory, company):
@@ -265,6 +325,22 @@ def test_company_pages_are_found_across_projects_and_narrowed_by_one(memory, com
     sync(memory, company, [page("projects/billing.md", "# Billing\n\nshared queue words"), page("projects/search/notes.md", "# Search\n\nshared queue words")])
     assert {hit["project"] for hit in found(memory, "shared queue")} == {"billing", "search"}
     assert {hit["project"] for hit in found(memory, "shared queue", project="search")} == {"search"}
+
+
+@pytest.mark.parametrize("path, frontmatter", [
+    ("projects/My App.md", ""), ("projects/My App/notes.md", ""), ("decisions/a.md", "project: My App"), ("decisions/a.md", "project: my-app"),
+    ("decisions/a.md", 'project: "[[projects/My App]]"'), ("decisions/a.md", "project: [[My App|the app]]"), ("decisions/a.md", "project: my_app # note"),
+])
+def test_a_project_name_matches_however_it_is_written(memory, company, path, frontmatter):
+    sync(memory, company, [page(path, f"---\n{frontmatter}\n---\n# Notes\n\nzebra")])
+    for name in ("My App", "my-app", "MY APP"):
+        assert [hit["project"] for hit in found(memory, "zebra", project=name)] == ["my-app"], name
+    assert found(memory, "zebra", project="billing") == []
+
+
+def test_a_page_without_a_project_has_none(memory, company):
+    sync(memory, company, [page("decisions/a.md", "---\nproject:\ntags: [x]\n---\n# A\n\nzebra")])
+    assert found(memory, "zebra")[0]["project"] is None
 
 
 # Schema version 6

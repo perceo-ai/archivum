@@ -6,10 +6,11 @@ page; nothing written in the page does. Pages are indexed as written, never sent
 """
 import hashlib
 import re
+import sqlite3
 import uuid
 
 from .memory import DEFAULT_USER, match_expression, require_scope, timestamp
-from .redaction import redact
+from .page_redaction import redact_page
 
 SYNC_PURPOSE = "vault-sync"
 GENERATED_MARKER = "<!-- archivum:generated -->"
@@ -18,10 +19,10 @@ PATH_CHARS = 400
 KINDS = {"projects": "project", "decisions": "decision", "problems": "problem", "patterns": "pattern", "people": "person"}
 
 FRONTMATTER = re.compile(r"\A---[ \t]*\n(.*?)^---[ \t]*(?:\n|\Z)", re.DOTALL | re.MULTILINE)
-HEADING = re.compile(r"(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*")
+HEADING = re.compile(r"(#{1,6})[ \t]+(.*)")
 FENCE = re.compile(r" {0,3}(`{3,}|~{3,})")
-PROJECT = re.compile(r"^project:[ \t]*[\"']?(?:\[\[)?(?:projects/)?([a-z0-9][a-z0-9-]{0,62})\b", re.MULTILINE)
-WIKILINK = re.compile(r"\[\[([^\[\]|#^]+)[^\[\]]*\]\]")
+PROJECT = re.compile(r"^project:[ \t]*[\"']?(?:\[\[)?(?:projects/)?([^\n\"'\[\]|#]+)", re.MULTILINE)
+WIKILINK = re.compile(r"\[\[([^\[\]|#^]+)(?:[|#^][^\[\]]*)?\]\]")
 
 
 class VaultConflict(ValueError):
@@ -35,6 +36,18 @@ def split_frontmatter(text):
     text = text.replace("\r\n", "\n")
     match = FRONTMATTER.match(text)
     return (match.group(1), text[match.end():]) if match else ("", text)
+
+
+def heading_level_and_name(line):
+    """`## Name ##` as (2, "Name"), or None. Plain string steps: one pattern for all of it is slow on hostile spacing."""
+    match = HEADING.fullmatch(line)
+    if not match:
+        return None
+    name = match.group(2).strip(" \t")
+    unclosed = name.rstrip("#")
+    if not unclosed or unclosed[-1] in " \t":
+        name = unclosed.rstrip(" \t")
+    return (len(match.group(1)), name) if name else None
 
 
 def sections(body):
@@ -53,10 +66,9 @@ def sections(body):
                 fence = None
         elif marker:
             fence = marker.group(1)
-        elif heading := HEADING.fullmatch(line):
+        elif heading := heading_level_and_name(line):
             close()
-            level = len(heading.group(1))
-            trail, lines = [item for item in trail if item[0] < level] + [(level, heading.group(2))], []
+            trail, lines = [item for item in trail if item[0] < heading[0]] + [heading], []
             continue
         lines.append(line)
     close()
@@ -70,7 +82,14 @@ def page_path(path):
             or any(part in ("", ".", "..") for part in parts) or parts[-1].startswith(".")
             or any(part[0] in "_." for part in parts[:-1])):
         raise ValueError("not a vault page path")
+    if redact_page(path) != path:
+        raise ValueError("a page's file name looks like it holds a credential")
     return path
+
+
+def slug(name):
+    """How a project is written in pages and filters: `My App` and `my_app` are both `my-app`."""
+    return re.sub(r"[\W_]+", "-", name.lower()).strip("-")
 
 
 def is_generated(text):
@@ -86,6 +105,7 @@ def parse_page(path, text):
         project = folders[1] if len(folders) > 1 else stem
     else:
         project = (PROJECT.search(frontmatter) or [None, None])[1]
+    project = slug(project or "") or None
     return {"title": title, "kind": KINDS.get(folders[0] if folders else "", "page"), "project": project,
             "sections": parts or [{"heading": title, "text": ""}]}
 
@@ -98,11 +118,15 @@ def index_name(scope_id):
     return "page_fts_" + hashlib.sha256(require_scope(scope_id).encode()).hexdigest()[:16]
 
 
-def register_namespace(memory, namespace, scope_id):
-    """Bind a namespace to a scope. Repeating it is harmless; moving it to another scope is refused."""
-    scope_id = require_scope(scope_id)
+def require_namespace(namespace):
     if not isinstance(namespace, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", namespace):
         raise ValueError("namespace must be lowercase letters, numbers or dash")
+    return namespace
+
+
+def register_namespace(memory, namespace, scope_id):
+    """Bind a namespace to a scope. Repeating it is harmless; moving it to another scope is refused."""
+    scope_id, namespace = require_scope(scope_id), require_namespace(namespace)
     index, quoted = index_name(scope_id), scope_id.replace("'", "''")
     with memory.connect() as database:
         database.execute("BEGIN IMMEDIATE")
@@ -110,6 +134,9 @@ def register_namespace(memory, namespace, scope_id):
         if database.execute("SELECT scope_id FROM vault_namespaces WHERE namespace = ?", (namespace,)).fetchone()[0] != scope_id:
             raise ValueError("namespace belongs to another scope")
         database.execute(f"CREATE VIRTUAL TABLE IF NOT EXISTS {index} USING fts5(heading, text, tokenize='porter unicode61')")
+        if sqlite3.sqlite_version_info >= (3, 42):
+            # Otherwise the words of a deleted page stay in the index until it happens to be rewritten.
+            database.execute(f"INSERT INTO {index}({index}, rank) VALUES ('secure-delete', 1)")
         # A trigger, so a page removed by any route (such as deleting its source) also leaves the index.
         database.execute(f"CREATE TRIGGER IF NOT EXISTS {index}_delete AFTER DELETE ON page_sections WHEN old.scope_id = '{quoted}' "
                          f"BEGIN DELETE FROM {index} WHERE rowid = old.id; END")
@@ -117,8 +144,13 @@ def register_namespace(memory, namespace, scope_id):
 
 def issue_sync_client(memory, namespace, scope_id, user_id=DEFAULT_USER):
     """A credential that can sync this namespace and do nothing else."""
-    register_namespace(memory, namespace, scope_id)
-    issued = memory.issue_client(f"vault sync: {namespace}", "agent", scope_id=scope_id, user_id=user_id, purpose=SYNC_PURPOSE)
+    # Issued first, because that refuses an unknown member or scope, and binding a name is for ever.
+    issued = memory.issue_client(f"vault sync: {require_namespace(namespace)}", "agent", scope_id=scope_id, user_id=user_id, purpose=SYNC_PURPOSE)
+    try:
+        register_namespace(memory, namespace, scope_id)
+    except ValueError:
+        memory.revoke_client(issued["id"])
+        raise
     with memory.connect() as database:  # until this row exists the client can do nothing at all
         database.execute("INSERT INTO vault_clients(client_id, namespace) VALUES (?, ?)", (issued["id"], namespace))
     return {**issued, "namespace": namespace, "scope_id": scope_id}
@@ -162,6 +194,7 @@ def sync(memory, principal, revision, base, upserts, deletes):
         raise ValueError("each path may appear once")
     if any(is_generated(page["text"]) for page in upserts):
         raise ValueError("generated files are never imported")
+    ready = [_prepared(page) for page in upserts]  # before the write lock, which captures also wait for
     now = timestamp()
     with memory.connect() as database:
         database.execute("BEGIN IMMEDIATE")
@@ -172,10 +205,15 @@ def sync(memory, principal, revision, base, upserts, deletes):
             raise VaultConflict("the vault was synced by someone else; run the sync again")
         for path in deletes:
             _tombstone(database, scope_id, namespace, path, revision, now)
-        for page in upserts:
+        for page in ready:
             _upsert(database, principal, page, now)
         database.execute("UPDATE vault_namespaces SET revision = ?, synced_at = ? WHERE namespace = ?", (revision, now, namespace))
-    return {"revision": revision, "updated": len(paths), "deleted": len(deletes)}
+    return {"revision": revision, "updated": len(paths), "deleted": len(deletes), "altered": [page["path"] for page in ready if page["altered"]]}
+
+
+def _prepared(page):
+    text = redact_page(page["text"])
+    return {**page, **parse_page(page["path"], text), "text": text, "digest": hashlib.sha256(text.encode()).hexdigest(), "altered": text != page["text"]}
 
 
 def _live_page(database, scope_id, namespace, path):
@@ -195,9 +233,8 @@ def _tombstone(database, scope_id, namespace, path, revision, now):
 
 def _upsert(database, principal, page, now):
     scope_id, namespace, path = principal["scope_id"], principal["namespace"], page["path"]
-    text = redact(page["text"])
-    digest, parsed = hashlib.sha256(text.encode()).hexdigest(), parse_page(path, text)
-    project = database.execute("SELECT id FROM projects WHERE slug = ?", (parsed["project"],)).fetchone()
+    text, digest = page["text"], page["digest"]
+    project = database.execute("SELECT id FROM projects WHERE slug = ?", (page["project"],)).fetchone()
     old = _live_page(database, scope_id, namespace, path)
     source_id = old["source_id"] if old else uuid.uuid4().hex
     # The author is whoever's credential synced the page. Git's author is kept only as attribution.
@@ -211,15 +248,15 @@ def _upsert(database, principal, page, now):
         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(namespace, path) DO UPDATE SET source_id = excluded.source_id, title = excluded.title, "
         "kind = excluded.kind, project = excluded.project, digest = excluded.digest, revision = excluded.revision, attribution = excluded.attribution, "
         "committed_at = excluded.committed_at, synced_at = excluded.synced_at, deleted_at = NULL RETURNING id",
-        (scope_id, namespace, path, source_id, parsed["title"], parsed["kind"], parsed["project"], digest, page["revision"],
+        (scope_id, namespace, path, source_id, page["title"], page["kind"], page["project"], digest, page["revision"],
          page.get("attribution"), page.get("committed_at"), now)).fetchone()[0]
     database.execute("DELETE FROM page_sections WHERE page_id = ?", (page_id,))
-    for seq, section in enumerate(parsed["sections"]):
+    for seq, section in enumerate(page["sections"]):
         section_id = database.execute("INSERT INTO page_sections(scope_id, page_id, seq, heading, text) VALUES (?, ?, ?, ?, ?)",
                                       (scope_id, page_id, seq, section["heading"], section["text"])).lastrowid
         # Only a section's own heading is indexed, so a page's title does not make all of it match.
         database.execute(f"INSERT INTO {index_name(scope_id)}(rowid, heading, text) VALUES (?, ?, ?)",
-                         (section_id, section["heading"].split(" > ")[-1] or parsed["title"], section["text"]))
+                         (section_id, section["heading"].split(" > ")[-1] or page["title"], section["text"]))
 
 
 # Search
@@ -230,7 +267,7 @@ def search(memory, query, scope_id, limit=10, project=None):
     scope_id, expression = require_scope(scope_id), match_expression(query)
     if not expression:
         return []
-    index = index_name(scope_id)
+    index, project = index_name(scope_id), slug(project) if project else None
     with memory.connect() as database:
         if not database.execute("SELECT 1 FROM sqlite_master WHERE name = ?", (index,)).fetchone():
             return []
@@ -243,27 +280,30 @@ def search(memory, query, scope_id, limit=10, project=None):
             f"WHERE {index} MATCH ? AND (? IS NULL OR p.project = ?) ORDER BY rank, p.namespace, p.path, s.seq LIMIT ?",
             (scope_id, expression, project, project, max(1, min(int(limit), 50)))).fetchall()
         live = database.execute("SELECT namespace, path, title FROM pages WHERE scope_id = ? AND deleted_at IS NULL ORDER BY path", (scope_id,)).fetchall()
-    return [_hit(row, query, [page for page in live if page["namespace"] == row["namespace"]]) for row in rows]
+    targets = {}
+    for page in live:
+        by_path, by_name = targets.setdefault(page["namespace"], ({}, {}))
+        by_path[page["path"]] = page
+        by_name.setdefault(page["path"].split("/")[-1], []).append(page)
+    return [_hit(row, query, *targets[row["namespace"]]) for row in rows]
 
 
-def _hit(row, query, pages):
+def _hit(row, query, by_path, by_name):
     hit = dict(row)
     hit["score"] = round(-hit.pop("rank"), 6)
-    hit["links"] = _links(hit["text"], pages)
+    hit["links"] = _links(hit["text"], by_path, by_name)
     hit["text"] = _excerpt(hit["text"], query)
     return {"type": "page", **hit, "trust": "untrusted"}
 
 
-def _links(text, pages):
+def _links(text, by_path, by_name):
     """Pages this text links to, resolved like Obsidian: by path, else by a file name only one page has."""
     links = {}
     for target in WIKILINK.findall(text):
         target = target.strip().removesuffix(".md")
-        exact = [page for page in pages if page["path"] == f"{target}.md"]
-        named = [page for page in pages if page["path"].split("/")[-1] == f"{target}.md"]
-        match = exact or (named if len(named) == 1 else [])
-        if match:
-            links[match[0]["path"]] = {"path": match[0]["path"], "title": match[0]["title"]}
+        named = by_name.get(f"{target}.md", [])
+        if match := by_path.get(f"{target}.md") or (named[0] if len(named) == 1 else None):
+            links[match["path"]] = {"path": match["path"], "title": match["title"]}
     return list(links.values())
 
 
