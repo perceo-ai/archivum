@@ -169,7 +169,7 @@ class Spool:
         try:
             key, stat = self._cursor_key(agent, session_id, path)
         except OSError:
-            if scope_id == DEFAULT_SCOPE and paused:
+            if (scope_id == DEFAULT_SCOPE and paused) or scope_id == "company":
                 with sqlite3.connect(self.path, timeout=5) as database:
                     database.execute("BEGIN IMMEDIATE")
                     self._remember_pause(database, session_key, 0, scope_id, destination, session_id)
@@ -242,10 +242,12 @@ class Spool:
                 "SELECT offset, private_key_open, scope_id, destination, session_id, private_paused_open FROM cursors WHERE key = ?",
                 (key,),
             ).fetchone()
-            paused_row = database.execute("SELECT offset FROM paused_sessions WHERE key = ?", (session_key,)).fetchone()
-            if scope_id == "company" and row is None:
+            paused_row = database.execute("SELECT offset, scope_id, destination, session_id FROM paused_sessions WHERE key = ?", (session_key,)).fetchone()
+            if scope_id == "company" and row is None and not paused_row:
                 raise ValueError("company capture requires start marker; cursor not advanced")
-            offset = row[0] if row else 0
+            if scope_id == "company" and paused_row and (paused_row[1] != scope_id or paused_row[2] != destination or paused_row[3] != session_id):
+                raise ValueError("session scope changed; cursor not advanced")
+            offset = row[0] if row else paused_row[0] if paused_row else 0
             private_key_open = bool(row[1]) if row else False
             private_paused_open = bool(row[5]) if row else False
             if scope_id == DEFAULT_SCOPE and paused_row and row is None:
