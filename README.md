@@ -237,7 +237,7 @@ discussion can be found word for word. It is off unless the server sets
 shared audience: do not set it before the team has agreed to transcript
 visibility and retention. Even then, a person's sessions are stored and shown
 only from the moment their own agreement is recorded, and withdrawing it hides
-them at once.
+them at once. Step 11 of the [checklist](#company-sharing-switch-on-checklist) has the commands.
 
 - `GET /v1/search?q=...` returns excerpts, best first, with their author, agent,
   project, repository, branch and time. Optional filters are `project` (a project
@@ -256,7 +256,7 @@ pause ends without a new session start, later text is not searchable until the n
 start hook, such as a resume; ordinary memory capture is not affected. If a transcript
 file is replaced by a rewritten copy, only messages that are not stored yet are added.
 Company sessions are stricter: only the messages of a shared turn become searchable, never tool
-errors or the branch, and the server refuses search text that differs from the turn's text.
+errors, and the server ignores any branch and refuses search text that differs from the turn's text.
 
 An agent's token needs the owner's approval to read any of this (below). The local
 MCP server and the start hook use such a token, so approve the ones that should see
@@ -523,7 +523,8 @@ passes when the agent stops. Anything else is dropped for good, never sent later
 
 - The first turn of each new session is not shared.
 - Only what the person typed and the agent answered is shared, not text the agent or the editor adds,
-  such as instruction files, open files and selections. A message typed while the agent is working
+  such as instruction files, reminders, open files and selections. If it is not certain where such text
+  ends, the turn is skipped. A message typed while the agent is working
   starts a new turn, and the part before it is dropped.
 - A pause, another repository, a private-mode turn, a message the person did not type (from another
   agent session, a channel or a finished background task), or a rewritten or forked transcript ends
@@ -606,6 +607,10 @@ passes when the agent stops. Anything else is dropped for good, never sent later
 
    To pause sharing on one machine, launch the agent with `ARCHIVUM_OFF=1`.
 
+   Tell members not to change `ARCHIVUM_SPOOL`. All agents and modes on a machine must use the same
+   one: otherwise a private turn inside a company session can go unnoticed, and later company
+   answers could repeat what was said in it.
+
 8. Unpause, then use synthetic text to check capture. Start a new session in the approved
    checkout and send two prompts; the second is shared. Sessions used during the pause stay
    unshared.
@@ -629,6 +634,48 @@ passes when the agent stops. Anything else is dropped for good, never sent later
     ```sh
     curl -fsS -H "Authorization: Bearer $COMPANY_TOKEN" "$ARCHIVUM_URL/v1/facts?q=retry"
     ```
+
+11. Optional: company search, where members can search each other's shared turns word for word. Skip
+    this step unless members agreed to it separately. On the server, with `ARCHIVUM_DB` set as for
+    the server, record each member's agreement. Only what they say from then on becomes searchable.
+
+    ```sh
+    uv run python -m archivum_v2.search_agreement agree alice
+    uv run python -m archivum_v2.search_agreement agree bob
+    uv run python -m archivum_v2.search_agreement list
+    ```
+
+    Restart the server with company search on. If your private memory already uses search, write
+    `private,company`. The restart ends sharing in open sessions, so start new ones.
+
+    ```sh
+    export ARCHIVUM_COMPANY_CAPTURE=1
+    export ARCHIVUM_COMPANY_PROVIDER_APPROVED=1
+    export ARCHIVUM_SEARCH_AUDIENCES=company
+    uv run uvicorn archivum_v2.api:create_default_app --factory --host 127.0.0.1 --port "${ARCHIVUM_PORT:-8474}"
+    ```
+
+    Add this to the settings of step 7 on each member's machine:
+
+    ```sh
+    export ARCHIVUM_SESSION_SEARCH=1
+    ```
+
+    Share a synthetic turn as in step 8. Then let each agent that may search do so (`CLIENT_ID` is
+    its `id` from step 5), and check that it finds the turn.
+
+    ```sh
+    company -X POST "$ARCHIVUM_URL/v1/company/clients/$CLIENT_ID/permissions" -d '{"permission":"sessions","granted":true}'
+    curl -fsS -H "Authorization: Bearer $COMPANY_TOKEN" "$ARCHIVUM_URL/v1/search?q=synthetic"
+    ```
+
+To withdraw a member's agreement to company search, run this on the server. It hides their sessions
+from search at once, and agreeing again later does not bring them back. The hidden messages stay in
+the database, and facts are not affected.
+
+```sh
+uv run python -m archivum_v2.search_agreement withdraw alice
+```
 
 To withdraw access, revoke a device (`CLIENT_ID` is the `id` from step 5), disable a member or
 remove a repository. Each takes effect at once and drops turns in progress. Listing, revoking and

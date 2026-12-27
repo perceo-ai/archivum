@@ -198,6 +198,11 @@ def test_search_text_that_repeats_the_turn_is_stored(world):
             ("company", "user", "fix the lock"), ("company", "assistant", "a timeout fixes it")]
 
 
+def test_the_branch_a_client_names_is_not_kept(world):
+    assert world.upload(world.turn().json()["turn"], branch="BRANCHTEXT anything").status_code == 202
+    assert [source["branch"] for source in world.stored()] == [None]
+
+
 @pytest.mark.parametrize("audiences", [(), ("company",)])
 @pytest.mark.parametrize("chunks", [
     [*CHUNKS, {"role": "error", "at": AT, "text": "a tool failed"}],

@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 import httpx
 
 from archivum_v2.memory import Memory
+from archivum_v2.transcripts import Transcripts
 from company_world import ROOT, FakeProvider, checkout
 
 
@@ -133,6 +134,19 @@ def test_the_readme_checklist_works_as_written(tmp_path):
         assert "Synthetic retry limit is 7" in following("/v1/facts")
         assert company(owner["token"]).json() == []
 
+        # Company search: only after each member agreed, and only for agents the owner approved.
+        following("search_agreement agree")
+        assert sorted(Transcripts(memory).agreements()) == ["alice", "bob"]
+        following("ARCHIVUM_SEARCH_AUDIENCES=")
+        following("ARCHIVUM_SESSION_SEARCH=1")
+        member = dict(line.split("=", 1) for line in shell.run("env").splitlines() if line.startswith("ARCHIVUM_"))
+        session("search")
+        assert company(alice["token"], "/v1/search?q=synthetic").status_code == 403
+        assert "search: second synthetic prompt" in following("/v1/search")
+        assert company(bob["token"], "/v1/search?q=synthetic").status_code == 403
+        following("search_agreement withdraw")
+        assert company(alice["token"], "/v1/search?q=synthetic").json() == []
+
         following("/revoke")
         while blocks:
             following("")
@@ -145,6 +159,11 @@ def test_the_readme_checklist_works_as_written(tmp_path):
         if server:
             os.killpg(server.pid, signal.SIGTERM)
             server.wait()
+
+
+def test_members_are_told_to_keep_one_spool():
+    section = (ROOT / "README.md").read_text().split("## Company sharing switch-on checklist\n", 1)[1].split("\n## ", 1)[0]
+    assert "ARCHIVUM_SPOOL" in section
 
 
 def test_every_company_setting_the_hooks_read_is_in_the_checklist():
