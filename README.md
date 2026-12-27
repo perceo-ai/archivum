@@ -370,24 +370,31 @@ that version does not have per-client authorization and loses later changes.
 
 ## Link a coding agent
 
-Install this package on each machine, set `ARCHIVUM_URL` and `ARCHIVUM_TOKEN` in
-the environment that launches the agent, and run the corresponding command:
+Install this package on each machine and run the command for its agent, with the
+server address and that agent's token set in the shell:
 
 ```sh
 uv sync --locked
 export ARCHIVUM_URL="http://127.0.0.1:8474"
 export ARCHIVUM_TOKEN="the-individual-agent-token"
 uv run python -m archivum_v2.install install claude
-uv run python -m archivum_v2.install install codex
+uv run python -m archivum_v2.install install codex   # with the Codex token
 ```
+
+The first time, the installer saves the address and token in
+`~/.local/share/archivum-v2/<agent>.env` (mode `0600`) and points the hooks at
+`~/.local/share/archivum-v2/bin/python-<agent>`, a small launcher that loads them, so
+the hooks work however the agent is started. Running it again keeps what is saved and
+needs nothing set; to change the address or token, edit that file. It installs nothing if
+it has neither, and it keeps a launcher of your own if that supplies both. A session that
+sets both variables itself uses its own.
 
 Commands update only their own hook entries and preserve other JSON settings;
 do not move or delete this environment while hooks point at it. Installing or
 uninstalling replaces Archivum hook entries from any Python path, so reinstalling
 from the root also removes hooks installed from the former `v2/` directory. In Codex,
 review and trust the newly installed hooks using `/hooks`; disabled hooks cannot
-capture or inject. The agent process must inherit the environment variables,
-including when launched from a desktop app. Restart the agent to load settings.
+capture or inject. Restart the agent to load settings.
 Use `uninstall` instead of `install` to remove these entries. The hook captures
 supported Claude/Codex JSONL conversation records at Stop, and injects a bounded
 brief at SessionStart. Codex's transcript format is explicitly unstable; missing,
@@ -399,7 +406,12 @@ Each chunk is bound to the `ARCHIVUM_URL` it was captured under and is only sent
 there; chunks queued with no URL set (or by older versions) go to the next
 configured server.
 Backlogs need further agent activity to drain; no separate background uploader
-is installed. Hook failures do not intentionally block the session. Inspect
+is installed. Hook failures do not intentionally block the session.
+
+If captures only pile up, the agent shows a warning with their number and the reason. A
+missing address or token, or a refusal by the server, is shown at once; an unreachable or
+failing server, or captures saved for another address, after an hour. It appears at each
+session start and at most once an hour otherwise. Paused sessions show nothing. Inspect
 agent hook diagnostics and source status; a successful hook or queued source is
 not proof that a fact was extracted.
 

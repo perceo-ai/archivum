@@ -1,8 +1,15 @@
 import json
+import os
+import shlex
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
 from archivum_v2.install import configure
+
+ROOT = Path(__file__).parent.parent
 
 
 def test_install_and_uninstall_preserve_existing_hooks(tmp_path):
@@ -36,3 +43,129 @@ def test_reinstall_replaces_hooks_from_old_python_path(tmp_path):
         assert installed["hooks"][event][0]["hooks"][0]["command"].startswith("/repo/.venv/bin/python ")
     configure(path, "claude", "/elsewhere/python", install=False)
     assert "hooks" not in json.loads(path.read_text())
+
+
+# The hooks must always know the server address and token, however and whenever the installer runs.
+
+SHOW = "import os; print(os.environ.get('ARCHIVUM_URL'), os.environ.get('ARCHIVUM_TOKEN'))"
+
+
+class Machine:
+    def __init__(self, home):
+        self.home, self.data = home, home / ".local" / "share" / "archivum-v2"
+        self.settings = {"claude": home / ".claude" / "settings.json", "codex": home / ".codex" / "hooks.json"}
+
+    def env(self, **values):
+        kept = {key: value for key, value in os.environ.items() if not key.startswith("ARCHIVUM_") and key != "CODEX_HOME"}
+        return {**kept, "HOME": str(self.home), "PYTHONPATH": str(ROOT), **values}
+
+    def install(self, agent="claude", action="install", **values):
+        return subprocess.run([sys.executable, "-m", "archivum_v2.install", action, agent], env=self.env(**values), capture_output=True, text=True)
+
+    def commands(self, agent="claude"):
+        hooks = json.loads(self.settings[agent].read_text())["hooks"]
+        return [handler["command"] for event in ("SessionStart", "Stop") for group in hooks[event] for handler in group["hooks"] if "archivum" in handler["command"]]
+
+    def seen_by_hook(self, agent="claude", **values):
+        """What a hook finds in its environment when the agent itself passes on nothing about Archivum."""
+        found = set()
+        for command in self.commands(agent):
+            launcher = command.split(" -m archivum_v2.hooks ")[0]
+            found.add(subprocess.run(f"{launcher} -c {shlex.quote(SHOW)}", shell=True, env=self.env(**values), capture_output=True, text=True).stdout.strip())
+        assert len(found) == 1
+        return found.pop()
+
+
+@pytest.fixture
+def machine(tmp_path):
+    home = tmp_path / "a home"
+    home.mkdir()
+    return Machine(home)
+
+
+@pytest.mark.parametrize("agent", ["claude", "codex"])
+def test_installed_hooks_know_the_address_and_token_without_the_agents_environment(machine, agent):
+    result = machine.install(agent, ARCHIVUM_URL="http://server.test:1", ARCHIVUM_TOKEN="tok$en 'quoted'")
+    assert result.returncode == 0, result.stderr
+    assert machine.seen_by_hook(agent) == "http://server.test:1 tok$en 'quoted'"
+    assert "tok$en" not in result.stdout + result.stderr + machine.settings[agent].read_text()
+    assert (machine.data / f"{agent}.env").stat().st_mode & 0o777 == 0o600
+
+
+def test_installing_again_from_a_shell_without_settings_keeps_them(machine):
+    machine.install(ARCHIVUM_URL="http://server.test:1", ARCHIVUM_TOKEN="first")
+    before = machine.settings["claude"].read_text()
+    assert machine.install().returncode == 0
+    assert machine.settings["claude"].read_text() == before
+    assert machine.seen_by_hook() == "http://server.test:1 first"
+
+
+def test_plain_python_hooks_beside_saved_settings_are_repaired(machine):
+    """What happened on 2026-12-26: the settings were there, but the hooks no longer read them."""
+    machine.install(ARCHIVUM_URL="http://server.test:1", ARCHIVUM_TOKEN="first")
+    configure(machine.settings["claude"], "claude", sys.executable, install=True)
+    assert machine.seen_by_hook() == "None None"
+    assert machine.install().returncode == 0
+    assert machine.seen_by_hook() == "http://server.test:1 first"
+
+
+def test_without_any_settings_nothing_is_installed(machine):
+    path = machine.settings["claude"]
+    configure(path, "claude", "/old/python", install=True)
+    before = path.read_text()
+    for values in ({}, {"ARCHIVUM_URL": "http://server.test:1"}, {"ARCHIVUM_TOKEN": "secret-token"}):
+        result = machine.install(**values)
+        assert result.returncode != 0 and "ARCHIVUM_URL and ARCHIVUM_TOKEN" in result.stderr
+        assert "Traceback" not in result.stderr and "secret-token" not in result.stderr
+        assert path.read_text() == before and not machine.data.exists()
+
+
+def test_incomplete_saved_settings_are_refused(machine):
+    machine.data.mkdir(parents=True)
+    (machine.data / "claude.env").write_text("ARCHIVUM_URL=http://server.test:1\n")
+    result = machine.install()
+    assert result.returncode != 0 and "claude.env" in result.stderr
+    assert not machine.settings["claude"].exists()
+
+
+def test_the_owners_own_working_launcher_is_kept(machine):
+    launcher = machine.home / "my-launcher"
+    launcher.write_text(f"#!/bin/sh\nARCHIVUM_URL=http://mine.test ARCHIVUM_TOKEN=mine exec {shlex.quote(sys.executable)} \"$@\"\n")
+    launcher.chmod(0o700)
+    path = machine.settings["claude"]
+    configure(path, "claude", str(launcher), install=True)
+    before = path.read_text()
+    assert machine.install().returncode == 0
+    assert path.read_text() == before and machine.seen_by_hook() == "http://mine.test mine"
+
+
+def test_a_session_with_its_own_complete_settings_uses_those(machine):
+    machine.install(ARCHIVUM_URL="http://server.test:1", ARCHIVUM_TOKEN="first")
+    assert machine.seen_by_hook(ARCHIVUM_URL="http://other.test", ARCHIVUM_TOKEN="other") == "http://other.test other"
+    assert machine.seen_by_hook(ARCHIVUM_URL="http://other.test") == "http://server.test:1 first"  # never a mix of two
+
+
+def test_other_saved_settings_are_not_overwritten(machine):
+    machine.install(ARCHIVUM_URL="http://server.test:1", ARCHIVUM_TOKEN="first")
+    result = machine.install(ARCHIVUM_URL="http://server.test:1", ARCHIVUM_TOKEN="second")
+    assert result.returncode == 0 and "claude.env" in result.stdout and "second" not in result.stdout
+    assert machine.seen_by_hook() == "http://server.test:1 first"
+
+
+def test_reinstalling_keeps_the_place_and_options_of_the_hook(tmp_path):
+    path = tmp_path / "hooks.json"
+    configure(path, "codex", "/launcher", install=True)
+    settings = json.loads(path.read_text())
+    settings["hooks"]["Stop"][0]["hooks"][0]["timeout"] = 30
+    settings["hooks"]["Stop"].append({"hooks": [{"type": "command", "command": "other-hook"}]})
+    path.write_text(json.dumps(settings))
+    configure(path, "codex", "/new/launcher", install=True)
+    stop = json.loads(path.read_text())["hooks"]["Stop"]
+    assert stop[0]["hooks"][0] == {"type": "command", "command": "/new/launcher -m archivum_v2.hooks stop codex", "timeout": 30}
+    assert len(stop) == 2
+
+
+def test_uninstalling_needs_no_settings(machine):
+    configure(machine.settings["claude"], "claude", "/old/python", install=True)
+    assert machine.install(action="uninstall").returncode == 0
+    assert "hooks" not in json.loads(machine.settings["claude"].read_text())
