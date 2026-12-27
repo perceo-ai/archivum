@@ -171,9 +171,20 @@ neighbours, and read its summary, current facts, their sources and earlier versi
 **7, 30 or 90 days** keeps to what was learned lately; the search box finds things and facts.
 
 A line means one of two things, and **Why?** or tapping the line shows which: current facts about both came from the same
-source, or a current fact about one names the other. Names that are everyday words (such as `make` or `notes`) are not
-matched in text. Dotted lines lead to topics that several things share, such as `deployment`. Nothing is stored for the
-map and no model is asked; it is worked out from the facts on each visit and only the private owner can open it.
+source, or a current fact about one names the other. One mention counts for a quarter of a source that is about just those
+two things. In a period, only what was learned in it counts, for lines as well. Lines that do not touch the thing in the
+middle are paler. Dotted lines lead to topics that several things share, such as `deployment`.
+
+A missing line is better than a wrong one, so names in text are matched strictly:
+
+- The longest name wins: "perceo-control" is not a mention of `perceo`, and neither is "perceo-studio" or "perceo.example".
+- A name made only of ordinary words, such as `will`, `slack` or `next-step`, is never matched in text, however it is
+  written. Such a thing is linked by a shared source, or by a fact filed under it with its kind (`project:site:tool:slack`).
+- Two things with the same name are not linked by that name, only by a shared source.
+
+The ordinary words are in `archivum_v2/ordinary_words.txt`, taken from [SCOWL](http://wordlist.aspell.net), whose licence is
+at the top of the file. Nothing is stored for the map and no model is asked. The server works it out when it is first
+opened and reuses it until facts or names change. Only the private owner can open it.
 
 ### Recall, entities and summaries
 

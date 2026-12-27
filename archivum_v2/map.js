@@ -1,8 +1,10 @@
 "use strict";
 // The knowledge map. It uses the console's helpers (h, api, state, ...) and, like the console,
 // puts stored text on the page only as text, never as markup.
-const mapState = { data: null, loadedAt: 0, at: "", days: "", more: 0, places: new Map(), shown: [], frame: 0, openFact: null, turn: 0 };
+// `kept` holds the map of each period for a minute; `data` is the one on screen.
+const mapState = { data: null, kept: {}, visit: 0, at: "", days: "", more: 0, places: new Map(), shown: [], frame: 0, openFact: null, turn: 0 };
 
+function forgetMap() { mapState.kept = {}; }  // after anything that changes facts
 const KIND_WORDS = { owner: "owner", project: "project", machine: "machine", service: "service", tool: "tool", person: "person", org: "organization", topic: "topic" };
 const DAYS = [["", "Everything"], ["7", "7 days"], ["30", "30 days"], ["90", "90 days"]];
 
@@ -28,21 +30,21 @@ function indexMap(data) {
   data.topicsOf = new Map();
   for (const topic of data.topics) {
     data.byKey.set(`topic:${topic.name}`, { key: `topic:${topic.name}`, kind: "topic", name: topic.name, topic, facts: Object.values(topic.things).reduce((sum, count) => sum + count, 0) });
-    for (const [key, count] of Object.entries(topic.things)) data.topicsOf.set(key, [...(data.topicsOf.get(key) || []), { key: `topic:${topic.name}`, count }]);
+    if (Object.keys(topic.things).length > 1) for (const [key, count] of Object.entries(topic.things)) data.topicsOf.set(key, [...(data.topicsOf.get(key) || []), { key: `topic:${topic.name}`, count }]);
   }
   for (const list of data.topicsOf.values()) list.sort((one, two) => two.count - one.count);
   return data;
 }
-const weightOf = node => mapState.days && node.recent ? node.recent[mapState.days] : node.facts;
+const weightOf = node => isTopic(node.key) ? node.facts : node.recent;  // facts learned in the period on screen
 
 // The centre, and what is worth showing around it, most important first.
 function choose() {
-  const { data, at, days } = mapState, base = innerWidth <= 860 ? 11 : 20;
+  const { data, at } = mapState, base = innerWidth <= 860 ? 11 : 20;
   let around;
   if (!at) around = data.nodes.filter(node => node.key !== "owner" && weightOf(node)).sort((one, two) => weightOf(two) - weightOf(one)).map(node => node.key);
   else if (isTopic(at)) around = Object.entries(data.byKey.get(at).topic.things).sort((one, two) => two[1] - one[1]).map(([key]) => key);
   else {
-    const near = data.around.get(at).map(item => item.key).filter(key => !days || data.byKey.get(key).recent[days]);
+    const near = data.around.get(at).map(item => item.key);
     const topics = (data.topicsOf.get(at) || []).slice(0, 4).map(item => item.key);
     around = [...near.slice(0, base - topics.length), ...topics, ...near.slice(base - topics.length)];
   }
@@ -158,7 +160,7 @@ function draw(focusCentre) {
   const strongest = Math.max(1, ...links.map(link => link.strength));
   const lines = links.map(link => {
     const about = link.topic ? null : linkWords(link);
-    const line = svg("line", { class: `edge${link.topic ? " topic" : ""}${!mapState.at && [link.a, link.b].includes(centre) ? " spoke" : ""}`, "stroke-width": (1 + 3 * Math.sqrt(link.strength / strongest)).toFixed(1) });
+    const line = svg("line", { class: `edge${link.topic ? " topic" : ""}${centre && link.a !== centre && link.b !== centre ? " aside" : ""}`, "stroke-width": (1 + 3 * Math.sqrt(link.strength / strongest)).toFixed(1) });
     const hit = svg("line", { class: "edge-hit" });
     if (!link.topic) { hit.append(svg("title", {}, `${label(link.a)} and ${label(link.b)}: ${about}`)); hit.addEventListener("click", () => showWhy(link.a, link.b)); }
     return { link, line, hit };
@@ -273,11 +275,17 @@ function factStack(facts, options = {}) {
   return box;
 }
 const inWindow = fact => !mapState.days || Date.now() - new Date(fact.recorded_at) <= mapState.days * 864e5;
+const inPeriod = () => mapState.days ? ` in the last ${mapState.days} days` : "";
+const newest = (list, total) => list.length < total ? ` · newest ${list.length} of ${total}` : "";
 const windowWords = () => mapState.days ? `learned in the last ${mapState.days} days` : "newest first";
 
-async function details() {
+async function details(focusTitle) {
   const panel = $("#map-panel"), turn = ++mapState.turn, { at, data } = mapState;
-  const fill = (...children) => { if (turn === mapState.turn && panel.isConnected) panel.replaceChildren(...children.flat().filter(Boolean)); };
+  const fill = (...children) => {
+    if (turn !== mapState.turn || !panel.isConnected) return;
+    panel.replaceChildren(...children.flat().filter(Boolean));
+    if (focusTitle === true) { const title = panel.querySelector(".title"); title?.setAttribute("tabindex", "-1"); title?.focus({ preventScroll: true }); }
+  };
   const heading = (title, sub) => [h("h2", { class: "title" }, title), h("div", { class: "faint" }, sub)];
   try {
     if (!at) {
@@ -302,9 +310,9 @@ async function details() {
     mapState.openFact = null;
     fill(heading(label(at), `${kindWord(at)} · ${plural(node.facts, "fact")}`), first ? h("div", { class: "facts" }, first) : null,
       entity.summary ? h("p", { class: "told" }, entity.summary) : h("p", { class: "faint" }, "No summary yet."),
-      entity.summary ? h("div", { class: "faint" }, `Summary written by the model${entity.summarized_at ? `, ${relative(entity.summarized_at)}` : ""}. Treat it as a hint.`) : null,
+      entity.summary ? h("div", { class: "faint" }, `Summary written by the model${entity.summarized_at ? `, ${relative(entity.summarized_at)}` : ""}. ${entity.dirty ? "Facts have changed since, so it may be out of date." : "Treat it as a hint."}`) : null,
       h("h3", {}, `Facts, ${windowWords()}`), factStack(facts.filter(fact => fact !== picked), { empty: "Nothing was learned in this time." }),
-      near.length ? [h("h3", {}, node.links > near.length ? `Connected to (strongest ${near.length} of ${node.links})` : "Connected to"), list] : null,
+      near.length ? [h("h3", {}, `Connected to${inPeriod()}${node.links > near.length ? ` (strongest ${near.length} of ${node.links})` : ""}`), list] : null,
       h("div", {}, h("a", { class: "btn", href: `#/entity/${encodeURIComponent(at)}` }, "Open full page")));
   } catch (error) { if (signedIn) fill(h("p", { class: "faint" }, error.message)); }
 }
@@ -312,11 +320,11 @@ async function details() {
 async function showWhy(a, b) {
   const panel = $("#map-panel"), turn = ++mapState.turn;
   try {
-    const why = await api(`/v1/map/link?${new URLSearchParams({ a, b })}`);
+    const why = await api(`/v1/map/link?${new URLSearchParams({ a, b, ...(mapState.days ? { days: mapState.days } : {}) })}`);
     if (turn !== mapState.turn) return;
-    panel.replaceChildren(h("button", { class: "btn ghost", onclick: details }, "‹ Back"), h("h2", { class: "title" }, `${label(a)} and ${label(b)}`), h("div", { class: "faint" }, "Why these are linked"),
-      ...(why.facts.length ? [h("h3", {}, "Facts of one that name the other"), factStack(why.facts, { showName: true })] : []),
-      ...(why.sources.length ? [h("h3", {}, "Sessions that taught facts about both"), h("div", {}, why.sources.map(source => h("button", { class: "source-line", onclick: () => openSource(source.id) },
+    panel.replaceChildren(h("button", { class: "btn ghost", onclick: () => details(true) }, "‹ Back"), h("h2", { class: "title" }, `${label(a)} and ${label(b)}`), h("div", { class: "faint" }, `Why these are linked${mapState.days ? `, from${inPeriod().slice(3)}` : ""}`),
+      ...(why.facts.length ? [h("h3", {}, `Facts of one that name the other${newest(why.facts, why.fact_count)}`), factStack(why.facts, { showName: true })] : []),
+      ...(why.sources.length ? [h("h3", {}, `Sessions that taught facts about both${newest(why.sources, why.source_count)}`), h("div", {}, why.sources.map(source => h("button", { class: "source-line", onclick: () => openSource(source.id) },
         source.agent, h("span", { class: "faint" }, day(source.recorded_at)))))] : []));
     panel.scrollIntoView({ block: "nearest", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
     panel.querySelector("button").focus({ preventScroll: true });
@@ -369,14 +377,19 @@ function finder() {
 // The page
 
 async function mapView(params) {
-  if (!mapState.data || Date.now() - mapState.loadedAt > 60000) {
+  const asked = params.get("at") || "", wanted = params.get("recent") || "", days = DAYS.some(([value]) => value === wanted) ? wanted : "", visit = ++mapState.visit;
+  let kept = mapState.kept[days];
+  if (!kept || Date.now() - kept.at > 60000) {
     if (!$("#map-canvas")) loading();
-    mapState.data = indexMap(await api("/v1/map")); mapState.loadedAt = Date.now();
+    kept = { data: indexMap(await api(`/v1/map${days ? `?days=${days}` : ""}`)), at: Date.now() };
+    // Someone who has gone elsewhere, signed out or asked for something newer meanwhile is not brought back.
+    if (visit !== mapState.visit || !signedIn || location.hash.split("?")[0] !== "#/map") return;
+    mapState.kept[days] = kept;
   }
-  const { data } = mapState, asked = params.get("at") || "", days = params.get("recent") || "";
+  const data = mapState.data = kept.data;
   const at = data.byKey.has(asked) ? asked : "";
   if (at !== mapState.at || days !== mapState.days) mapState.more = 0;
-  mapState.at = at; mapState.days = DAYS.some(([value]) => value === days) ? days : "";
+  mapState.at = at; mapState.days = days;
   if (!data.nodes.length) return page(head("Map"), h("div", { class: "card empty" }, "Nothing to draw yet. People, projects and tools appear here as your agents learn about them."));
   if (!$("#map-canvas")) {
     mapState.places = new Map();

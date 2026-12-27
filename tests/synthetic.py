@@ -58,6 +58,8 @@ def fill(memory, facts=4250, extra_entities=140, seed=7, summaries=True):
             used = memory.facts_for_entity(entity["key"])[:5]
             memory.store_summary(entity["key"], f"{spaced(entity['key']).capitalize()} is an invented {entity['kind']} used to try the console. "
                                  f"Recent notes cover {', '.join(sorted({fact['topic'].split(':')[-1] for fact in used}))}.", [fact["id"] for fact in used])
+        with memory.connect() as database:
+            database.execute("UPDATE entities SET dirty = 0")  # as after the worker wrote them
     # Spread the learned dates over the year, as they would be after a year of use.
     with memory.connect() as database:
         rows = database.execute("SELECT id FROM facts ORDER BY recorded_at, rowid").fetchall()

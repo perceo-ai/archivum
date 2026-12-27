@@ -9,14 +9,14 @@ from pathlib import Path
 from typing import Annotated
 
 import httpx
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field
 
 from .entities import Summarizer
 from .extraction import Extractor, parse_extra_body
-from .knowledge_map import fact_versions, knowledge_map, link_evidence, topic_facts
+from .knowledge_map import KnowledgeMap, fact_versions, topic_facts
 from .memory import DEFAULT_SCOPE, Memory, SourceConflict, canonical_repo
 from .oauth import agent_name, consent_page, create_remote_mcp
 from .search import Embedder
@@ -544,13 +544,16 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
             raise HTTPException(status_code=404, detail="Fact not found")
         return found
 
+    brain_map = KnowledgeMap(memory)
+    Period = Annotated[str | None, Query(pattern="^(7|30|90)$")]
+
     @app.get("/v1/map", dependencies=[Depends(private_owner)])
-    def whole_map():
-        return knowledge_map(memory)
+    def map_of(days: Period = None):
+        return Response(brain_map.map(days and int(days)), media_type="application/json")
 
     @app.get("/v1/map/link", dependencies=[Depends(private_owner)])
-    def map_link(a: str, b: str):
-        return link_evidence(memory, a, b)
+    def map_link(a: str, b: str, days: Period = None):
+        return brain_map.link(a, b, days and int(days))
 
     @app.get("/v1/map/topic", dependencies=[Depends(private_owner)])
     def map_topic(name: str):

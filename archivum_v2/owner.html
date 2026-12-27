@@ -7,7 +7,7 @@
   <title>Archivum v2</title>
   <style>
     :root {
-      --bg: #0b0b0c; --panel: #111113; --raised: #17171a; --hover: #1e1e22; --border: #25252a; --border-strong: #34343b;
+      --bg: #0b0b0c; --panel: #111113; --raised: #17171a; --hover: #1e1e22; --border: #25252a; --border-strong: #34343b; --line: #6f6f79;
       --text: #ececef; --muted: #9b9ba4; --faint: #6b6b74;
       --accent: #d9c3a0; --accent-strong: #ead8b8; --accent-ink: #1a150d; --accent-soft: rgb(217 195 160 / .12);
       --danger: #f07a7a; --danger-soft: rgb(240 122 122 / .12); --ok: #8fd3a0; --warn: #f2c46d;
@@ -18,7 +18,7 @@
       color-scheme: dark;
     }
     :root[data-theme="light"] {
-      --bg: #fbfaf8; --panel: #ffffff; --raised: #f5f3ef; --hover: #efece6; --border: #e7e3dc; --border-strong: #d6d0c6;
+      --bg: #fbfaf8; --panel: #ffffff; --raised: #f5f3ef; --hover: #efece6; --border: #e7e3dc; --border-strong: #d6d0c6; --line: #8f887d;
       --text: #1d1b18; --muted: #6a655d; --faint: #9a948a;
       --accent: #9c7a45; --accent-strong: #7f6033; --accent-ink: #ffffff; --accent-soft: rgb(156 122 69 / .1);
       --project: #3d6fd8; --machine: #1f8f7c; --tool: #7457d6; --person: #c24e6c; --org: #b07d12; --service: #3d8f33; --owner: #9c7a45;
@@ -193,7 +193,7 @@
     .node text { fill: var(--text); font-size: 12.5px; font-weight: 500; paint-order: stroke; stroke: var(--panel); stroke-width: 4px; stroke-linejoin: round; } .node.centre text { font-weight: 700; }
     .node.topic text { fill: var(--muted); font-style: italic; }
     .node:hover .touch { fill: var(--hover); } .node:focus-visible .touch { stroke: var(--accent); stroke-width: 2.5; }
-    .edge { stroke: var(--border-strong); stroke-linecap: round; } .edge.spoke { opacity: .45; } .edge.topic { stroke-dasharray: 2 5; } .edge-hit { stroke: transparent; stroke-width: 18; cursor: pointer; }
+    .edge { stroke: var(--line); stroke-linecap: round; } .edge.aside { opacity: .3; } .edge.topic { stroke-dasharray: 2 5; } .edge-hit { stroke: transparent; stroke-width: 18; cursor: pointer; }
     #map-panel { min-width: 0; display: grid; gap: 10px; align-content: start; } #map-panel .faint { font-size: 12.5px; color: var(--muted); }
     #map-panel .title { margin: 0; font-size: 21px; letter-spacing: -.02em; text-transform: none; color: var(--text); overflow-wrap: anywhere; } #map-panel h3 { margin: 12px 0 0; font-size: 14px; }
     #map-panel .told { margin: 0; font-size: 15px; line-height: 1.6; overflow-wrap: anywhere; } #map-panel > .btn { justify-self: start; }
@@ -712,7 +712,7 @@
         event.preventDefault();
         try {
           await api(`/v1/facts/${encodeURIComponent(fact.id)}/correct`, { method: "POST", body: JSON.stringify({ text: edit.value }) });
-          state.history = null; closeOverlay(); toast("Correction saved. The old version stays in history."); route();
+          state.history = null; forgetMap(); closeOverlay(); toast("Correction saved. The old version stays in history."); route();
         } catch (error) { toast(error.message); }
       } }, h("label", { class: "stack" }, "Correct this fact", edit), h("div", {}, h("button", { class: "btn primary" }, "Save correction"))));
     try {
@@ -746,7 +746,7 @@
         h("div", { class: "source-text" }, source.text.length > 200000 ? `${source.text.slice(0, 200000)}\n\n… ${size(source.text.length - 200000)} more` : source.text),
         h("div", {}, h("button", { class: "btn danger", onclick: async () => {
           if (!confirm("Delete this source? Facts only it supports are deleted too; facts other sources support stay.")) return;
-          try { await api(`/v1/sources/${encodeURIComponent(source.id)}`, { method: "DELETE" }); state.sources = state.history = null; closeOverlay(); toast("Source deleted."); await refreshEntities(); route(); }
+          try { await api(`/v1/sources/${encodeURIComponent(source.id)}`, { method: "DELETE" }); state.sources = state.history = null; forgetMap(); closeOverlay(); toast("Source deleted."); await refreshEntities(); route(); }
           catch (error) { toast(error.message); }
         } }, "Delete source")));
     } catch (error) { panel.querySelector(".body").replaceChildren(h("div", { class: "faint" }, error.message)); }
@@ -758,7 +758,7 @@
       h("p", { class: "muted", style: { margin: 0 } }, "An alias is another name for this entity, such as a repository name. Briefs for that repository then lead with this entity's summary."),
       h("form", { style: { display: "grid", gap: "10px" }, onsubmit: async event => {
         event.preventDefault();
-        try { await api(`/v1/entities/${encodeURIComponent(entity.key)}/aliases`, { method: "POST", body: JSON.stringify({ alias: input.value }) }); closeOverlay(); toast("Alias added."); route(); }
+        try { await api(`/v1/entities/${encodeURIComponent(entity.key)}/aliases`, { method: "POST", body: JSON.stringify({ alias: input.value }) }); closeOverlay(); forgetMap(); toast("Alias added."); route(); }
         catch (error) { toast(error.message); }
       } }, input, h("div", {}, h("button", { class: "btn primary" }, "Add alias"))));
     input.focus();
@@ -775,7 +775,7 @@
         if (!target.value || !confirm(`Merge ${entity.key} into ${target.value}?`)) return;
         try {
           const result = await api(`/v1/entities/${encodeURIComponent(entity.key)}/merge`, { method: "POST", body: JSON.stringify({ into: target.value }) });
-          closeOverlay(); toast("Merged."); await refreshEntities(); go(`#/entity/${encodeURIComponent(result.key)}`);
+          closeOverlay(); forgetMap(); toast("Merged."); await refreshEntities(); go(`#/entity/${encodeURIComponent(result.key)}`);
         } catch (error) { toast(error.message); }
       } }, h("label", { class: "stack" }, "Merge into", target), h("div", {}, h("button", { class: "btn primary" }, "Merge"))));
   }
@@ -921,7 +921,7 @@
   document.addEventListener("visibilitychange", () => { if (!document.hidden) stillSignedIn(); });
   window.addEventListener("pageshow", event => { if (event.persisted) stillSignedIn(); });
   function showLogin(message = "") {
-    token = ""; signedIn = false; Object.assign(state, { entities: [], sources: null, history: null, clients: null }); mapState.data = null;
+    token = ""; signedIn = false; Object.assign(state, { entities: [], sources: null, history: null, clients: null }); mapState.data = null; forgetMap();
     $("#main").replaceChildren(); $("#nav").replaceChildren(); closeOverlay(); toggleMenu(false);
     if ($("#confirm").open) $("#confirm").close();
     $("#app").classList.add("hidden"); $("#login").classList.remove("hidden");
