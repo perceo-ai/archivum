@@ -489,10 +489,14 @@ What gets shared: facts extracted from whole turns that ran in an approved check
 uploaded only if the hook recorded it as company when its prompt was sent and every check still
 passes when the agent stops. Anything else is dropped for good, never sent later. In particular:
 
-- The first turn of each new Claude Code session is not shared, because its transcript does not
-  exist yet when the prompt is sent.
-- A pause, another repository, a private-mode turn, or a rewritten or forked transcript ends
-  sharing for that session. Start a new session to share again.
+- The first turn of each new session is not shared.
+- Only what the person typed and the agent answered is shared, not text the agent adds itself, such
+  as instruction files. A message typed while the agent is working starts a new turn, and the part
+  before it is dropped.
+- A pause, another repository, a private-mode turn, a message from another agent session, or a
+  rewritten or forked transcript ends sharing for that session. Start a new session to share again.
+- This was checked with real sessions of Claude Code 2.1.358 and Codex 0.155.1. If another version
+  writes its transcripts differently, its turns are skipped; check step 8 again after an upgrade.
 - If the agent opens a personal file or uses a private tool during a company turn, what it says
   about it is company text. Do personal work in a separate session.
 

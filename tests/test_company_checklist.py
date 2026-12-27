@@ -112,6 +112,7 @@ def test_the_readme_checklist_works_as_written(tmp_path):
             for text in ("first synthetic prompt", "second synthetic prompt"):
                 event("UserPromptSubmit")
                 record = {"type": "user", "message": {"role": "user", "content": f"{name}: {text}"}, "sessionId": name, "cwd": str(work),
+                          "origin": {"kind": "human"}, "promptSource": "typed",
                           "timestamp": datetime.now(timezone.utc).isoformat()}
                 with transcript.open("a") as stream:
                     stream.write(json.dumps(record) + "\n")
