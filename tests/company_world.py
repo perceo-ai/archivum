@@ -8,6 +8,7 @@ import threading
 import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import httpx
@@ -151,3 +152,29 @@ class Session:
 
 def long_ago():
     return datetime.now(timezone.utc) - timedelta(days=1)
+
+
+class FakeProvider:
+    """A chat-completions endpoint on localhost. `reply(source_text)` returns the facts to extract."""
+
+    def __init__(self, reply):
+        self.requests, provider = [], self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["content-length"])))
+                provider.requests.append(body)
+                asked, _ = json.JSONDecoder().raw_decode(body["messages"][1]["content"])
+                facts = {"facts": reply(asked["source"]) if "source" in asked else []}
+                answer = json.dumps({"choices": [{"message": {"content": json.dumps(facts)}}]}).encode()
+                self.send_response(200)
+                self.send_header("content-length", str(len(answer)))
+                self.end_headers()
+                self.wfile.write(answer)
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_port}/v1"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()

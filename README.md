@@ -482,27 +482,126 @@ connection has not been run yet.
 
 ## Company sharing switch-on checklist
 
-Company capture is off by default. Before enabling it for the team, the owner
-must complete these steps in order:
+Company sharing is off by default. Do these steps in order. `tests/test_company_checklist.py`
+runs every command below as written, against a local server and a fake provider.
 
-1. Get explicit team agreement for company fact capture and provider handling.
-   Transcript search and vault export need separate later agreements.
-2. Register the initial members with `POST /v1/company/users`.
-3. Register at least two pilot projects with `POST /v1/company/projects`.
-4. Register each approved checkout with `POST /v1/company/repo-mappings`, using
-   the canonical `host/owner/repo` remote.
-5. Issue company-scoped credentials only for approved agents and keep private
-   credentials private-only.
-6. Confirm `GET /v1/company/capture-pause` returns `false`; set it back to
-   `true` to pause capture without changing hooks.
-7. Set `ARCHIVUM_COMPANY_CAPTURE=1` only on approved company hook sessions, with
-   `ARCHIVUM_SCOPE=company`, `ARCHIVUM_PROJECT_ID`, `ARCHIVUM_REPO_ID` and
-   `ARCHIVUM_CLIENT_ID`.
-8. Set `ARCHIVUM_COMPANY_PROVIDER_APPROVED=1` only after the model-provider
-   handling is approved for company extraction and company query embeddings.
-9. Verify with synthetic text first: company capture stores only company sources,
-   private recall still sees private data, company recall does not, and revoked
-   or wrong-scope clients get no access.
+What gets shared: facts extracted from whole turns that ran in an approved checkout. A turn is
+uploaded only if the hook recorded it as company when its prompt was sent and every check still
+passes when the agent stops. Anything else is dropped for good, never sent later. In particular:
+
+- The first turn of each new Claude Code session is not shared, because its transcript does not
+  exist yet when the prompt is sent.
+- A pause, another repository, a private-mode turn, or a rewritten or forked transcript ends
+  sharing for that session. Start a new session to share again.
+- If the agent opens a personal file or uses a private tool during a company turn, what it says
+  about it is company text. Do personal work in a separate session.
+
+1. Get explicit agreement from every member to share extracted facts, and to how the model
+   provider handles company text. Transcript search and vault export need separate agreements.
+
+2. Upgrade the server, then restart it with company sharing on. Pause capture before anything
+   else. `OWNER_TOKEN` is your private owner token and `ARCHIVUM_URL` the server's address.
+
+   ```sh
+   export ARCHIVUM_COMPANY_CAPTURE=1
+   uv run uvicorn archivum_v2.api:create_default_app --factory --host 127.0.0.1 --port "${ARCHIVUM_PORT:-8474}"
+   ```
+
+   ```sh
+   company() { curl -fsS -H "Authorization: Bearer $OWNER_TOKEN" -H 'Content-Type: application/json' "$@"; }
+   company -X POST "$ARCHIVUM_URL/v1/company/capture-pause" -d '{"paused":true}'
+   ```
+
+3. Add each member under their own handle, including yourself. Do not use the built-in `owner`.
+
+   ```sh
+   company -X POST "$ARCHIVUM_URL/v1/company/users" -d '{"handle":"alice","display_name":"Alice"}'
+   company -X POST "$ARCHIVUM_URL/v1/company/users" -d '{"handle":"bob","display_name":"Bob"}'
+   ```
+
+4. Add the pilot projects, then map each approved repository to its project. Use the full
+   `host/owner/repo` of the `origin` remote.
+
+   ```sh
+   company -X POST "$ARCHIVUM_URL/v1/company/projects" -d '{"slug":"project-a","label":"Project A"}'
+   company -X POST "$ARCHIVUM_URL/v1/company/projects" -d '{"slug":"project-b","label":"Project B"}'
+   company -X POST "$ARCHIVUM_URL/v1/company/repo-mappings" -d '{"repo":"github.com/hexera/project-a","project":"project-a"}'
+   company -X POST "$ARCHIVUM_URL/v1/company/repo-mappings" -d '{"repo":"github.com/hexera/project-b","project":"project-b"}'
+   company "$ARCHIVUM_URL/v1/company/repo-mappings"
+   ```
+
+5. Issue one company credential for each member's device. Each response has an `id` and a token
+   shown only once; pass the token on privately. Never use `POST /v1/clients` here: it issues
+   tokens for your private memory.
+
+   ```sh
+   company -X POST "$ARCHIVUM_URL/v1/company/clients" -d '{"label":"alice laptop","user":"alice"}'; echo
+   company -X POST "$ARCHIVUM_URL/v1/company/clients" -d '{"label":"bob laptop","user":"bob"}'; echo
+   company "$ARCHIVUM_URL/v1/company/clients"
+   ```
+
+6. On every member's machine, upgrade this package and reinstall the hooks with `--company`,
+   which adds the turn-start hook. Use `install codex --company` for Codex. The server refuses
+   company text from older hooks.
+
+   ```sh
+   uv sync --locked
+   uv run python -m archivum_v2.install install claude --company
+   ```
+
+7. Only in the environment that launches a company session, set these. `COMPANY_TOKEN` is that
+   member's token from step 5, and `ARCHIVUM_REPO_ID` the repository they are working in. The
+   project comes from the mapping. Other sessions keep their private settings.
+
+   ```sh
+   export ARCHIVUM_URL ARCHIVUM_TOKEN="$COMPANY_TOKEN"
+   export ARCHIVUM_SCOPE=company
+   export ARCHIVUM_COMPANY_CAPTURE=1
+   export ARCHIVUM_REPO_ID="github.com/hexera/project-a"
+   ```
+
+   To pause sharing on one machine, launch the agent with `ARCHIVUM_OFF=1`.
+
+8. Unpause, then use synthetic text to check capture. Start a new session in the approved
+   checkout and send two prompts; the second is shared. Sessions used during the pause stay
+   unshared.
+
+   ```sh
+   company -X POST "$ARCHIVUM_URL/v1/company/capture-pause" -d '{"paused":false}'
+   ```
+
+9. Company text now waits on the server; none has reached the model provider. Once its handling
+   is approved for company extraction and search, restart the server with approval on.
+
+   ```sh
+   export ARCHIVUM_COMPANY_CAPTURE=1
+   export ARCHIVUM_COMPANY_PROVIDER_APPROVED=1
+   uv run uvicorn archivum_v2.api:create_default_app --factory --host 127.0.0.1 --port "${ARCHIVUM_PORT:-8474}"
+   ```
+
+10. Check that a member finds the synthetic fact, that your private recall does not show it, and
+    that company recall shows nothing private.
+
+    ```sh
+    curl -fsS -H "Authorization: Bearer $COMPANY_TOKEN" "$ARCHIVUM_URL/v1/facts?q=retry"
+    ```
+
+To withdraw access, revoke a device (`CLIENT_ID` is the `id` from step 5), disable a member or
+remove a repository. Each takes effect at once and drops turns in progress. Listing, revoking and
+removing mappings also work with company sharing off.
+
+```sh
+company -X POST "$ARCHIVUM_URL/v1/company/clients/$CLIENT_ID/revoke"
+company -X POST "$ARCHIVUM_URL/v1/company/users" -d '{"handle":"bob","display_name":"Bob","state":"disabled"}'
+company -X DELETE "$ARCHIVUM_URL/v1/company/repo-mappings?repo=github.com/hexera/project-a"
+```
+
+To stop everyone, pause capture. This also blocks company corrections. Text from turns that
+overlap the pause is dropped, not delayed.
+
+```sh
+company -X POST "$ARCHIVUM_URL/v1/company/capture-pause" -d '{"paused":true}'
+```
 
 ## Backup and tests
 
