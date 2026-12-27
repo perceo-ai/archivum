@@ -30,6 +30,9 @@ CLOCK_SLACK = 10.0  # seconds a record may predate the hook that ran for it
 REPLY_WAIT = 2.0  # seconds Stop waits for the last reply, which Claude Code may write just after it
 NEW_SESSION = ("startup", "clear")
 COMMAND_TEXT = ("<command-", "<local-command-", "[Request interrupted by user")
+EDITOR_TEXT = ("<ide_", "<terminal ", "<browser ")  # blocks the Claude Code editor extension puts before the typed text
+CODEX_EDITOR_TEXT = ("# Context from my IDE setup:", "## My request for Codex:")  # headings within the typed text
+OWN_ORIGINS = (None, "human", "auto-continuation")  # anything else came from outside the conversation
 
 
 class End(Exception):
@@ -99,7 +102,8 @@ def typed(record):
     """The record without text the agent added in the user's name, or None if it does not say who wrote it.
 
     Agents record instruction files, notices and command output as user messages. Codex does it with
-    the user's personal AGENTS.md, both at the start and after a compaction."""
+    the user's personal AGENTS.md, both at the start and after a compaction. Editor extensions add
+    the open file or the selection to what the person typed."""
     payload = record.get("payload")
     if isinstance(payload, dict):
         if payload.get("role") != "user":
@@ -108,14 +112,18 @@ def typed(record):
         kinds = (payload.get("internal_chat_message_metadata_passthrough") or {}).get("content_item_kinds")
         if not isinstance(content, list) or not isinstance(kinds, list) or len(content) != len(kinds):
             return None
-        return {**record, "payload": {**payload, "content": [item for item, kind in zip(content, kinds) if kind == "user.text"]}}
+        record = {**record, "payload": {**payload, "content": [item for item, kind in zip(content, kinds) if kind == "user.text"]}}
+        return None if any(heading in message_text(record) for heading in CODEX_EDITOR_TEXT) else record
     if record.get("type") != "user" or record.get("isCompactSummary"):
         return record
     origin, source = (record.get("origin") or {}).get("kind"), record.get("promptSource")
     if record.get("isMeta") or origin not in (None, "human") or source == "system":
         return {}
     if origin or source:
-        return record
+        content = record["message"].get("content")
+        blocks = content if isinstance(content, list) else [{"type": "text", "text": content}]
+        return {**record, "message": {**record["message"], "content": [
+            block for block in blocks if not (isinstance(block, dict) and str(block.get("text")).lstrip().startswith(EDITOR_TEXT))]}}
     return {} if message_text(record).startswith(COMMAND_TEXT) else None
 
 
@@ -132,6 +140,7 @@ class Transcript:
 
     def __init__(self, path, state, session_id, in_repo):
         self.texts, self.readable, self.oldest, self.reply = [], True, None, ""
+        self.typed = 0  # messages from the person
         self.key_open = state["key_open"]
         digest = hashlib.sha256()
         with open(path, "rb") as stream:
@@ -172,8 +181,11 @@ class Transcript:
         if record.get("sessionId", session_id) != session_id:
             raise End("the transcript holds another session")
         for sent in (record, record.get("attachment")):  # an attachment when it arrived during a turn
-            if isinstance(sent, dict) and (sent.get("origin") or {}).get("kind") == "peer":
-                raise End("another agent session sent it a message")
+            if isinstance(sent, dict) and (sent.get("origin") or {}).get("kind") not in OWN_ORIGINS:
+                raise End("it was sent a message that its user did not type")
+        attachment = record.get("attachment")
+        if isinstance(attachment, dict) and attachment.get("type") == "queued_command" and not attachment.get("isMeta"):
+            self.typed += 1  # typed during a turn, and given to the agent before the turn ended
         own = typed(record)
         text = extract_line(json.dumps(record if own is None else own), redact_content=False)
         if not text:
@@ -186,9 +198,12 @@ class Transcript:
             return  # restates earlier turns, including skipped ones
         if own is None:
             self.readable = False
-            return
         if record.get("type") == "assistant" or (isinstance(payload, dict) and payload.get("role") == "assistant"):
             self.reply = words(message_text(record))
+        else:
+            self.typed += 1
+        if own is None:
+            return
         text, self.key_open = redact_fragment(text, self.key_open)
         if text:
             self.texts.append(text)
@@ -249,6 +264,9 @@ class CompanyHook:
             if state["file"]:
                 raise End("the transcript is gone") from None
             return None
+        state["prompts"] -= found.typed
+        if state["prompts"] < 0:
+            raise End("part of it ran without company sharing")
         state.update(file=found.file, position=found.position, prefix=found.prefix, key_open=found.key_open)
         return found
 
@@ -259,19 +277,21 @@ class CompanyHook:
             return
         if source in NEW_SESSION:
             state = {"settings": self.settings, "opened": self.now, "file": None, "position": 0, "prefix": None, "key_open": False,
-                     "opening": True, "turn": None}
+                     "opening": True, "prompts": 0, "turn": None}
         else:
             state = self.store.load(self.key)
             if not state:
                 return
             if source != "resume" or state["settings"] != self.settings:
                 raise End("the session's settings changed")
-            state["turn"] = None
+            state.update(turn=None, prompts=0)
         found = self.read(state)
         if found and found.oldest is not None:
             raise End("it holds text that was not recorded")
         if source in NEW_SESSION:
-            self.store.record(self.key, state)
+            response = self.request("/v1/company/sessions", self.identity(), timeout=2)
+            if response:
+                self.store.record(self.key, {**state, "session": response.json()["session"]})
         else:
             self.store.update(self.key, state)
 
@@ -290,10 +310,11 @@ class CompanyHook:
             return
         state["turn"] = None  # an interrupted turn is skipped
         found = self.read(state)
+        state["prompts"] += 1  # each typed message must have had this hook; a private one did not
         self.store.update(self.key, state)
-        if state["opening"]:  # the first turn, until the agent has stopped once
+        if state["opening"]:
             return
-        response = self.request("/v1/company/turns", self.identity(), timeout=2)
+        response = self.request("/v1/company/turns", {**self.identity(), "session": state["session"]}, timeout=2)
         if response and found and found.complete:
             state["turn"] = {"ticket": response.json()["turn"], "started": self.now}
             self.store.update(self.key, state)
@@ -304,7 +325,8 @@ class CompanyHook:
             return
         turn, state["turn"] = state["turn"], None
         found, complete = self.read_reply(state)
-        state["opening"] = False
+        # Not over until a first turn's reply is written. The same goes for any turn without a ticket.
+        state["opening"] = not complete and (state["opening"] or not turn)
         self.store.update(self.key, state)
         if not turn or not complete or not found or not found.readable or not found.texts or found.oldest < turn["started"] - CLOCK_SLACK:
             return

@@ -97,11 +97,11 @@ class Session:
         """The environment of the owner's private agent on the same machine."""
         return {"ARCHIVUM_TOKEN": self.company.owner["token"], "ARCHIVUM_SCOPE": "private:owner", "ARCHIVUM_COMPANY_CAPTURE": "", "ARCHIVUM_REPO_ID": ""}
 
-    def hook(self, operation, cwd=None, env=None, **event):
+    def hook(self, operation, cwd=None, env=None, check=True, **event):
         base = {key: value for key, value in os.environ.items() if not key.startswith("ARCHIVUM_")}
         body = {"session_id": self.name, "transcript_path": str(self.file), "cwd": str(cwd or self.cwd), **event}
         return subprocess.run([sys.executable, "-m", "archivum_v2.hooks", operation, self.agent], input=json.dumps(body), text=True,
-                              capture_output=True, check=True, cwd=ROOT, env={**base, **self.env, **(env or {})})
+                              capture_output=True, check=check, cwd=ROOT, env={**base, **self.env, **(env or {})})
 
     def append(self, record, at=None):
         when = (at or datetime.now(timezone.utc)).isoformat().replace("+00:00", "Z")

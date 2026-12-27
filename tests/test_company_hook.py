@@ -3,10 +3,12 @@ import json
 import shutil
 import sqlite3
 import threading
+import time
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from archivum_v2.company_hook import Store
+from archivum_v2.company_hook import Store, session_key
 from company_world import Company, Session, checkout, long_ago, serving
 
 
@@ -92,14 +94,6 @@ def test_a_turn_whose_reply_never_appears_is_skipped(company):
     assert shared(company) == ["user: work two"]
 
 
-def test_text_without_a_recorded_start_is_skipped(company):
-    session = Session(company).open()
-    session.write("no prompt hook ran")
-    session.hook("stop")
-    session.turn("work two")
-    assert shared(company) == ["user: work two"]
-
-
 def test_an_interrupted_turn_is_skipped(company):
     session = Session(company).open()
     session.hook("prompt")
@@ -117,7 +111,7 @@ def test_a_turn_the_server_never_received_is_not_retried(tmp_path):
         session.write("sent while the server was away")
     session.hook("stop")
     with serving(app, company.url):
-        session.write("a closing remark")
+        session.write("a closing remark", role="assistant")
         session.hook("stop")
         session.turn("work two")
     assert shared(company) == ["user: work two"]
@@ -166,12 +160,39 @@ def test_a_compaction_summary_is_never_shared(company):
     assert shared(company) == ["user: work one", "assistant: done"]
 
 
+def test_a_first_reply_written_during_the_next_turn_is_never_shared(company):
+    session = Session(company)
+    session.start()
+    session.hook("prompt")
+    session.write("opening question")
+    session.hook("stop", last_assistant_message="opening answer")  # not written yet
+    session.hook("prompt")
+    session.write("opening answer", role="assistant")
+    session.write("work two")
+    session.write("done two", role="assistant")
+    session.hook("stop", last_assistant_message="done two")
+    session.turn("work three", reply="done three")
+    assert shared(company) == ["user: work three", "assistant: done three"]
+
+
+def test_a_reply_from_well_before_the_turn_skips_the_turn(company):
+    session = Session(company).open()
+    store, key = Store(session.env["ARCHIVUM_SPOOL"]), session_key("claude", {"session_id": session.name, "transcript_path": str(session.file)})
+    store.record(key, {**store.load(key), "opened": time.time() - 3600})
+    session.hook("prompt")
+    session.write("a much older reply", role="assistant", at=datetime.now(timezone.utc) - timedelta(minutes=5))
+    session.write("work one")
+    session.hook("stop")
+    session.turn("work two")
+    assert shared(company) == ["user: work two"]
+
+
 # Text the agent itself adds as a "user" message.
 
 @pytest.mark.parametrize("fields", [
     {"isMeta": True, "origin": None, "promptSource": None},
-    {"origin": {"kind": "task-notification"}, "promptSource": "system"},
-], ids=["skill or notice", "background task"])
+    {"isMeta": True, "origin": {"kind": "auto-continuation"}, "promptSource": "system"},
+], ids=["skill or notice", "automatic continuation"])
 def test_text_claude_adds_is_not_shared(company, fields):
     session = Session(company).open()
     session.hook("prompt")
@@ -179,6 +200,31 @@ def test_text_claude_adds_is_not_shared(company, fields):
     session.write("added by the agent", **fields)
     session.hook("stop")
     assert shared(company) == ["user: work one"]
+
+
+@pytest.mark.parametrize("added", [
+    "<ide_selection>The user selected the lines 1 to 2 from /Users/alice/diary.md:\ndear diary</ide_selection>",
+    "<ide_opened_file>The user opened the file /Users/alice/diary.md in the IDE.</ide_opened_file>",
+    '<terminal name="zsh">dear diary</terminal>',
+    '<browser tabGroupId="1" tabId="2">dear diary</browser>',
+])
+def test_text_the_editor_adds_to_a_typed_message_is_not_shared(company, added):
+    session = Session(company).open()
+    session.hook("prompt")
+    session.write([{"type": "text", "text": added}, {"type": "text", "text": "why is <b> bold?"}])
+    session.hook("stop")
+    session.hook("prompt")
+    session.write([{"type": "text", "text": added}])
+    session.write("answer", role="assistant")
+    session.hook("stop")
+    assert shared(company) == ["user: why is <b> bold?", "assistant: answer"]
+
+
+def test_a_codex_message_mixed_with_editor_context_skips_its_turn(company):
+    session = Session(company, agent="codex").open()
+    session.turn("# Context from my IDE setup:\n\n## Active selection of the file:\ndear diary\n\n## My request for Codex:\nhelp")
+    session.turn("work two")
+    assert shared(company) == ["user: work two"]
 
 
 @pytest.mark.parametrize("kind", ["agents_md.instructions", "environments.environment_context"])
@@ -207,26 +253,52 @@ def test_a_message_that_does_not_say_who_wrote_it_skips_its_turn(company, agent,
     assert shared(company) == ["user: work two"]
 
 
-def test_a_message_from_another_agent_ends_sharing(company):
+@pytest.mark.parametrize("kind", ["peer", "channel", "coordinator", "task-notification", "something new"])
+@pytest.mark.parametrize("during", [False, True], ids=["as a prompt", "during a turn"])
+def test_a_message_not_from_the_person_ends_sharing(company, kind, during):
     session = Session(company).open()
     session.hook("prompt")
-    session.write("work one")
-    session.write("from a private session", isMeta=True, origin={"kind": "peer"}, promptSource="system")
-    session.hook("stop")
-    session.turn("as the other agent said")
-    assert shared(company) == []
-
-
-def test_a_message_another_agent_sends_during_a_turn_ends_sharing(company):
-    session = Session(company).open()
-    session.hook("prompt")
-    session.write("work one")
-    session.append({"type": "attachment", "sessionId": session.name, "cwd": str(session.cwd), "attachment": {
-        "type": "queued_command", "prompt": "from a private session", "isMeta": True, "origin": {"kind": "peer"}}})
-    session.write("the other agent said", role="assistant")
+    if during:
+        session.write("work one")
+        session.append({"type": "attachment", "sessionId": session.name, "cwd": str(session.cwd), "attachment": {
+            "type": "queued_command", "prompt": "from elsewhere", "origin": {"kind": kind}}})
+    else:
+        session.write("from elsewhere", origin={"kind": kind}, promptSource="system")
+    session.write("as I was told elsewhere", role="assistant")
     session.hook("stop")
     session.turn("work two")
     assert shared(company) == []
+
+
+def test_a_message_typed_during_a_turn_does_not_end_sharing(company):
+    session = Session(company).open()
+    session.hook("prompt")
+    session.write("work one")
+    session.hook("prompt")
+    session.append({"type": "attachment", "sessionId": session.name, "cwd": str(session.cwd), "attachment": {
+        "type": "queued_command", "prompt": "and this", "origin": {"kind": "human"}}})
+    session.write("answer to both", role="assistant")
+    session.hook("stop")
+    session.turn("work two")
+    assert shared(company) == ["assistant: answer to both", "user: work two"]
+    session.write("asked without any company hook")
+    session.turn("work three")
+    assert shared(company) == ["assistant: answer to both", "user: work two"]
+
+
+def test_messages_queued_during_a_reply_do_not_end_sharing(company):
+    session = Session(company).open()
+    for _ in range(3):
+        session.hook("prompt")  # Claude Code runs it when a message is queued, and records the message after the reply
+    session.write("work one")
+    session.write("done one", role="assistant")
+    session.hook("stop", last_assistant_message="done one")
+    session.write("queued one", promptSource="queued")
+    session.write("queued two", promptSource="queued")
+    session.write("done both", role="assistant")
+    session.hook("stop", last_assistant_message="done both")
+    session.turn("work two")
+    assert shared(company) == ["user: work one", "assistant: done one", "user: work two"]
 
 
 def test_leaving_with_a_command_does_not_end_a_resumed_session(company):
@@ -336,6 +408,43 @@ def test_an_admin_pause_drops_the_turn_and_ends_sharing(company, undo_first):
     assert shared(company) == ["user: fresh work"]
 
 
+@pytest.mark.parametrize("used", ["started", "opening turn", "interrupted turn", "unreadable turn", "between turns"])
+def test_a_pause_that_came_and_went_ends_sharing(company, used):
+    session = Session(company)
+    if used not in ("started", "opening turn"):
+        session.open()
+    elif used == "opening turn":
+        session.start()
+    company.pause(True)
+    if used == "started":
+        session.start()
+    if used != "between turns":
+        session.hook("prompt")
+        session.write("said during the pause")
+        if used == "unreadable turn":
+            with session.file.open("a") as stream:
+                stream.write("{not json\n")
+        if used != "interrupted turn":
+            session.hook("stop")
+    company.pause(False)
+    session.turn("as you said during the pause")
+    session.turn("and again")
+    assert shared(company) == []
+
+
+def test_a_session_started_while_the_server_is_away_is_never_shared(tmp_path):
+    company = Company(tmp_path)
+    app = company.app()
+    with serving(app) as company.url:
+        pass
+    session = Session(company)
+    session.hook("start", check=False, source="startup")
+    with serving(app, company.url):
+        session.turn("work one")
+        session.turn("work two")
+    assert shared(company) == []
+
+
 def test_a_turn_started_during_an_admin_pause_is_dropped(company):
     session = Session(company).open()
     company.pause(True)
@@ -365,6 +474,25 @@ def test_a_private_turn_in_the_session_ends_sharing(company):
     session.turn("as you asked privately")
     assert shared(company) == ["user: work one"]
     assert "private question" in " ".join(source["text"] for source in company.memory.sources())
+
+
+@pytest.mark.parametrize("why", ["another spool", "the record could not be changed"])
+def test_a_private_turn_the_record_does_not_show_ends_sharing(company, why):
+    session = Session(company).open()
+    session.turn("work one")
+    private = session.private()
+    if why == "another spool":
+        private["ARCHIVUM_SPOOL"] = str(company.path / "elsewhere" / "spool.sqlite")
+        session.hook("prompt", env=private)
+        session.write("private question")
+        session.write("private answer", role="assistant")
+        session.hook("stop", env=private)
+    else:  # as if the private hooks had failed
+        session.write("private question")
+        session.write("private answer", role="assistant")
+    session.turn("as you asked privately")
+    session.turn("and again")
+    assert shared(company) == ["user: work one"]
 
 
 def test_a_private_hook_during_a_company_turn_ends_sharing(company):
