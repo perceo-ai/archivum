@@ -163,6 +163,18 @@ run the command with `--passkeys` afterwards (see [Rollback](#backup-and-tests))
 Rolling back only the code leaves the tables unused in the database, and nobody can sign a device out meanwhile, so
 clear the sessions then too.
 
+### The map
+
+**Map** in the console draws the people, projects, machines, services, tools and organizations in your private memory
+and how they connect. It opens with the biggest ones around you. Tap one to put it in the middle with its strongest
+neighbours, and read its summary, current facts, their sources and earlier versions. **Show more** adds the next ones;
+**7, 30 or 90 days** keeps to what was learned lately; the search box finds things and facts.
+
+A line means one of two things, and **Why?** or tapping the line shows which: current facts about both came from the same
+source, or a current fact about one names the other. Names that are everyday words (such as `make` or `notes`) are not
+matched in text. Dotted lines lead to topics that several things share, such as `deployment`. Nothing is stored for the
+map and no model is asked; it is worked out from the facts on each visit and only the private owner can open it.
+
 ### Recall, entities and summaries
 
 Recall ranks current facts with SQLite full-text search (BM25 over each fact's

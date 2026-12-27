@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field
 
 from .entities import Summarizer
 from .extraction import Extractor, parse_extra_body
+from .knowledge_map import fact_versions, knowledge_map, link_evidence, topic_facts
 from .memory import DEFAULT_SCOPE, Memory, SourceConflict, canonical_repo
 from .oauth import agent_name, consent_page, create_remote_mcp
 from .search import Embedder
@@ -314,9 +315,11 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
     def owner_page():
         return html_page((Path(__file__).parent / "owner.html").read_text())
 
-    @app.get("/assets/passkey.js")
-    def passkey_script():
-        return Response((Path(__file__).parent / "passkey.js").read_text(), media_type="text/javascript", headers={"Cache-Control": "no-cache"})
+    @app.get("/assets/{name}")
+    def script(name: str):
+        if name not in ("passkey.js", "map.js"):
+            raise HTTPException(status_code=404, detail="Not found")
+        return Response((Path(__file__).parent / name).read_text(), media_type="text/javascript", headers={"Cache-Control": "no-cache"})
 
     def authenticate(request: Request, authorization: Annotated[str | None, Header()] = None):
         if authorization:
@@ -533,6 +536,25 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
     @app.get("/v1/history", dependencies=[Depends(owner)])
     def history(principal=Depends(owner)):
         return memory.history(scope_id=principal["scope_id"])
+
+    @app.get("/v1/facts/{fact_id}/versions", dependencies=[Depends(private_owner)])
+    def versions(fact_id: str):
+        found = fact_versions(memory, fact_id)
+        if not found:
+            raise HTTPException(status_code=404, detail="Fact not found")
+        return found
+
+    @app.get("/v1/map", dependencies=[Depends(private_owner)])
+    def whole_map():
+        return knowledge_map(memory)
+
+    @app.get("/v1/map/link", dependencies=[Depends(private_owner)])
+    def map_link(a: str, b: str):
+        return link_evidence(memory, a, b)
+
+    @app.get("/v1/map/topic", dependencies=[Depends(private_owner)])
+    def map_topic(name: str):
+        return topic_facts(memory, name)
 
     @app.post("/v1/facts/{fact_id}/correct", dependencies=[Depends(authenticate)])
     def correct(fact_id: str, payload: Correction, principal=Depends(authenticate)):
