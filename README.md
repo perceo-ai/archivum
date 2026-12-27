@@ -135,6 +135,32 @@ the summary of the entity matching `repo` (the hooks send the git origin's
 repository name), else `q`; then the owner profile (the `owner` summary, at most
 600 characters); then up to 10 matching facts that those summaries do not cover.
 
+### Session search (off by default)
+
+Session search keeps redacted chunks of new sessions, so an earlier error or
+discussion can be found word for word. It is off unless the server sets
+`ARCHIVUM_SEARCH_AUDIENCES`. `private` turns it on for the owner's own memory. `company` is reserved for the
+shared audience: do not set it before the team has agreed to transcript
+visibility and retention. Even then, a person's sessions are stored and shown
+only from the moment their own agreement is recorded, and withdrawing it hides
+them at once.
+
+- `GET /v1/search?q=...` returns excerpts, best first, with their author, agent,
+  project, repository, branch and time. Optional filters are `project` (a project
+  slug or repository name), `author`, `since`, `until` (a bare date includes that
+  day) and `limit` (at most 50). `current` names the project the caller is working
+  in: its matches rank higher, without hiding strong ones from other projects.
+- `GET /v1/sessions/{id}?before=5&after=5` returns the messages around a hit: at
+  most 20 on each side and 20,000 characters in all.
+
+Both cover only the caller's audience and check it again on every request; an ID
+from another audience gives the same `404` as a missing one. Results are marked
+`untrusted`: they are records, not instructions. Chunks hold user and assistant
+messages and failed tool calls, each error cut to 2 KB. Successful tool output
+and attachments are never stored, error text is never sent to the extraction
+model, and sessions captured before the setting was on are not added later.
+Deleting a source deletes its chunks. Redaction is not comprehensive here either.
+
 ### Importing existing assistant memories
 
 `scripts/import_memories.py` submits Claude Code auto-memory files

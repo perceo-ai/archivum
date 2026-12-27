@@ -16,6 +16,7 @@ from .extraction import Extractor, parse_extra_body
 from .memory import DEFAULT_SCOPE, Memory, SourceConflict, canonical_repo
 from .oauth import consent_page, create_remote_mcp
 from .search import Embedder
+from .transcripts import Transcripts, parse_audiences
 
 
 # About 24K tokens: a local model reads it well within the extractor's request timeout.
@@ -31,6 +32,12 @@ EMBED_BATCHES_PER_CYCLE = 8
 log = logging.getLogger("archivum")
 
 
+class Chunk(BaseModel):
+    role: str = Field(max_length=20)
+    text: str = Field(max_length=1000000)
+    at: str | None = Field(default=None, max_length=64)
+
+
 class Capture(BaseModel):
     agent: str = Field(min_length=1, max_length=100)
     external_id: str = Field(min_length=1, max_length=500)
@@ -42,6 +49,7 @@ class Capture(BaseModel):
     session_id: str | None = None
     branch: str | None = None
     kind: str = "session"
+    chunks: list[Chunk] = Field(default_factory=list, max_length=50000)  # stored only where session search is on
 
 
 class Correction(BaseModel):
@@ -264,8 +272,11 @@ def brief_text(memory, q="", repo=None, scope_id=DEFAULT_SCOPE):
     return clip(text, BRIEF_CHARS)
 
 
-def create_app(memory, extractor, worker=True, public_url=None, summarizer=None, company_capture_enabled=False, company_provider_approved=False):
-    """`public_url` (the address remote agents use) enables the OAuth MCP endpoint at /mcp."""
+def create_app(memory, extractor, worker=True, public_url=None, summarizer=None, transcripts=None,
+               company_capture_enabled=False, company_provider_approved=False):
+    """`public_url` (the address remote agents use) enables the OAuth MCP endpoint at /mcp.
+    `transcripts` says which audiences have session search; by default none do."""
+    transcripts = transcripts or Transcripts(memory)
     memory.company_provider_approved = bool(company_provider_approved)
     remote, provider = create_remote_mcp(memory, public_url, lambda q, repo="", scope_id=DEFAULT_SCOPE: brief_text(memory, q, repo or None, scope_id=scope_id)) if public_url else (None, None)
     remote_app = remote.streamable_http_app() if remote else None
@@ -414,6 +425,7 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
                 branch=payload.branch,
                 session_id=payload.session_id,
                 kind=payload.kind,
+                on_insert=transcripts.recorder([chunk.model_dump() for chunk in payload.chunks], principal["scope_id"]),
             )
         except SourceConflict as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
@@ -473,6 +485,31 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
             raise HTTPException(status_code=422, detail=str(error)) from error
         response.headers["X-Archivum-Recall-Mode"] = memory.last_recall_mode
         return results
+
+    @app.get("/v1/search")
+    def search(response: Response, q: str = "", project: str = "", author: str = "", since: str = "", until: str = "", limit: int = 10,
+               current: str = "", principal=Depends(authenticate)):
+        """Redacted transcript excerpts in the caller's audience, best first."""
+        response.headers["Cache-Control"] = "no-store"
+        try:
+            return transcripts.search(q, project=project, author=author, since=since, until=until, limit=limit, current=current,
+                                      scope_id=principal["scope_id"])
+        except PermissionError as error:
+            raise HTTPException(status_code=403, detail=str(error)) from error
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+
+    @app.get("/v1/sessions/{hit_id}")
+    def session(hit_id: str, response: Response, before: int = 5, after: int = 5, principal=Depends(authenticate)):
+        """The messages around a search hit, checked against the same policy again."""
+        response.headers["Cache-Control"] = "no-store"
+        try:
+            found = transcripts.get_session(hit_id, before=before, after=after, scope_id=principal["scope_id"])
+        except PermissionError as error:
+            raise HTTPException(status_code=403, detail=str(error)) from error
+        if not found:
+            raise HTTPException(status_code=404, detail="Session not found")
+        return found
 
     @app.get("/v1/entities", dependencies=[Depends(authenticate)])
     def entities(principal=Depends(authenticate)):
@@ -587,6 +624,7 @@ def create_default_app():
         extractor,
         public_url=os.environ.get("ARCHIVUM_PUBLIC_URL") or None,
         summarizer=summarizer,
+        transcripts=Transcripts(memory, parse_audiences(os.environ.get("ARCHIVUM_SEARCH_AUDIENCES"))),
         company_capture_enabled=os.environ.get("ARCHIVUM_COMPANY_CAPTURE") == "1",
         company_provider_approved=os.environ.get("ARCHIVUM_COMPANY_PROVIDER_APPROVED") == "1",
     )

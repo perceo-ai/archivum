@@ -15,6 +15,7 @@ from .entities import entity_key, entity_matches, named_in, normalize_name
 from .migrations import run as run_migrations
 from .redaction import redact
 from .search import VectorIndex, normalized, rrf
+from .session_schema import migrate as migrate_session_search
 from .topics import normalize_topic
 
 
@@ -205,6 +206,7 @@ class Memory:
             (2, self._ensure_metadata_columns),
             (3, self._review_legacy_state),
             (4, self._ensure_company_settings),
+            (5, migrate_session_search),
         ))
         database.execute(
             "INSERT OR IGNORE INTO users(id, handle, display_name, state, workspace_role) VALUES (?, ?, ?, 'active', 'admin')",
@@ -480,7 +482,9 @@ class Memory:
         branch=None,
         session_id=None,
         kind="session",
+        on_insert=None,
     ):
+        """Store a source once. `on_insert(database, source_id)` runs in the same transaction, only when it is new."""
         if not all(isinstance(value, str) and value.strip() for value in (agent, external_id, text)):
             raise ValueError("agent, external_id and text are required")
         scope_id = require_scope(scope_id)
@@ -508,6 +512,8 @@ class Memory:
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (source_id, scope_id, agent, external_id, text, digest, timestamp(), author_id, client_id, project_id, repo_id, branch, session_id, kind),
             )
+            if on_insert:
+                on_insert(database, source_id)
             return source_id
 
     def issue_client(self, label, role, bootstrap=False, scope_id=DEFAULT_SCOPE, user_id=DEFAULT_USER, permitted_audiences=None, purpose=None):
