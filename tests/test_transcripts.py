@@ -346,6 +346,23 @@ def test_a_rewritten_transcript_adds_only_what_is_new(memory):
     assert stored("s1") == [*once, ("user", "zebra failed"), ("user", "zebra later")]
 
 
+def test_capture_never_reads_every_stored_chunk(memory):
+    on = Transcripts(memory, {"private"})
+    save(on, "one", [chunk("user", "zebra")])
+    ran = []
+
+    def store(database, source_id):
+        database.set_trace_callback(ran.append)
+        on.recorder([chunk("user", "zebra later", 1)], "private:owner")(database, source_id)
+        database.set_trace_callback(None)
+
+    memory.capture("claude", "two", "user: x", session_id="s1", on_insert=store)
+    reads = [query for query in ran if query.startswith("SELECT") and "source_chunks" in query]
+    with memory.connect() as database:
+        plans = [row[3] for query in reads for row in database.execute(f"EXPLAIN QUERY PLAN {query}")]
+    assert plans and not [step for step in plans if step.startswith("SCAN")]
+
+
 def test_deleting_a_source_erases_its_text_from_the_file(memory):
     on = Transcripts(memory, {"private"})
     for number in range(30):
