@@ -1,14 +1,18 @@
 import argparse
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
 import tempfile
+import tomllib
+from contextlib import contextmanager
 from pathlib import Path
 
 
 EVENTS = (("SessionStart", "start"), ("Stop", "stop"))
+ADAPTER = ["-m", "archivum_v2.mcp_server"]
 CHECK = "import os, sys, archivum_v2; sys.exit(not (os.environ.get('ARCHIVUM_URL') and os.environ.get('ARCHIVUM_TOKEN')))"
 
 
@@ -138,6 +142,105 @@ exec {shlex.quote(python)} "$@"
     return str(launcher)
 
 
+@contextmanager
+def undone_on_failure(*paths):
+    """Put these files back as they were if anything goes wrong inside."""
+    before = {path: (path.read_text(), path.stat().st_mode & 0o777) if path.exists() else None for path in paths}
+    try:
+        yield
+    except BaseException:
+        for path, kept in before.items():
+            if kept:
+                write_private(path, *kept)
+            else:
+                path.unlink(missing_ok=True)
+        raise
+
+
+def reason(stderr, fallback):
+    """The error a Python program ended with. Anything else it printed could hold a token, so it is not repeated."""
+    last = stderr.strip().splitlines()[-1:] or [""]
+    found = re.match(r"(?:ModuleNotFoundError|ImportError): .*|(?:Archivum unavailable: )?[\w.]*(?:Error|Exception|Timeout)\b", last[0])
+    return found.group() if found else fallback
+
+
+def registered_adapter(agent):
+    """The command, arguments and environment this agent starts the MCP adapter with, or None."""
+    try:
+        if agent == "claude":
+            path = Path.home() / ".claude.json"
+            servers = json.loads(path.read_text()).get("mcpServers", {}) if path.exists() else {}
+        else:
+            path = Path(os.environ.get("CODEX_HOME", "~/.codex")).expanduser() / "config.toml"
+            servers = tomllib.loads(path.read_text()).get("mcp_servers", {}) if path.exists() else {}
+        for server in servers.values():
+            if server.get("args") == ADAPTER:
+                return server["command"], ADAPTER, dict(server.get("env") or {})
+    except (OSError, ValueError, KeyError, AttributeError) as error:
+        raise ValueError(f"the MCP adapter's entry in {path} cannot be read") from error
+    return None
+
+
+def check_adapter(command, arguments, environment, folder):
+    """Start the MCP adapter and ask it for a brief, which only reads."""
+    import anyio
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+
+    async def ask(errors):
+        with anyio.fail_after(30):
+            server = StdioServerParameters(command=command, args=arguments, env=environment, cwd=folder)
+            async with stdio_client(server, errlog=errors) as streams, ClientSession(*streams) as session:
+                await session.initialize()
+                return await session.call_tool("brief", {})
+
+    with tempfile.TemporaryFile("w+") as errors:
+        try:
+            answer = anyio.run(ask, errors)
+        except Exception as error:
+            errors.seek(0)
+            raise ValueError(f"the MCP adapter does not start ({reason(errors.read(), 'no answer')})") from error
+    if answer.isError:
+        raise ValueError("the MCP adapter loads but gets no answer from the server; check the address, the token and the network")
+
+
+def check(path, agent, program):
+    """Run every installed hook and the MCP adapter as the agent will, but send and record nothing.
+
+    They run in an empty folder, because inside an Archivum checkout Python would load that checkout
+    and hide a broken installation, and with an empty spool and transcript. Returns what was checked."""
+    with tempfile.TemporaryDirectory(prefix="archivum-check-") as folder:
+        spool, transcript = str(Path(folder) / "spool.sqlite"), Path(folder) / "transcript.jsonl"
+        transcript.touch()
+        environment = {key: value for key, value in os.environ.items() if not key.startswith("ARCHIVUM_") and key != "PYTHONPATH"}
+        environment["ARCHIVUM_SPOOL"] = spool
+
+        def run(command, **options):
+            try:
+                return subprocess.run(command, cwd=folder, env=environment, capture_output=True, text=True, timeout=30, **options)
+            except (OSError, subprocess.TimeoutExpired) as error:
+                raise ValueError(f"an installed program does not run ({type(error).__name__})") from error
+
+        # Settings that replace the spool would have the hooks upload what really waits there.
+        seen = run([program, "-c", "import os; print(os.environ['ARCHIVUM_SPOOL'])"], input="").stdout.strip()
+        private = seen != "{}"  # what the launcher of a machine without private memory answers
+        if private and seen != spool:
+            raise ValueError("the program the hooks use does not run, or its settings name an ARCHIVUM_SPOOL, which the check must not touch")
+        event = json.dumps({"session_id": "archivum-install-check", "transcript_path": str(transcript), "cwd": folder, "source": "startup"})
+        hooks = read_settings(path)["hooks"]
+        for name, operation in (*EVENTS, ("UserPromptSubmit", "prompt")):
+            for group in hooks.get(name, []):
+                if is_ours(group, f" -m archivum_v2.hooks {operation} {agent}"):
+                    ran = run(group["hooks"][0]["command"], shell=True, input=event)
+                    if ran.returncode or "Archivum unavailable" in ran.stderr:
+                        raise ValueError(f"the {name} hook fails ({reason(ran.stderr, f'exit code {ran.returncode}')})")
+        if not private:
+            return "Checked: the hooks load. There is no private memory here, so no server was asked."
+        command, arguments, extra = registered_adapter(agent) or (program, ADAPTER, {})
+        check_adapter(command, arguments, {**environment, **extra}, folder)
+        return "Checked from an unrelated folder: the hooks and the MCP adapter load, and their address and token reach the server. Nothing was sent."
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("action", choices=("install", "uninstall"))
@@ -148,16 +251,25 @@ def main():
         path = Path.home() / ".claude" / "settings.json"
     else:
         path = Path(os.environ.get("CODEX_HOME", "~/.codex")).expanduser() / "hooks.json"
+    folder = Path.home() / ".local" / "share" / "archivum-v2"
+    standard = folder / "bin" / f"python-{args.agent}"
+    checked = ""
     try:
-        program = sys.executable
-        if args.action == "install":
-            folder = Path.home() / ".local" / "share" / "archivum-v2"
+        if args.action == "uninstall":
+            configure(path, args.agent, sys.executable, False)
+        else:
             present = own_launcher(path, args.agent)
-            standard = str(folder / "bin" / f"python-{args.agent}")
-            program = present if present and present != standard and knows_settings(present) else prepare_launcher(folder, args.agent, sys.executable, args.company)
-        configure(path, args.agent, program, args.action == "install", company=args.company)
+            with undone_on_failure(path, standard, folder / f"{args.agent}.env"):
+                program = present if present and present != str(standard) and knows_settings(present) else prepare_launcher(folder, args.agent, sys.executable, args.company)
+                configure(path, args.agent, program, True, company=args.company)
+                try:
+                    checked = check(path, args.agent, program)
+                except ValueError as error:
+                    raise ValueError(f"The new version was not kept: {error}. The previous hooks and launcher are restored.") from error
     except ValueError as error:
         raise SystemExit(str(error)) from error
+    if checked:
+        print(checked)
     print(f"Updated {path}. " + ("Review and trust the hooks in Codex /hooks." if args.agent == "codex" and args.action == "install" else ""))
 
 

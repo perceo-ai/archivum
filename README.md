@@ -428,6 +428,13 @@ needs nothing set; to change the address or token, edit that file. It installs n
 it has neither, and it keeps a launcher of your own if that supplies both. A session that
 sets both variables itself uses its own.
 
+Every install ends with a check. From an empty folder outside any checkout, it runs the exact hook
+commands from the agent's settings file, and the MCP adapter as the agent has it registered (or as
+it would run from this version). It uses an empty transcript and a throwaway spool, so it sends
+nothing and leaves waiting conversations alone. If a program does not load or the server does not
+answer, the installer puts back the previous hooks, launcher and saved settings and says why. For
+that to bring back the previous version, install each version in its own folder and keep the last one.
+
 Commands update only their own hook entries and preserve other JSON settings;
 do not move or delete this environment while hooks point at it. Installing or
 uninstalling replaces Archivum hook entries from any Python path, so reinstalling
