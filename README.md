@@ -327,6 +327,37 @@ it cannot read, write or correct them, and they are left out of its recall, brie
 entity list and entity pages. Entity summaries never include them. For everyone else,
 records take at most half the places in a search while enough ordinary facts match.
 
+### Vault pages (off by default)
+
+`ARCHIVUM_VAULT_AUDIENCES` turns vault pages on for `private`, `company` or both
+(`private,company`). Unset, nobody has them, and naming one never turns on the other.
+The server then also holds markdown pages from a Git repository edited in Obsidian. `scripts/sync_vault.py` sends the pages committed at
+HEAD: edits replace every old section, renames move, and deleted pages leave the
+index. Pages are redacted and indexed by heading, and never sent to a model.
+
+- **Whose pages they are** depends only on the sync credential and its namespace,
+  which belongs to one audience permanently. Nothing written in a page changes it.
+- **Reading needs the owner's approval for each token**, separately from sessions: the
+  `pages` permission, given the same way. Every agent, existing or new, starts without it,
+  and an agent without it gets the answers it got before. For a company agent, use
+  `POST /v1/company/clients/{id}/permissions`. From a signed-in browser, granting it asks
+  you to confirm it's you if you have not done so recently; withdrawing it never does.
+- **Redaction** covers more credential shapes than captures and leaves ordinary code such as
+  `max_retries = 5` alone. A sync names each page it altered or held back.
+- `GET /v1/pages?q=...&project=...` returns matching sections with the page's path,
+  project, links, Git revision and Git's author name (a label, not verified). The MCP
+  `recall` tools add up to five as `pages`, unless `since`, `until` or `entity` is given.
+- Where session search is also on for the same audience, the MCP `search` tools add pages
+  the same way, beside the hits and without changing them. `project` narrows both;
+  `author`, `since` and `until` leave pages out.
+- `scripts/export_vault.py` writes company summaries (lists of current company facts by
+  project) and open problems into the vault's `_generated/` folder for you to review
+  and commit. It needs a company token with the `sessions` permission, writes nothing if a
+  file has uncommitted edits, and that folder is never imported.
+
+`vault-template/` is a ready-made vault, and
+[docs/v2/vault-setup.md](docs/v2/vault-setup.md) has the setup steps.
+
 ### Importing existing assistant memories
 
 `scripts/import_memories.py` submits Claude Code auto-memory files

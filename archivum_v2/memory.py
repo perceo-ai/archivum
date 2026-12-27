@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from .entities import entity_key, entity_matches, named_in, normalize_name
-from .migrations import run as run_migrations
+from .migrations import add_vault, run as run_migrations
 from .redaction import redact
 from .search import VectorIndex, normalized, rrf
 from .session_schema import migrate as migrate_session_search
@@ -59,7 +59,7 @@ def event_time(value):
 
 
 # What the owner can approve per agent token. Every agent starts with none; the owner role has all.
-PERMISSIONS = ("sessions",)
+PERMISSIONS = ("sessions", "pages")
 RECORD_AGENT = "record"  # the source of a problem or fix that was recorded deliberately
 # The same test as `is_record`, as SQL over `facts f`.
 RECORD = f"f.kind IN ('problem', 'fix') AND (SELECT agent FROM sources WHERE id = f.source_id) = '{RECORD_AGENT}'"
@@ -217,6 +217,7 @@ class Memory:
             (3, self._review_legacy_state),
             (4, self._ensure_company_settings),
             (5, migrate_session_search),
+            (6, add_vault),
         ))
         database.execute(
             "INSERT OR IGNORE INTO users(id, handle, display_name, state, workspace_role) VALUES (?, ?, ?, 'active', 'admin')",

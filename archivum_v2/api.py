@@ -21,6 +21,8 @@ from .oauth import agent_name, consent_page, create_remote_mcp
 from .records import Records
 from .search import Embedder
 from .transcripts import Transcripts, parse_audiences
+from .vault import RECALL_PAGES, SYNC_PURPOSE, audience, parse_audiences as parse_vault_audiences, search as search_pages
+from .vault_api import vault_routes
 from .web_login import PrivateResponses, WebLogin, consent_purpose, login_router, require_verified, with_policy
 
 
@@ -302,9 +304,10 @@ def brief_text(memory, q="", repo=None, scope_id=DEFAULT_SCOPE, recent="", recor
 
 
 def create_app(memory, extractor, worker=True, public_url=None, summarizer=None, transcripts=None,
-               company_capture_enabled=False, company_provider_approved=False):
+               company_capture_enabled=False, company_provider_approved=False, vault=frozenset()):
     """`public_url` (the address remote agents use) enables the OAuth MCP endpoint at /mcp.
-    `transcripts` says which audiences have session search; by default none do."""
+    `transcripts` says which audiences have session search, and `vault` which have
+    vault pages; by default none do."""
     transcripts = transcripts or Transcripts(memory)
     records = Records(memory, transcripts)
     memory.company_provider_approved = bool(company_provider_approved)
@@ -314,7 +317,14 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
         return brief_text(memory, q, repo or None, scope_id=scope_id, recent="\n\n".join(section for section in sections if section),
                           records="sessions" in permissions)
 
-    remote, provider = create_remote_mcp(memory, public_url, make_brief, transcripts, records) if public_url else (None, None)
+    def reads_pages(principal):
+        return audience(principal["scope_id"]) in vault and "pages" in principal["permissions"]
+
+    def find_pages(q, principal, project="", limit=RECALL_PAGES):
+        return search_pages(memory, q, principal["scope_id"], limit=min(limit, RECALL_PAGES), project=project or None) if reads_pages(principal) else []
+
+    remote, provider = create_remote_mcp(memory, public_url, make_brief, transcripts, records,
+                                         find_pages=find_pages if vault else None) if public_url else (None, None)
     remote_app = remote.streamable_http_app() if remote else None
     login = WebLogin(memory, public_url) if public_url else None
 
@@ -357,13 +367,18 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
     def owner_page():
         return html_page((Path(__file__).parent / "owner.html").read_text())
 
-    def authenticate(request: Request, authorization: Annotated[str | None, Header()] = None):
+    def identify(request: Request, authorization: Annotated[str | None, Header()] = None):
         if authorization:
             principal = memory.authenticate(authorization[7:]) if authorization.startswith("Bearer ") else None
         else:
             principal = login.principal(request) if login else None
         if not principal:
             raise HTTPException(status_code=401, detail="Unauthorized")
+        return principal
+
+    def authenticate(principal=Depends(identify)):
+        if principal.get("purpose") == SYNC_PURPOSE:
+            raise HTTPException(status_code=403, detail="This credential can only sync its vault")
         return principal
 
     def owner(principal=Depends(authenticate)):
@@ -424,10 +439,20 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
     @app.post("/v1/clients/{client_id}/permissions")
     def change_permission(client_id: str, payload: PermissionChange, principal=Depends(owner)):
         """Grant or withdraw one named permission. Agents start with none; the owner role always has all."""
+        return set_permission(client_id, payload, principal, principal["scope_id"])
+
+    @app.post("/v1/company/clients/{client_id}/permissions")
+    def change_company_permission(client_id: str, payload: PermissionChange, principal=Depends(private_owner)):
+        """The same for a company agent. While company sharing is off, access can only be withdrawn."""
+        if payload.granted and not company_capture_enabled:
+            raise HTTPException(status_code=404, detail="Not found")
+        return set_permission(client_id, payload, principal, "company")
+
+    def set_permission(client_id, payload, principal, scope_id):
         if payload.granted:  # taking it away is always allowed
             require_verified(principal)
         try:
-            held = memory.set_permission(client_id, payload.permission, payload.granted, scope_id=principal["scope_id"])
+            held = memory.set_permission(client_id, payload.permission, payload.granted, scope_id=scope_id)
         except ValueError as error:
             raise HTTPException(status_code=422, detail=str(error)) from error
         if held is None:
@@ -558,6 +583,8 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
         except ValueError as error:
             raise HTTPException(status_code=422, detail=str(error)) from error
         response.headers["X-Archivum-Recall-Mode"] = memory.last_recall_mode
+        if reads_pages(principal) and not (since or until or entity):
+            response.headers["X-Archivum-Pages"] = "1"  # tells the stdio adapter to ask /v1/pages too
         return results
 
     def session_reader(principal=Depends(authenticate)):
@@ -570,6 +597,8 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
                current: str = "", principal=Depends(session_reader)):
         """Redacted transcript excerpts in the caller's audience, best first."""
         response.headers["Cache-Control"] = "no-store"
+        if reads_pages(principal) and not (author or since or until):
+            response.headers["X-Archivum-Pages"] = "1"  # as for recall: the hits themselves never change
         try:
             return transcripts.search(q, project=project, author=author, since=since, until=until, limit=limit, current=current,
                                       scope_id=principal["scope_id"])
@@ -701,9 +730,14 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
     def brief(q: str = "", repo: str = "", principal=Depends(authenticate)):
         return {"text": make_brief(q, repo, principal["scope_id"], principal["permissions"])}
 
+    if vault:
+        app.include_router(vault_routes(memory, identify, authenticate, vault, records))
+
     if remote:
         # Permissions the approval page offers, unticked, with what each lets a hosted agent read.
         offers = {"sessions": "redacted excerpts of your captured sessions, tool errors and problem records"} if transcripts.audiences else {}
+        if vault:
+            offers["pages"] = "your vault pages"
 
         def show_consent(client, params, request_id, error="", status_code=200, chosen=()):
             # same-origin, not no-referrer: with the latter browsers send "Origin: null" with the form.
@@ -783,4 +817,5 @@ def create_default_app():
         transcripts=Transcripts(memory, parse_audiences(os.environ.get("ARCHIVUM_SEARCH_AUDIENCES"))),
         company_capture_enabled=os.environ.get("ARCHIVUM_COMPANY_CAPTURE") == "1",
         company_provider_approved=os.environ.get("ARCHIVUM_COMPANY_PROVIDER_APPROVED") == "1",
+        vault=parse_vault_audiences(os.environ.get("ARCHIVUM_VAULT_AUDIENCES")),
     )
