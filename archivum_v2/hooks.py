@@ -50,6 +50,48 @@ def extract_line(line, redact_content=True):
     text = re.sub("[\ud800-\udfff]", "\ufffd", f"{prefix}{message['role']}: {content.strip()}")
     return redact(text) if redact_content else text
 
+
+# Larger records hold pasted images or whole files: only their text is of use.
+RECORD_BYTES = 1000000
+HELD_BYTES = 64000000  # a record beyond this is passed without being read
+MAX_TEXT = 1000000  # characters the server takes in one source
+CUT = " …[cut]"
+# Encoded data: one long run, or many full lines of it.
+DATA_RUN = re.compile(r"(?:data:[\w.+/-]+;base64,)?(?<![A-Za-z0-9+/_=-])[A-Za-z0-9+/_=-]{1000,}")
+DATA_LINES = re.compile(r"(?:data:[\w.+/-]+;base64,\s*)?(?<![A-Za-z0-9+/=])(?:[A-Za-z0-9+/]{60,200}={0,2}\r?\n){10,}(?:[A-Za-z0-9+/]+={0,2})?")
+
+
+def read_record(transcript):
+    """(record, whether it is oversized). An empty record that is oversized was too large to hold;
+    one without its line end is still being written."""
+    line = transcript.readline(RECORD_BYTES + 1)
+    if line.endswith(b"\n") or len(line) <= RECORD_BYTES:
+        return line, False
+    line += transcript.readline(HELD_BYTES - RECORD_BYTES)
+    if not line.endswith(b"\n") and len(line) > HELD_BYTES:
+        while part := transcript.readline(RECORD_BYTES):
+            if part.endswith(b"\n"):
+                return b"", True
+        return b"unfinished", True
+    return line, True
+
+
+def without_data(line):
+    """An oversized record without images and other encoded data; an empty one if it cannot be read."""
+    def cleaned(value):
+        if isinstance(value, str):
+            return DATA_LINES.sub("[data removed]\n", DATA_RUN.sub("[data removed]", value))
+        if isinstance(value, list):
+            return [cleaned(item) for item in value]
+        return {key: cleaned(item) for key, item in value.items()} if isinstance(value, dict) else value
+    try:
+        line = json.dumps(cleaned(json.loads(line))).encode()
+        extract_line(line, redact_content=False)
+        return line
+    except Exception:  # whatever is wrong with it, it must not hold up the rest of the session
+        return b"{}"
+
+
 # How long the start hook waits for git to name the repository.
 REPO_LOOKUP_SECONDS = 1.0
 DEFAULT_SCOPE = "private:owner"
@@ -94,6 +136,7 @@ class Spool:
                     scope_id TEXT NOT NULL DEFAULT 'private:owner',
                     destination TEXT, session_id TEXT
                 );
+                CREATE TABLE IF NOT EXISTS progress (key TEXT PRIMARY KEY, offset INTEGER NOT NULL, size INTEGER NOT NULL, warned_at REAL);
                 CREATE TABLE IF NOT EXISTS delivery (scope_id TEXT PRIMARY KEY, failing_since REAL NOT NULL, warned_at REAL);
             """)
             queue_columns = [row[1] for row in database.execute("PRAGMA table_info(queue)")]
@@ -291,38 +334,47 @@ class Spool:
             with path.open("rb") as transcript:
                 transcript.seek(offset)
                 texts = []
-                size = 0
-                limited = False
+                size = length = 0
+                limited = passed = False
+                step_ends = time.monotonic() + STEP_SECONDS
                 while True:
                     position = transcript.tell()
-                    line = transcript.readline(1000001)
-                    if not line:
+                    line, oversized = read_record(transcript)
+                    if not line and not oversized:
                         break
-                    if not line.endswith(b"\n"):
-                        if len(line) >= 1000001:
-                            raise ValueError("transcript record too large; cursor not advanced")
+                    if line and not line.endswith(b"\n"):
                         transcript.seek(position)
                         break
-                    line = readable(line)
+                    passed = passed or oversized
+                    line = without_data(readable(line)) if oversized else readable(line)
                     text = extract_line(line, redact_content=False)
+                    key_open = private_key_open
                     if text:
-                        text, private_key_open = redact_fragment(text, private_key_open)
+                        text, key_open = redact_fragment(text, private_key_open)
+                        if len(text) > MAX_TEXT:
+                            text = text[:MAX_TEXT - len(CUT)] + CUT
+                        if texts and length + 2 * len(texts) + len(text) > MAX_TEXT:  # it goes with the next step
+                            transcript.seek(position)
+                            limited = True
+                            break
                         if text:
                             texts.append(text)
                             size += len(text.encode())
+                            length += len(text)
+                    private_key_open = key_open
                     if collector:
                         collector.add(line, text, private_key_open)
-                    if size >= 200000:
+                    if size >= 200000 or time.monotonic() >= step_ends:
                         limited = True
                         break
                 end = transcript.tell()
-            if offset == 0 and end > 0 and not texts:
+            if offset == 0 and end > 0 and not texts and not limited and not passed:
                 raise ValueError("no supported conversation records; cursor not advanced")
             paused_until = paused_row[0] if paused_row else offset
             skip_private_paused = scope_id == DEFAULT_SCOPE and (private_paused_open or paused_row) and offset < paused_until
             if texts and enabled and not skip_private_paused:
                 content = "\n\n".join(texts)
-                if len(content) > 1000000:
+                if len(content) > MAX_TEXT:
                     raise ValueError("capture chunk too large; cursor not advanced")
                 external_id = f"{machine}/{key}/{offset}-{end}"
                 queue_table = "company_queue" if scope_id == "company" else "queue"
@@ -354,6 +406,32 @@ class Spool:
             if pause_open:
                 database.execute("UPDATE cursors SET private_paused_open = 1 WHERE key = ?", (key,))
             return limited and end < stat.st_size
+
+    def unmoved(self, agent, session_id, path):
+        """Before a capture: the position, if the previous Stop already left text unread there. Else None."""
+        key, stat = self._cursor_key(agent, session_id, path)
+        with sqlite3.connect(self.path, timeout=5) as database:
+            offset = (database.execute("SELECT offset FROM cursors WHERE key = ?", (key,)).fetchone() or (0,))[0]
+            before = database.execute("SELECT offset, size FROM progress WHERE key = ?", (key,)).fetchone()
+            database.execute(
+                "INSERT INTO progress(key, offset, size) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET size = excluded.size, "
+                "warned_at = CASE WHEN offset = excluded.offset THEN warned_at END, offset = excluded.offset",
+                (key, offset, stat.st_size))
+        return offset if before and before[0] == offset < before[1] else None
+
+    def stall_warning(self, agent, session_id, path, unmoved):
+        """What to show after a capture that again did not get past `unmoved`, at most hourly. Else an empty string."""
+        if unmoved is None:
+            return ""
+        key, stat = self._cursor_key(agent, session_id, path)
+        with sqlite3.connect(self.path, timeout=5) as database:
+            offset = (database.execute("SELECT offset FROM cursors WHERE key = ?", (key,)).fetchone() or (0,))[0]
+            warned = database.execute("SELECT warned_at FROM progress WHERE key = ?", (key,)).fetchone()[0]
+            if offset != unmoved or (warned is not None and wall_clock() - warned < WARN_AGAIN_SECONDS):
+                return ""
+            database.execute("UPDATE progress SET warned_at = ? WHERE key = ?", (wall_clock(), key))
+        return (f"Archivum: this conversation is not being saved any more. Its last {(stat.st_size - offset) // 1024 + 1} KB are only on "
+                "this machine, because something in the transcript cannot be read.")
 
     def pending(self, destination=None, limit=-1, scope_id=DEFAULT_SCOPE, credential_id=None):
         """Queued chunks bound to this destination.
@@ -421,9 +499,12 @@ class Spool:
             database.execute("DELETE FROM queue_chunks WHERE external_id NOT IN (SELECT external_id FROM queue UNION ALL SELECT external_id FROM company_queue)")
 
 
-def send_pending(spool, base_url, token, scope_id=DEFAULT_SCOPE, credential_id=None):
+def send_pending(spool, base_url, token, scope_id=DEFAULT_SCOPE, credential_id=None, deadline=None):
+    """Upload up to five waiting pieces; after `deadline` no further one is started."""
     with httpx.Client(timeout=2) as client:
         for item in spool.pending(base_url, limit=5, scope_id=scope_id, credential_id=credential_id):
+            if deadline is not None and time.monotonic() >= deadline:
+                return
             response = client.post(f"{base_url}/v1/sources", headers={"Authorization": f"Bearer {token}"}, json=item)
             response.raise_for_status()
             spool.ack(item["external_id"])
@@ -497,9 +578,24 @@ def last_reply(path):
     return None
 
 
+# Agents stop a hook after 15 seconds. A long backlog is taken in short steps, each saved on its own and
+# leaving the spool free for other sessions in between; what is left over goes with the next Stop.
+STEP_SECONDS = 1.0
+CAPTURE_SECONDS = 5.0
+STOP_SENDING_SECONDS = 9.0
+
+
 def capture_all(spool, agent, session_id, path, destination=None, **policy):
-    while spool.capture(agent, session_id, path, destination, **policy):
+    deadline = time.monotonic() + CAPTURE_SECONDS
+    while spool.capture(agent, session_id, path, destination, **policy) and time.monotonic() < deadline:
         pass
+
+
+def unwritable(error):
+    """What to show when nothing can be saved on this machine, e.g. on a full disk, or an empty string."""
+    if isinstance(error, sqlite3.Error) and "locked" not in str(error):
+        return "Archivum: conversations cannot be saved on this machine: its spool cannot be written. The disk may be full."
+    return ""
 
 
 def git_files(start):
@@ -592,6 +688,7 @@ def run_company(operation, agent, event, scope_id, spool_path):
 
 
 def main():
+    started = time.monotonic()
     operation, agent = sys.argv[1:3]
     event = json.load(sys.stdin)
     base_url = os.environ.get("ARCHIVUM_URL", "").rstrip("/")
@@ -601,9 +698,16 @@ def main():
     spool_path = Path(os.environ.get("ARCHIVUM_SPOOL", "~/.local/share/archivum-v2/spool.sqlite")).expanduser()
     if run_company(operation, agent, event, scope_id, spool_path):
         return
-    spool = Spool(spool_path)
+    try:
+        spool = Spool(spool_path)
+    except sqlite3.Error as error:
+        if operation != "stop":
+            raise
+        print(f"Archivum unavailable: {type(error).__name__}", file=sys.stderr)
+        print(json.dumps({"systemMessage": unwritable(error)} if unwritable(error) else {}))
+        return
     search = os.environ.get("ARCHIVUM_SESSION_SEARCH") == "1"
-    warning = ""
+    warning = stalled = ""
     policy = {
         "scope_id": scope_id,
         "project_id": os.environ.get("ARCHIVUM_PROJECT_ID") or None,
@@ -640,16 +744,15 @@ def main():
                 cwd = event.get("cwd") or ""
                 policy["repo_id"] = policy["repo_id"] or repo_identity(git_files(Path(cwd))[1] if cwd else None)
                 policy["branch"] = policy["branch"] or (git_branch(cwd) if cwd else None)
-            capture_all(
-                spool,
-                agent,
-                event["session_id"],
-                event["transcript_path"],
-                base_url or None,
-                **policy,
-                enabled=not paused,
-                search=search,
-            )
+            session = agent, event["session_id"], event["transcript_path"]
+            unmoved = None
+            with suppress(sqlite3.Error):  # watching the position must never get in the way of capture
+                unmoved = None if paused else spool.unmoved(*session)
+            try:
+                capture_all(spool, *session, base_url or None, **policy, enabled=not paused, search=search)
+            finally:
+                with suppress(sqlite3.Error, OSError):
+                    stalled = warning = spool.stall_warning(*session, unmoved)
         if paused:
             print("{}")
             return
@@ -665,11 +768,12 @@ def main():
             lookup.start()
             deadline = time.monotonic() + REPO_LOOKUP_SECONDS
         try:
-            send_pending(spool, base_url, token, scope_id=scope_id, credential_id=policy["credential_id"])
+            send_pending(spool, base_url, token, scope_id=scope_id, credential_id=policy["credential_id"],
+                         deadline=started + STOP_SENDING_SECONDS if operation == "stop" else None)
         except httpx.HTTPError as error:
-            warning = delivery_warning(spool, scope_id, base_url, error, operation == "start")
+            warning = delivery_warning(spool, scope_id, base_url, error, operation == "start") or stalled
             raise
-        warning = delivery_warning(spool, scope_id, base_url, None, operation == "start")
+        warning = delivery_warning(spool, scope_id, base_url, None, operation == "start") or stalled
         if operation == "start":
             params = {"q": Path(cwd).name}
             lookup.join(max(0.0, deadline - time.monotonic()))
@@ -681,7 +785,9 @@ def main():
             print(start_answer(warning, brief) if warning else brief)
         else:
             print(json.dumps({"systemMessage": warning}) if warning else "{}")
-    except (ValueError, OSError, httpx.HTTPError, KeyError) as error:
+    except (ValueError, OSError, httpx.HTTPError, KeyError, sqlite3.Error) as error:
+        if operation == "stop":
+            warning = unwritable(error) or warning
         print(f"Archivum unavailable: {type(error).__name__}; queued captures remain local.", file=sys.stderr)
         if operation == "stop":
             print(json.dumps({"systemMessage": warning}) if warning else "{}")
