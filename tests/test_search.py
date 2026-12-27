@@ -186,6 +186,25 @@ def test_vector_backfill_does_not_batch_company_and_private_text(tmp_path):
     assert memory.facts_without_vectors(embedder.model, 10, scope_id="company")[0]["text"] == "Company flight to Osaka"
 
 
+def test_vector_backfill_embeds_company_text_only_with_provider_approval(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    embedder = FakeEmbedder()
+    memory.attach_embedder(embedder)
+    private = memory.capture("manual", "private", "Private trip")
+    memory.apply(private, [{"text": "Private flight to Tokyo", "topic": "owner:trip"}])
+    company = memory.capture("manual", "company", "Company trip", scope_id="company")
+    memory.apply(company, [{"text": "Company flight to Osaka", "topic": "project:hexera:trip"}], scope_id="company")
+
+    embed_pending(memory, embedder, company_provider_approved=True)
+
+    embedded_texts = [text for batch, _ in embedder.calls for text in batch]
+    assert embedded_texts == [
+        "owner:trip Private flight to Tokyo",
+        "project:hexera:trip Company flight to Osaka",
+    ]
+    assert memory.facts_without_vectors(embedder.model, 10, scope_id="company") == []
+
+
 def test_company_recall_reports_keyword_when_no_company_vectors_exist(tmp_path):
     memory = Memory(tmp_path / "brain.sqlite")
     embedder = FakeEmbedder()
@@ -198,6 +217,24 @@ def test_company_recall_reports_keyword_when_no_company_vectors_exist(tmp_path):
 
     assert texts(memory.recall("Osaka", scope_id="company")) == ["Company flight to Osaka"]
     assert memory.last_recall_mode == "keyword"
+
+
+def test_company_query_embeddings_require_provider_approval(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    embedder = FakeEmbedder()
+    memory.attach_embedder(embedder)
+    company = memory.capture("manual", "company", "Company trip", scope_id="company")
+    memory.apply(company, [{"text": "Company flight to Osaka", "topic": "project:hexera:trip"}], scope_id="company")
+    company_id = memory.recall("Osaka", scope_id="company")[0]["id"]
+    memory.store_vectors(embedder.model, [(company_id, [1.0, 0.0, 0.0, 0.0], "project:hexera:trip")])
+
+    assert memory.recall("airplane", scope_id="company") == []
+    assert embedder.calls == []
+    memory.company_provider_approved = True
+
+    assert texts(memory.recall("airplane", scope_id="company")) == ["Company flight to Osaka"]
+    assert embedder.calls[-1][0] == ["airplane"]
+    assert memory.last_recall_mode == "hybrid"
 
 
 def test_loaded_vector_snapshot_survives_another_scope_load(tmp_path):

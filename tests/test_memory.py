@@ -130,12 +130,71 @@ def test_owner_topics_are_normalized_to_the_authenticated_author(memory):
     assert {fact["topic"] for fact in results} == {"person:alice:editor", "person:bob:editor"}
 
 
+def test_identical_personal_claims_do_not_dedup_across_authors(memory):
+    memory.upsert_user("alice", "Alice", workspace_role="member")
+    memory.upsert_user("bob", "Bob", workspace_role="member")
+    alice = memory.capture("manual", "alice-same", "Alice editor", scope_id="company", author_id="alice")
+    bob = memory.capture("manual", "bob-same", "Bob editor", scope_id="company", author_id="bob")
+
+    memory.apply(alice, [{"text": "I prefer vim", "topic": "owner:editor"}], scope_id="company")
+    memory.apply(bob, [{"text": "I prefer vim", "topic": "owner:editor"}], scope_id="company")
+
+    results = memory.recall("vim", scope_id="company")
+    assert len(results) == 2
+    assert {fact["author_id"] for fact in results} == {"alice", "bob"}
+    assert {fact["topic"] for fact in results} == {"person:alice:editor", "person:bob:editor"}
+
+
+def test_person_topic_from_another_author_is_rewritten_to_source_author(memory):
+    memory.upsert_user("alice", "Alice", workspace_role="member")
+    memory.upsert_user("bob", "Bob", workspace_role="member")
+    bob = memory.capture("manual", "bob-forged", "Bob editor", scope_id="company", author_id="bob")
+
+    memory.apply(bob, [{"text": "I prefer emacs", "topic": "person:alice:editor"}], scope_id="company")
+
+    fact = memory.recall("emacs", scope_id="company")[0]
+    assert fact["author_id"] == "bob"
+    assert fact["topic"] == "person:bob:editor"
+
+
+def test_private_duplicate_detection_ignores_extracted_topic(memory):
+    first = memory.capture("manual", "private-one", "same statement")
+    second = memory.capture("manual", "private-two", "same statement again")
+    third = memory.capture("manual", "private-three", "same statement final")
+
+    memory.apply(first, [{"text": "The owner keeps one duplicate", "topic": "owner:first"}])
+    memory.apply(second, [{"text": "The owner keeps one duplicate", "topic": "project:other:first"}])
+    memory.apply(third, [{"text": "The owner keeps one duplicate", "topic": None}])
+
+    results = memory.recall("duplicate")
+    assert len(results) == 1
+    assert results[0]["text"] == "The owner keeps one duplicate"
+
+
+def test_private_newer_same_text_replaces_across_topics(memory):
+    first = memory.capture("manual", "private-old", "old statement")
+    second = memory.capture("manual", "private-new", "new statement")
+
+    memory.apply(first, [{"text": "The owner uses vim", "topic": "owner:editor", "occurred_at": "2026-01-01"}])
+    memory.apply(second, [{"text": "The owner uses vim", "topic": "project:tools:editor", "occurred_at": "2026-02-01"}])
+
+    results = memory.recall("vim")
+    assert len(results) == 1
+    assert results[0]["topic"] == "project:tools:editor"
+
+
 def test_disabled_users_cannot_authenticate_clients(memory):
     memory.upsert_user("bob", "Bob", workspace_role="member")
     client = memory.issue_client("bob laptop", "agent", scope_id="private:bob", user_id="bob")
     assert memory.authenticate(client["token"]) is not None
     memory.upsert_user("bob", "Bob", state="disabled", workspace_role="member")
     assert memory.authenticate(client["token"]) is None
+
+
+def test_owner_user_cannot_be_disabled(memory):
+    with pytest.raises(ValueError, match="owner cannot be disabled"):
+        memory.upsert_user("owner", "Owner", state="disabled", workspace_role="admin")
+    assert memory.users()[0]["state"] == "active"
 
 
 def test_private_clients_must_match_their_user_scope(memory):
@@ -286,6 +345,20 @@ def test_legacy_migration_links_clients_and_clears_reviewed_state(tmp_path):
         assert database.execute("SELECT COUNT(*) FROM fact_vectors").fetchone()[0] == 0
         assert database.execute("SELECT COUNT(*) FROM oauth_tokens").fetchone()[0] == 0
         assert database.execute("PRAGMA user_version").fetchone()[0] == CURRENT_SCHEMA_VERSION
+
+
+def test_schema_version_four_adds_restartable_company_settings(tmp_path):
+    path = tmp_path / "settings.sqlite"
+    memory = Memory(path)
+    memory.set_company_capture_paused(True)
+    assert memory.company_capture_paused()
+
+    restarted = Memory(path)
+
+    assert restarted.company_capture_paused()
+    with sqlite3.connect(path) as database:
+        assert database.execute("PRAGMA user_version").fetchone()[0] == CURRENT_SCHEMA_VERSION
+        assert database.execute("SELECT value FROM company_settings WHERE key = 'capture_paused'").fetchone()[0] == "1"
 
 
 def test_interrupted_source_rebuild_can_restart_from_leftover_temp_table(tmp_path):

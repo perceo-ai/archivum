@@ -48,6 +48,14 @@ def require_capture_scope(scope_id):
     return scope_id
 
 
+def canonical_repo(value):
+    canonical = (value or "").strip().lower().rstrip("/").removesuffix(".git")
+    canonical = canonical.removeprefix("https://").removeprefix("http://").removeprefix("ssh://").removeprefix("git@")
+    if ":" in canonical and "/" in canonical:
+        canonical = canonical.replace(":", "/", 1)
+    return canonical
+
+
 class Spool:
     def __init__(self, path):
         self.path = Path(path)
@@ -63,6 +71,7 @@ class Spool:
                     private_paused_open INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE TABLE IF NOT EXISTS queue (external_id TEXT PRIMARY KEY, agent TEXT NOT NULL, text TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS company_queue (external_id TEXT PRIMARY KEY, agent TEXT NOT NULL, text TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS queue_metadata (
                     external_id TEXT PRIMARY KEY REFERENCES queue(external_id) ON DELETE CASCADE,
                     scope_id TEXT NOT NULL DEFAULT 'private:owner',
@@ -70,6 +79,11 @@ class Spool:
                     branch TEXT, kind TEXT NOT NULL DEFAULT 'session'
                 );
                 CREATE TABLE IF NOT EXISTS queue_destinations (external_id TEXT PRIMARY KEY, destination TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS paused_sessions (
+                    key TEXT PRIMARY KEY, offset INTEGER NOT NULL,
+                    scope_id TEXT NOT NULL DEFAULT 'private:owner',
+                    destination TEXT, session_id TEXT
+                );
             """)
             queue_columns = [row[1] for row in database.execute("PRAGMA table_info(queue)")]
             if len(queue_columns) > 3:
@@ -94,8 +108,22 @@ class Spool:
                 for name, kind in additions:
                     if name not in columns:
                         database.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
+            database.execute("""
+                INSERT OR IGNORE INTO company_queue(external_id, agent, text)
+                SELECT q.external_id, q.agent, q.text
+                FROM queue q JOIN queue_metadata m ON m.external_id = q.external_id
+                WHERE m.scope_id = 'company'
+            """)
+            database.execute("""
+                DELETE FROM queue
+                WHERE external_id IN (SELECT external_id FROM queue_metadata WHERE scope_id = 'company')
+            """)
             database.execute("INSERT OR IGNORE INTO settings VALUES ('machine', ?)", (uuid.uuid4().hex,))
         self.path.chmod(0o600)
+
+    @staticmethod
+    def _session_key(agent, session_id, path):
+        return hashlib.sha256(f"{agent}:{session_id}:{Path(path).resolve()}".encode()).hexdigest()
 
     @staticmethod
     def _cursor_key(agent, session_id, path):
@@ -103,6 +131,19 @@ class Spool:
         stat = path.stat()
         key = hashlib.sha256(f"{agent}:{session_id}:{path.resolve()}:{stat.st_dev}:{stat.st_ino}".encode()).hexdigest()
         return key, stat
+
+    @staticmethod
+    def _remember_pause(database, session_key, offset, scope_id, destination, session_id):
+        database.execute(
+            "INSERT INTO paused_sessions(key, offset, scope_id, destination, session_id) VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET offset = excluded.offset, scope_id = excluded.scope_id, "
+            "destination = excluded.destination, session_id = excluded.session_id",
+            (session_key, offset, scope_id, destination, session_id),
+        )
+
+    @staticmethod
+    def _forget_pause(database, session_key):
+        database.execute("DELETE FROM paused_sessions WHERE key = ?", (session_key,))
 
     def mark_session(
         self,
@@ -124,17 +165,29 @@ class Spool:
             raise ValueError("company capture requires destination, project, repo and credential policy")
         if scope_id == "company" and not company_enabled:
             raise ValueError("company capture is disabled")
-        key, stat = self._cursor_key(agent, session_id, path)
+        session_key = self._session_key(agent, session_id, path)
+        try:
+            key, stat = self._cursor_key(agent, session_id, path)
+        except OSError:
+            if (scope_id == DEFAULT_SCOPE and paused) or scope_id == "company":
+                with sqlite3.connect(self.path, timeout=5) as database:
+                    database.execute("BEGIN IMMEDIATE")
+                    self._remember_pause(database, session_key, 0, scope_id, destination, session_id)
+                return
+            raise
         with sqlite3.connect(self.path, timeout=5) as database:
             database.execute("BEGIN IMMEDIATE")
             row = database.execute(
                 "SELECT scope_id, destination, session_id, private_paused_open FROM cursors WHERE key = ?",
                 (key,),
             ).fetchone()
+            paused_row = database.execute("SELECT offset FROM paused_sessions WHERE key = ?", (session_key,)).fetchone()
             if scope_id == DEFAULT_SCOPE:
                 if row and row[0] != DEFAULT_SCOPE:
                     raise ValueError("session scope changed; cursor not advanced")
-                if paused or (row and row[3]):
+                if paused:
+                    self._remember_pause(database, session_key, stat.st_size, scope_id, destination, session_id)
+                if paused or (row and row[3]) or paused_row:
                     database.execute(
                         "INSERT INTO cursors(key, offset, scope_id, destination, session_id, private_key_open, private_paused_open) "
                         "VALUES (?, ?, ?, ?, ?, 0, ?) "
@@ -143,6 +196,8 @@ class Spool:
                         "private_paused_open = excluded.private_paused_open",
                         (key, stat.st_size, scope_id, destination, session_id, int(paused)),
                     )
+                    if not paused:
+                        self._forget_pause(database, session_key)
                 return
             if row and (row[0] != scope_id or row[1] != destination or row[2] != session_id):
                 raise ValueError("session scope changed; cursor not advanced")
@@ -178,6 +233,7 @@ class Spool:
         if scope_id == "company" and not company_enabled:
             raise ValueError("company capture is disabled")
         path = Path(path)
+        session_key = self._session_key(agent, session_id, path)
         key, stat = self._cursor_key(agent, session_id, path)
         with sqlite3.connect(self.path, timeout=5) as database:
             database.execute("BEGIN IMMEDIATE")
@@ -186,11 +242,16 @@ class Spool:
                 "SELECT offset, private_key_open, scope_id, destination, session_id, private_paused_open FROM cursors WHERE key = ?",
                 (key,),
             ).fetchone()
-            if scope_id == "company" and row is None:
+            paused_row = database.execute("SELECT offset, scope_id, destination, session_id FROM paused_sessions WHERE key = ?", (session_key,)).fetchone()
+            if scope_id == "company" and row is None and not paused_row:
                 raise ValueError("company capture requires start marker; cursor not advanced")
-            offset = row[0] if row else 0
+            if scope_id == "company" and paused_row and (paused_row[1] != scope_id or paused_row[2] != destination or paused_row[3] != session_id):
+                raise ValueError("session scope changed; cursor not advanced")
+            offset = row[0] if row else paused_row[0] if paused_row else 0
             private_key_open = bool(row[1]) if row else False
             private_paused_open = bool(row[5]) if row else False
+            if scope_id == DEFAULT_SCOPE and paused_row and row is None:
+                offset = max(offset, paused_row[0])
             if row and row[2] != scope_id:
                 raise ValueError("session scope changed; cursor not advanced")
             if scope_id == "company" and row and (row[3] != destination or row[4] != session_id):
@@ -224,14 +285,16 @@ class Spool:
                 end = transcript.tell()
             if offset == 0 and end > 0 and not texts:
                 raise ValueError("no supported conversation records; cursor not advanced")
-            skip_private_paused = scope_id == DEFAULT_SCOPE and private_paused_open
+            paused_until = paused_row[0] if paused_row else offset
+            skip_private_paused = scope_id == DEFAULT_SCOPE and (private_paused_open or paused_row) and offset < paused_until
             if texts and enabled and not skip_private_paused:
                 content = "\n\n".join(texts)
                 if len(content) > 1000000:
                     raise ValueError("capture chunk too large; cursor not advanced")
                 external_id = f"{machine}/{key}/{offset}-{end}"
+                queue_table = "company_queue" if scope_id == "company" else "queue"
                 database.execute(
-                    "INSERT OR IGNORE INTO queue(external_id, agent, text) VALUES (?, ?, ?)",
+                    f"INSERT OR IGNORE INTO {queue_table}(external_id, agent, text) VALUES (?, ?, ?)",
                     (external_id, agent, content),
                 )
                 database.execute(
@@ -241,12 +304,20 @@ class Spool:
                 )
                 if destination:
                     database.execute("INSERT OR IGNORE INTO queue_destinations VALUES (?, ?)", (external_id, destination))
+            if scope_id == DEFAULT_SCOPE and not enabled:
+                self._remember_pause(database, session_key, end, scope_id, destination, session_id)
+                pause_open = 1
+            else:
+                self._forget_pause(database, session_key)
+                pause_open = 0
             database.execute(
                 "INSERT INTO cursors(key, offset, scope_id, destination, session_id, private_key_open, private_paused_open) VALUES (?, ?, ?, ?, ?, ?, 0) "
                 "ON CONFLICT(key) DO UPDATE SET offset = excluded.offset, scope_id = excluded.scope_id, destination = excluded.destination, "
                 "session_id = excluded.session_id, private_key_open = excluded.private_key_open, private_paused_open = 0",
                 (key, end, scope_id, destination, session_id, int(private_key_open)),
             )
+            if pause_open:
+                database.execute("UPDATE cursors SET private_paused_open = 1 WHERE key = ?", (key,))
             return limited and end < stat.st_size
 
     def pending(self, destination=None, limit=-1, scope_id=DEFAULT_SCOPE, credential_id=None):
@@ -258,9 +329,11 @@ class Spool:
         """
         scope_id = require_capture_scope(scope_id)
         if scope_id == "company":
+            queue_table = "company_queue"
             where = "d.destination = ? AND COALESCE(m.scope_id, 'private:owner') = ? AND m.client_id = ?"
             values = (destination, scope_id, credential_id, limit)
         else:
+            queue_table = "queue"
             where = "(d.destination IS NULL OR d.destination = ?) AND COALESCE(m.scope_id, 'private:owner') = ?"
             values = (destination, scope_id, limit)
         with sqlite3.connect(self.path) as database:
@@ -268,7 +341,7 @@ class Spool:
             return [dict(row) for row in database.execute(
                 "SELECT q.external_id, q.agent, q.text, COALESCE(m.scope_id, 'private:owner') AS scope_id, "
                 "m.project_id, m.repo_id, m.client_id, m.session_id, m.branch, COALESCE(m.kind, 'session') AS kind "
-                "FROM queue q LEFT JOIN queue_destinations d ON d.external_id = q.external_id "
+                f"FROM {queue_table} q LEFT JOIN queue_destinations d ON d.external_id = q.external_id "
                 "LEFT JOIN queue_metadata m ON m.external_id = q.external_id "
                 f"WHERE {where} ORDER BY q.rowid LIMIT ?",
                 values,
@@ -277,6 +350,7 @@ class Spool:
     def ack(self, external_id):
         with sqlite3.connect(self.path) as database:
             database.execute("DELETE FROM queue WHERE external_id = ?", (external_id,))
+            database.execute("DELETE FROM company_queue WHERE external_id = ?", (external_id,))
             database.execute("DELETE FROM queue_metadata WHERE external_id = ?", (external_id,))
             database.execute("DELETE FROM queue_destinations WHERE external_id = ?", (external_id,))
 
@@ -347,6 +421,29 @@ def repo_name(cwd):
     return name or None
 
 
+def repo_remote(cwd):
+    """Canonical remote for a checkout, or None when the checkout cannot be verified."""
+    def git(*args):
+        try:
+            result = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, timeout=0.5)
+        except (OSError, subprocess.SubprocessError):
+            return ""
+        return result.stdout.strip() if result.returncode == 0 else ""
+
+    if not cwd or not Path(cwd).is_dir():
+        return None
+    _toplevel, origin = git_files(Path(cwd))
+    if origin is None:
+        origin = git("remote", "get-url", "origin")
+    return canonical_repo(origin) or None
+
+
+def require_company_checkout(cwd, repo_id):
+    actual, expected = repo_remote(cwd), canonical_repo(repo_id)
+    if not actual or actual != expected:
+        raise ValueError("company capture requires a registered checkout")
+
+
 def main():
     operation, agent = sys.argv[1:3]
     event = json.load(sys.stdin)
@@ -365,6 +462,8 @@ def main():
         "company_enabled": company_enabled,
     }
     try:
+        if scope_id == "company" and company_enabled:
+            require_company_checkout(event.get("cwd") or "", policy["repo_id"])
         if operation == "start" and event.get("transcript_path") and event.get("session_id"):
             if scope_id == DEFAULT_SCOPE:
                 try:

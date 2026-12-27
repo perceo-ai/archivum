@@ -88,6 +88,52 @@ def run_hook(operation, url, token, spool, transcript, session="session", extra_
     )
 
 
+def test_company_hook_captures_transcript_created_after_start(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    memory.upsert_user("alice", "Alice")
+    project = memory.upsert_project("project-a", "Project A")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "remote", "add", "origin", "https://github.com/hexera/project-a.git"], check=True, capture_output=True)
+    memory.map_repo("github.com/hexera/project-a", project["id"])
+    company = memory.issue_client("company", "agent", scope_id="company", user_id="alice")
+    app = create_app(memory, lambda text, candidates: [], worker=False, company_capture_enabled=True)
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(10)
+    port = listener.getsockname()[1]
+    server = uvicorn.Server(uvicorn.Config(app, log_level="error"))
+    thread = threading.Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 10
+    while not server.started and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert server.started
+    try:
+        url = f"http://127.0.0.1:{port}"
+        transcript = repo / "session.jsonl"
+        spool = tmp_path / "spool.sqlite"
+        env = {
+            "ARCHIVUM_SCOPE": "company",
+            "ARCHIVUM_COMPANY_CAPTURE": "1",
+            "ARCHIVUM_PROJECT_ID": project["id"],
+            "ARCHIVUM_REPO_ID": "github.com/hexera/project-a",
+            "ARCHIVUM_CLIENT_ID": company["id"],
+        }
+
+        run_hook("start", url, company["token"], spool, transcript, extra_env=env)
+        append_transcript(transcript, "user", "company text created after start")
+        run_hook("stop", url, company["token"], spool, transcript, extra_env=env)
+
+        assert [source["text"] for source in memory.sources(scope_id="company")] == ["user: company text created after start"]
+    finally:
+        server.should_exit = True
+        thread.join(timeout=10)
+        listener.close()
+        assert not thread.is_alive()
+
+
 def materialize_main_hooks(tmp_path):
     root = tmp_path / "main-hooks"
     package = root / "archivum_v2"
@@ -279,6 +325,58 @@ def test_paused_private_turn_interrupted_before_stop_is_skipped_after_restart(ru
 
     stored = [source["text"] for source in memory.sources()]
     assert stored == ["user: unpaused private fact"]
+    assert all("paused private secret" not in text for text in stored)
+
+
+def test_first_unpaused_stop_after_pause_is_captured(running_server, tmp_path):
+    url, memory, extractor, token = running_server
+    transcript = tmp_path / "session.jsonl"
+    transcript.write_text("")
+    spool = tmp_path / "spool.sqlite"
+
+    run_hook("start", url, token, spool, transcript, extra_env={"ARCHIVUM_OFF": "1"})
+    append_transcript(transcript, "user", "paused private discarded")
+    run_hook("stop", url, token, spool, transcript, extra_env={"ARCHIVUM_OFF": "1"})
+    append_transcript(transcript, "user", "first unpaused private kept")
+    run_hook("stop", url, token, spool, transcript)
+
+    stored = [source["text"] for source in memory.sources()]
+    assert stored == ["user: first unpaused private kept"]
+    assert all("paused private discarded" not in text for text in stored)
+
+
+def test_paused_private_turn_with_late_transcript_is_skipped_after_restart(running_server, tmp_path):
+    url, memory, extractor, token = running_server
+    transcript = tmp_path / "session.jsonl"
+    spool = tmp_path / "spool.sqlite"
+
+    run_hook("start", url, token, spool, transcript, extra_env={"ARCHIVUM_OFF": "1"})
+    append_transcript(transcript, "user", "late paused private secret")
+    run_hook("start", url, token, spool, transcript)
+    append_transcript(transcript, "user", "late unpaused private fact")
+    run_hook("stop", url, token, spool, transcript)
+
+    stored = [source["text"] for source in memory.sources()]
+    assert stored == ["user: late unpaused private fact"]
+    assert all("late paused private secret" not in text for text in stored)
+
+
+def test_second_paused_private_turn_interrupted_after_finished_pause_is_skipped(running_server, tmp_path):
+    url, memory, extractor, token = running_server
+    transcript = tmp_path / "session.jsonl"
+    transcript.write_text("")
+    spool = tmp_path / "spool.sqlite"
+
+    run_hook("start", url, token, spool, transcript, extra_env={"ARCHIVUM_OFF": "1"})
+    append_transcript(transcript, "user", "first finished paused private secret")
+    run_hook("stop", url, token, spool, transcript, extra_env={"ARCHIVUM_OFF": "1"})
+    append_transcript(transcript, "user", "second interrupted paused private secret")
+    run_hook("start", url, token, spool, transcript)
+    append_transcript(transcript, "user", "after second pause private fact")
+    run_hook("stop", url, token, spool, transcript)
+
+    stored = [source["text"] for source in memory.sources()]
+    assert stored == ["user: after second pause private fact"]
     assert all("paused private secret" not in text for text in stored)
 
 

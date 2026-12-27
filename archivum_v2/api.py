@@ -13,7 +13,7 @@ from pydantic import BaseModel, Field
 
 from .entities import Summarizer
 from .extraction import Extractor, parse_extra_body
-from .memory import DEFAULT_SCOPE, Memory, SourceConflict
+from .memory import DEFAULT_SCOPE, Memory, SourceConflict, canonical_repo
 from .oauth import consent_page, create_remote_mcp
 from .search import Embedder
 
@@ -53,6 +53,27 @@ class ClientRequest(BaseModel):
     role: str
 
 
+class CompanyUserRequest(BaseModel):
+    handle: str = Field(min_length=1, max_length=63)
+    display_name: str = Field(min_length=1, max_length=100)
+    state: str | None = None
+    workspace_role: str = "member"
+
+
+class CompanyProjectRequest(BaseModel):
+    slug: str = Field(min_length=1, max_length=63)
+    label: str = Field(min_length=1, max_length=100)
+
+
+class CompanyRepoMappingRequest(BaseModel):
+    repo: str = Field(min_length=1, max_length=300)
+    project: str = Field(min_length=1, max_length=200)
+
+
+class CompanyCapturePauseRequest(BaseModel):
+    paused: bool
+
+
 class Merge(BaseModel):
     into: str = Field(min_length=1, max_length=200)
 
@@ -76,9 +97,9 @@ def next_piece(text, start, limit=PIECE_CHARS):
     return line_break + 1 if line_break > start else end
 
 
-def process_pending(memory, extractor):
+def process_pending(memory, extractor, company_provider_approved=False):
     for source in memory.pending(due_only=True):
-        if source.get("scope_id", DEFAULT_SCOPE) != DEFAULT_SCOPE:
+        if source.get("scope_id", DEFAULT_SCOPE) != DEFAULT_SCOPE and not company_provider_approved:
             continue
         text, start = source["text"], source["processed"]
         try:
@@ -88,21 +109,36 @@ def process_pending(memory, extractor):
                 end = next_piece(text, start)
                 piece = text[start:end]
                 scope_id = source.get("scope_id", "private:owner")
-                memory.apply(source["id"], extractor(piece, memory.candidates(piece, limit=100, scope_id=scope_id)), processed=end, scope_id=scope_id)
+                active_extractor = (
+                    extractor.with_context(source_context(source))
+                    if scope_id != DEFAULT_SCOPE and hasattr(extractor, "with_context")
+                    else extractor
+                )
+                memory.apply(source["id"], active_extractor(piece, memory.candidates(piece, limit=100, scope_id=scope_id)), processed=end, scope_id=scope_id)
                 start = end
         except Exception as error:
             memory.failure(source["id"], f"extraction failed: {type(error).__name__}",
                            back_off=not isinstance(error, httpx.ConnectError))
 
 
-def embed_pending(memory, embedder, batch=32, max_batches=None):
+def source_context(source):
+    return {
+        key: str(source[key])
+        for key in ("scope_id", "author_id", "project_id", "repo_id")
+        if source.get(key)
+    }
+
+
+def embed_pending(memory, embedder, batch=32, max_batches=None, company_provider_approved=False):
     """Store vectors for current facts that have none for the embedder's model."""
-    for _ in itertools.count() if max_batches is None else range(max_batches):
-        pending = memory.facts_without_vectors(embedder.model, batch, scope_id=DEFAULT_SCOPE)
-        if not pending:
-            return
-        vectors = embedder([f"{fact['topic'] or ''} {fact['text']}".strip() for fact in pending], timeout=EMBED_BATCH_TIMEOUT)
-        memory.store_vectors(embedder.model, [(fact["id"], vector, fact["topic"]) for fact, vector in zip(pending, vectors)])
+    scopes = [DEFAULT_SCOPE] + (["company"] if company_provider_approved else [])
+    for scope_id in scopes:
+        for _ in itertools.count() if max_batches is None else range(max_batches):
+            pending = memory.facts_without_vectors(embedder.model, batch, scope_id=scope_id)
+            if not pending:
+                break
+            vectors = embedder([f"{fact['topic'] or ''} {fact['text']}".strip() for fact in pending], timeout=EMBED_BATCH_TIMEOUT)
+            memory.store_vectors(embedder.model, [(fact["id"], vector, fact["topic"]) for fact, vector in zip(pending, vectors)])
 
 
 def summarize_dirty(memory, summarizer, limit=SUMMARIES_PER_CYCLE):
@@ -123,14 +159,15 @@ def summarize_dirty(memory, summarizer, limit=SUMMARIES_PER_CYCLE):
             memory.summary_failure(entity["key"])
 
 
-def worker_cycle(memory, extractor, summarizer=None):
+def worker_cycle(memory, extractor, summarizer=None, company_provider_approved=False):
     """Extraction first, so new sources never wait behind embeddings or summaries.
 
     Never raises: the worker loop must outlive any one failing step, or extraction stops.
     """
-    steps = [("extraction", lambda: process_pending(memory, extractor))]
+    steps = [("extraction", lambda: process_pending(memory, extractor, company_provider_approved=company_provider_approved))]
     if memory.embedder:  # failures are retried next cycle; recall stays keyword for unembedded facts
-        steps.append(("embedding", lambda: embed_pending(memory, memory.embedder, max_batches=EMBED_BATCHES_PER_CYCLE)))
+        steps.append(("embedding", lambda: embed_pending(memory, memory.embedder, max_batches=EMBED_BATCHES_PER_CYCLE,
+                                                        company_provider_approved=company_provider_approved)))
     if summarizer:
         steps.append(("summaries", lambda: summarize_dirty(memory, summarizer)))
     for name, step in steps:
@@ -159,6 +196,15 @@ def _format_fact(fact, memory=None):
         attribution.append(f"by {fact['author_id']}")
     detail = ", ".join(attribution) if attribution else f"source {fact['source_id']}"
     return f"- {fact['text']} ({detail}, occurred {fact['occurred_at'] or 'unknown'})"
+
+
+def _personal_topic_owner(topic):
+    if not isinstance(topic, str):
+        return None
+    if not topic.startswith("person:"):
+        return None
+    _prefix, subject, _rest = topic.split(":", 2) if topic.count(":") >= 2 else (None, None, None)
+    return subject
 
 
 def brief_text(memory, q="", repo=None, scope_id=DEFAULT_SCOPE):
@@ -218,8 +264,9 @@ def brief_text(memory, q="", repo=None, scope_id=DEFAULT_SCOPE):
     return clip(text, BRIEF_CHARS)
 
 
-def create_app(memory, extractor, worker=True, public_url=None, summarizer=None):
+def create_app(memory, extractor, worker=True, public_url=None, summarizer=None, company_capture_enabled=False, company_provider_approved=False):
     """`public_url` (the address remote agents use) enables the OAuth MCP endpoint at /mcp."""
+    memory.company_provider_approved = bool(company_provider_approved)
     remote, provider = create_remote_mcp(memory, public_url, lambda q, repo="", scope_id=DEFAULT_SCOPE: brief_text(memory, q, repo or None, scope_id=scope_id)) if public_url else (None, None)
     remote_app = remote.streamable_http_app() if remote else None
 
@@ -228,7 +275,7 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None)
         async def run():
             while True:
                 try:
-                    await asyncio.to_thread(worker_cycle, memory, extractor, summarizer)
+                    await asyncio.to_thread(worker_cycle, memory, extractor, summarizer, company_provider_approved=company_provider_approved)
                 except Exception:  # worker_cycle catches its own; this guards against anything else
                     log.exception("worker cycle failed")
                 await asyncio.sleep(30)
@@ -261,6 +308,30 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None)
             raise HTTPException(status_code=403, detail="Owner access required")
         return principal
 
+    def private_owner(principal=Depends(owner)):
+        if principal["scope_id"] != DEFAULT_SCOPE:
+            raise HTTPException(status_code=403, detail="Private owner access required")
+        return principal
+
+    def company_admin_owner(principal=Depends(private_owner)):
+        if not company_capture_enabled:
+            raise HTTPException(status_code=404, detail="Not found")
+        return principal
+
+    def company_capture_repo(payload):
+        if not company_capture_enabled:
+            raise HTTPException(status_code=403, detail="Company capture is disabled")
+        if memory.company_capture_paused():
+            raise HTTPException(status_code=403, detail="Company capture is paused")
+        if payload.scope_id and payload.scope_id != "company":
+            raise HTTPException(status_code=403, detail="Capture scope does not match credential")
+        if not payload.project_id or not payload.repo_id:
+            raise HTTPException(status_code=403, detail="Company capture requires project and repo policy")
+        mapping = memory.repo_mapping(payload.repo_id)
+        if not mapping or mapping["project_id"] != payload.project_id:
+            raise HTTPException(status_code=403, detail="Company capture repo is not registered for this project")
+        return canonical_repo(payload.repo_id)
+
     @app.post("/v1/clients", status_code=201, dependencies=[Depends(owner)])
     def issue_client(payload: ClientRequest, principal=Depends(owner)):
         if principal["scope_id"] != DEFAULT_SCOPE:
@@ -280,10 +351,54 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None)
             raise HTTPException(status_code=404, detail="Active client not found")
         return Response(status_code=204)
 
+    @app.get("/v1/company/users", dependencies=[Depends(company_admin_owner)])
+    def company_users():
+        return memory.users()
+
+    @app.post("/v1/company/users", dependencies=[Depends(company_admin_owner)])
+    def upsert_company_user(payload: CompanyUserRequest):
+        try:
+            return memory.upsert_user(payload.handle, payload.display_name, state=payload.state, workspace_role=payload.workspace_role)
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+
+    @app.get("/v1/company/projects", dependencies=[Depends(company_admin_owner)])
+    def company_projects():
+        return memory.projects()
+
+    @app.post("/v1/company/projects", dependencies=[Depends(company_admin_owner)])
+    def upsert_company_project(payload: CompanyProjectRequest):
+        try:
+            return memory.upsert_project(payload.slug, payload.label)
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+
+    @app.get("/v1/company/repo-mappings", dependencies=[Depends(company_admin_owner)])
+    def company_repo_mappings():
+        return memory.repo_mappings()
+
+    @app.post("/v1/company/repo-mappings", dependencies=[Depends(company_admin_owner)])
+    def upsert_company_repo_mapping(payload: CompanyRepoMappingRequest):
+        try:
+            return memory.map_repo(payload.repo, payload.project)
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+
+    @app.get("/v1/company/capture-pause", dependencies=[Depends(company_admin_owner)])
+    def company_capture_pause():
+        return {"paused": memory.company_capture_paused()}
+
+    @app.post("/v1/company/capture-pause", dependencies=[Depends(company_admin_owner)])
+    def set_company_capture_pause(payload: CompanyCapturePauseRequest):
+        return memory.set_company_capture_paused(payload.paused)
+
     @app.post("/v1/sources", status_code=202)
     def capture(payload: Capture, principal=Depends(authenticate)):
-        if principal["scope_id"] != DEFAULT_SCOPE:
-            raise HTTPException(status_code=403, detail="Company writes are disabled")
+        repo_id = payload.repo_id
+        if principal["scope_id"] == "company":
+            repo_id = company_capture_repo(payload)
+        elif principal["scope_id"] != DEFAULT_SCOPE:
+            raise HTTPException(status_code=403, detail="Capture is not enabled for this scope")
         try:
             if payload.scope_id and payload.scope_id != principal["scope_id"]:
                 raise HTTPException(status_code=403, detail="Capture scope does not match credential")
@@ -295,7 +410,7 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None)
                 author_id=principal.get("user_id") or "owner",
                 client_id=payload.client_id or principal["id"],
                 project_id=payload.project_id,
-                repo_id=payload.repo_id,
+                repo_id=repo_id,
                 branch=payload.branch,
                 session_id=payload.session_id,
                 kind=payload.kind,
@@ -387,8 +502,17 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None)
     def history(principal=Depends(owner)):
         return memory.history(scope_id=principal["scope_id"])
 
-    @app.post("/v1/facts/{fact_id}/correct", dependencies=[Depends(owner)])
-    def correct(fact_id: str, payload: Correction, principal=Depends(owner)):
+    @app.post("/v1/facts/{fact_id}/correct", dependencies=[Depends(authenticate)])
+    def correct(fact_id: str, payload: Correction, principal=Depends(authenticate)):
+        if principal["scope_id"] != "company" and principal["role"] != "owner":
+            raise HTTPException(status_code=403, detail="Owner access required")
+        if principal["scope_id"] == "company":
+            fact = memory.current_fact(fact_id, scope_id=principal["scope_id"])
+            if not fact:
+                raise HTTPException(status_code=404, detail="Fact not found")
+            personal_owner = _personal_topic_owner(fact.get("topic"))
+            if personal_owner and personal_owner != principal.get("user_id"):
+                raise HTTPException(status_code=403, detail="Cannot correct another member's personal claim")
         try:
             return {"id": memory.correct(
                 fact_id,
@@ -458,4 +582,11 @@ def create_default_app():
         memory.attach_embedder(Embedder(os.environ.get("ARCHIVUM_LLM_BASE_URL", ""), os.environ.get("ARCHIVUM_LLM_API_KEY", ""),
                                         os.environ["ARCHIVUM_EMBED_MODEL"]))
     summarizer = Summarizer(extractor.url.removesuffix("/chat/completions"), extractor.api_key, extractor.model, extractor.extra_body)
-    return create_app(memory, extractor, public_url=os.environ.get("ARCHIVUM_PUBLIC_URL") or None, summarizer=summarizer)
+    return create_app(
+        memory,
+        extractor,
+        public_url=os.environ.get("ARCHIVUM_PUBLIC_URL") or None,
+        summarizer=summarizer,
+        company_capture_enabled=os.environ.get("ARCHIVUM_COMPANY_CAPTURE") == "1",
+        company_provider_approved=os.environ.get("ARCHIVUM_COMPANY_PROVIDER_APPROVED") == "1",
+    )

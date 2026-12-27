@@ -91,10 +91,27 @@ def canonical_repo(value):
     return canonical
 
 
+def _first_person_text(text):
+    return bool(re.search(r"\b(i|i'm|i’ve|i've|me|my|mine)\b", text.lower(), flags=re.UNICODE))
+
+
+def author_scoped_topic(topic, content, author_id):
+    topic = normalize_topic(redact(topic)) if isinstance(topic, str) else None
+    if not topic or author_id == DEFAULT_USER:
+        return topic
+    if topic.startswith("owner:"):
+        return normalize_topic(f"person:{author_id}:{topic.removeprefix('owner:')}")
+    match = re.match(r"person:([^:]+):(.+)", topic)
+    if match and match.group(1) != author_id and _first_person_text(content):
+        return normalize_topic(f"person:{author_id}:{match.group(2)}")
+    return topic
+
+
 class Memory:
     def __init__(self, path):
         self.path = Path(path)
         self.embedder, self.vectors = None, VectorIndex()
+        self.company_provider_approved = False
         self._versions = itertools.count(1)  # next() is atomic, unlike += from several threads
         self._vector_version = 0
         self._local = threading.local()
@@ -147,6 +164,9 @@ class Memory:
                     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
                     created_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS company_settings (
+                    key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL
+                );
             """)
             database.execute("BEGIN EXCLUSIVE")
             self._run_migrations(database)
@@ -184,6 +204,7 @@ class Memory:
             (1, self._ensure_scope_columns),
             (2, self._ensure_metadata_columns),
             (3, self._review_legacy_state),
+            (4, self._ensure_company_settings),
         ))
         database.execute(
             "INSERT OR IGNORE INTO users(id, handle, display_name, state, workspace_role) VALUES (?, ?, ?, 'active', 'admin')",
@@ -329,6 +350,13 @@ class Memory:
             database.execute("ALTER TABLE fact_sources_new RENAME TO fact_sources")
             database.execute("PRAGMA foreign_keys = ON")
 
+    def _ensure_company_settings(self, database):
+        database.execute("""
+            CREATE TABLE IF NOT EXISTS company_settings (
+                key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL
+            )
+        """)
+
     @contextmanager
     def connect(self):
         database = sqlite3.connect(self.path, timeout=30)
@@ -343,14 +371,18 @@ class Memory:
         finally:
             database.close()
 
-    def upsert_user(self, handle, display_name, *, state="active", workspace_role="member"):
+    def upsert_user(self, handle, display_name, *, state=None, workspace_role="member"):
         if not isinstance(handle, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,62}", handle):
             raise ValueError("user handle must be lowercase letters, numbers, underscore or dash")
         if not isinstance(display_name, str) or not display_name.strip():
             raise ValueError("display_name is required")
-        if state not in ("active", "disabled") or workspace_role not in ("admin", "member"):
+        if state is not None and state not in ("active", "disabled") or workspace_role not in ("admin", "member"):
             raise ValueError("valid user state and workspace role are required")
+        if handle == DEFAULT_USER and state == "disabled":
+            raise ValueError("owner cannot be disabled")
         with self.connect() as database:
+            existing = database.execute("SELECT state FROM users WHERE id = ?", (handle,)).fetchone()
+            state = state or (existing["state"] if existing else "active")
             database.execute(
                 "INSERT INTO users(id, handle, display_name, state, workspace_role) VALUES (?, ?, ?, ?, ?) "
                 "ON CONFLICT(id) DO UPDATE SET handle = excluded.handle, display_name = excluded.display_name, "
@@ -363,6 +395,10 @@ class Memory:
     def users(self):
         with self.connect() as database:
             return [dict(row) for row in database.execute("SELECT * FROM users ORDER BY handle")]
+
+    def projects(self):
+        with self.connect() as database:
+            return [dict(row) for row in database.execute("SELECT * FROM projects ORDER BY slug")]
 
     def upsert_project(self, slug, label):
         if not isinstance(slug, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", slug):
@@ -410,6 +446,25 @@ class Memory:
                            if normalize_name(candidate["canonical_host_owner_repo"]) == normalize_name(canonical)]
                 row = matches[0] if len(matches) == 1 else None
         return dict(row) if row else None
+
+    def repo_mappings(self):
+        with self.connect() as database:
+            return [dict(row) for row in database.execute("SELECT * FROM repo_mappings ORDER BY canonical_host_owner_repo")]
+
+    def set_company_capture_paused(self, paused):
+        value = "1" if paused else "0"
+        with self.connect() as database:
+            database.execute(
+                "INSERT INTO company_settings(key, value, updated_at) VALUES ('capture_paused', ?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                (value, timestamp()),
+            )
+        return {"paused": paused}
+
+    def company_capture_paused(self):
+        with self.connect() as database:
+            row = database.execute("SELECT value FROM company_settings WHERE key = 'capture_paused'").fetchone()
+        return bool(row and row["value"] == "1")
 
     def capture(
         self,
@@ -596,10 +651,21 @@ class Memory:
                 return
             for fact in facts:
                 content = redact(fact["text"].strip())
+                topic = (
+                    author_scoped_topic(fact.get("topic"), content, source["author_id"])
+                    if source_scope == "company"
+                    else normalize_topic(redact(fact["topic"])) if isinstance(fact.get("topic"), str) else None
+                )
+                topic = self._redirect(database, topic, source_scope)
+                topic_where = "AND f.topic IS ?" if source_scope == "company" else ""
+                values = [source_scope, source["project_id"]]
+                if source_scope == "company":
+                    values.append(topic)
+                values.append(content)
                 existing = database.execute(
-                    "SELECT id, occurred_at, topic FROM facts f WHERE f.scope_id = ? AND f.project_id IS ? AND f.text = ? COLLATE NOCASE "
+                    f"SELECT id, occurred_at, topic FROM facts f WHERE f.scope_id = ? AND f.project_id IS ? {topic_where} AND f.text = ? COLLATE NOCASE "
                     "AND NOT EXISTS (SELECT 1 FROM facts child WHERE child.scope_id = f.scope_id AND child.supersedes = f.id)",
-                    (source_scope, source["project_id"], content),
+                    values,
                 ).fetchone()
                 new_time = event_time(fact.get("occurred_at"))
                 if existing:
@@ -614,10 +680,6 @@ class Memory:
                     (source_scope, source["project_id"], predecessor_id),
                 ).fetchone() if predecessor_id else None
                 old_time = event_time(predecessor["occurred_at"]) if predecessor else None
-                topic = normalize_topic(redact(fact["topic"])) if isinstance(fact.get("topic"), str) else None
-                if topic and topic.startswith("owner:") and source["author_id"] != DEFAULT_USER:
-                    topic = normalize_topic(f"person:{source['author_id']}:{topic.removeprefix('owner:')}")
-                topic = self._redirect(database, topic, source_scope)
                 # Stored keys may predate normalization, so compare normalized forms.
                 if not predecessor or not topic or topic != normalize_topic(predecessor["topic"]) or not new_time or not old_time or new_time <= old_time:
                     predecessor_id = None
@@ -779,6 +841,9 @@ class Memory:
                 [scope_id, *ids],
             ).fetchall()
         return {row["id"]: self.fact_dict(row) for row in rows}
+
+    def current_fact(self, fact_id, scope_id=DEFAULT_SCOPE):
+        return self._facts_by_id([fact_id], scope_id=scope_id).get(fact_id)
 
     @staticmethod
     def _ensure_entities(database, topics):
@@ -1029,7 +1094,8 @@ class Memory:
             return [fact for fact in recent if keep(fact)][:limit]
         depth = FILTERED_CANDIDATES if filtered else CANDIDATES
         rankings = [self.keyword_ranked(query, depth, scope_id=scope_id, project_id=project_id)]
-        if self.embedder and mode != "keyword":
+        provider_allowed = scope_id == DEFAULT_SCOPE or self.company_provider_approved
+        if self.embedder and mode != "keyword" and provider_allowed:
             try:
                 vector = self.embedder([query], timeout=QUERY_EMBED_TIMEOUT)[0]
                 vector_ranking = self.vectors.load(self, scope_id=scope_id).search(vector, depth)

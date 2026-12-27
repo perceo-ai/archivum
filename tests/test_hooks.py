@@ -1,6 +1,9 @@
 import hashlib
 import json
+import os
 import sqlite3
+import subprocess
+import sys
 
 import pytest
 
@@ -308,6 +311,80 @@ def test_company_replay_excludes_legacy_and_private_spool_rows(tmp_path):
     assert [item["scope_id"] for item in spool.pending("https://test.example", scope_id="private:owner")] == ["private:owner"]
 
 
+def test_company_queue_rows_are_hidden_from_legacy_private_replay(tmp_path):
+    transcript = tmp_path / "session.jsonl"
+    transcript.write_text("")
+    spool_path = tmp_path / "spool.sqlite"
+    spool = Spool(spool_path)
+    spool.mark_session(
+        "claude",
+        "company-session",
+        transcript,
+        "https://test.example",
+        scope_id="company",
+        project_id="project-a",
+        repo_id="github.com/hexera/project-a",
+        credential_id="company-client",
+        company_enabled=True,
+    )
+    with transcript.open("a") as stream:
+        stream.write(json.dumps({"type": "user", "message": {"role": "user", "content": "Company rollback-only secret"}}) + "\n")
+    spool.capture(
+        "claude",
+        "company-session",
+        transcript,
+        "https://test.example",
+        scope_id="company",
+        project_id="project-a",
+        repo_id="github.com/hexera/project-a",
+        credential_id="company-client",
+        company_enabled=True,
+    )
+
+    with sqlite3.connect(spool_path) as database:
+        legacy_private_rows = database.execute("SELECT text FROM queue ORDER BY rowid").fetchall()
+
+    company = spool.pending("https://test.example", scope_id="company", credential_id="company-client")
+    assert [row[0] for row in legacy_private_rows] == []
+    assert [item["text"] for item in company] == ["user: Company rollback-only secret"]
+
+
+def test_existing_company_queue_rows_migrate_out_of_legacy_queue(tmp_path):
+    spool_path = tmp_path / "spool.sqlite"
+    with sqlite3.connect(spool_path) as database:
+        database.executescript("""
+            CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE cursors (
+                key TEXT PRIMARY KEY, offset INTEGER NOT NULL,
+                scope_id TEXT NOT NULL DEFAULT 'private:owner',
+                destination TEXT, session_id TEXT,
+                private_key_open INTEGER NOT NULL DEFAULT 0,
+                private_paused_open INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE queue (external_id TEXT PRIMARY KEY, agent TEXT NOT NULL, text TEXT NOT NULL);
+            CREATE TABLE queue_metadata (
+                external_id TEXT PRIMARY KEY,
+                scope_id TEXT NOT NULL DEFAULT 'private:owner',
+                project_id TEXT, repo_id TEXT, client_id TEXT, session_id TEXT,
+                branch TEXT, kind TEXT NOT NULL DEFAULT 'session'
+            );
+            CREATE TABLE queue_destinations (external_id TEXT PRIMARY KEY, destination TEXT NOT NULL);
+        """)
+        database.execute("INSERT INTO queue VALUES ('company-row', 'claude', 'old company queued text')")
+        database.execute(
+            "INSERT INTO queue_metadata VALUES ('company-row', 'company', 'project-a', 'github.com/hexera/project-a', 'company-client', 'session', NULL, 'session')"
+        )
+        database.execute("INSERT INTO queue_destinations VALUES ('company-row', 'https://test.example')")
+
+    spool = Spool(spool_path)
+
+    with sqlite3.connect(spool_path) as database:
+        legacy_private_rows = database.execute("SELECT text FROM queue ORDER BY rowid").fetchall()
+    company = spool.pending("https://test.example", scope_id="company", credential_id="company-client")
+    assert [row[0] for row in legacy_private_rows] == []
+    assert [item["text"] for item in company] == ["old company queued text"]
+
+
 def test_scope_change_and_paused_stop_do_not_queue_company_rows(tmp_path):
     transcript = tmp_path / "session.jsonl"
     transcript.write_text(json.dumps({"type": "user", "message": {"role": "user", "content": "Private start"}}) + "\n")
@@ -365,6 +442,100 @@ def test_company_replay_requires_original_credential(tmp_path):
 
     assert spool.pending("https://test.example", scope_id="company", credential_id="company-b") == []
     assert [item["text"] for item in spool.pending("https://test.example", scope_id="company", credential_id="company-a")] == ["user: Company A queued text"]
+
+
+def test_company_hook_refuses_unregistered_checkout_before_queueing(tmp_path):
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    subprocess.run(["git", "-C", str(checkout), "init", "-q"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(checkout), "remote", "add", "origin", "git@github.com:hexera/other.git"], check=True, capture_output=True)
+    transcript = tmp_path / "session.jsonl"
+    transcript.write_text("")
+    spool_path = tmp_path / "spool.sqlite"
+    event = {"transcript_path": str(transcript), "session_id": "session", "cwd": str(checkout)}
+    env = {
+        "ARCHIVUM_URL": "https://archivum.test",
+        "ARCHIVUM_TOKEN": "",
+        "ARCHIVUM_SPOOL": str(spool_path),
+        "ARCHIVUM_SCOPE": "company",
+        "ARCHIVUM_COMPANY_CAPTURE": "1",
+        "ARCHIVUM_PROJECT_ID": "project-a",
+        "ARCHIVUM_REPO_ID": "github.com/hexera/allowed",
+        "ARCHIVUM_CLIENT_ID": "company-client",
+    }
+
+    start = subprocess.run(
+        [sys.executable, "-m", "archivum_v2.hooks", "start", "codex"],
+        input=json.dumps(event),
+        capture_output=True,
+        text=True,
+        check=True,
+        env={**os.environ, **env},
+        cwd=tmp_path,
+    )
+    with transcript.open("a") as stream:
+        stream.write(json.dumps({"type": "user", "message": {"role": "user", "content": "Company-only phrase"}}) + "\n")
+    result = subprocess.run(
+        [sys.executable, "-m", "archivum_v2.hooks", "stop", "codex"],
+        input=json.dumps(event),
+        capture_output=True,
+        text=True,
+        check=True,
+        env={**os.environ, **env},
+        cwd=tmp_path,
+    )
+
+    assert "ValueError" in start.stderr
+    assert "ValueError" in result.stderr
+    spool = Spool(spool_path)
+    assert spool.pending("https://archivum.test", scope_id="company", credential_id="company-client") == []
+    assert all("Company-only phrase" not in item["text"] for item in spool.pending("https://archivum.test"))
+
+
+def test_company_hook_queues_registered_checkout(tmp_path):
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    subprocess.run(["git", "-C", str(checkout), "init", "-q"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(checkout), "remote", "add", "origin", "git@github.com:hexera/allowed.git"], check=True, capture_output=True)
+    transcript = tmp_path / "session.jsonl"
+    transcript.write_text("")
+    spool_path = tmp_path / "spool.sqlite"
+    event = {"transcript_path": str(transcript), "session_id": "session", "cwd": str(checkout)}
+    env = {
+        "ARCHIVUM_URL": "https://archivum.test",
+        "ARCHIVUM_TOKEN": "",
+        "ARCHIVUM_SPOOL": str(spool_path),
+        "ARCHIVUM_SCOPE": "company",
+        "ARCHIVUM_COMPANY_CAPTURE": "1",
+        "ARCHIVUM_PROJECT_ID": "project-a",
+        "ARCHIVUM_REPO_ID": "https://github.com/hexera/allowed",
+        "ARCHIVUM_CLIENT_ID": "company-client",
+    }
+
+    subprocess.run(
+        [sys.executable, "-m", "archivum_v2.hooks", "start", "codex"],
+        input=json.dumps(event),
+        capture_output=True,
+        text=True,
+        check=True,
+        env={**os.environ, **env},
+        cwd=tmp_path,
+    )
+    with transcript.open("a") as stream:
+        stream.write(json.dumps({"type": "user", "message": {"role": "user", "content": "Registered company phrase"}}) + "\n")
+    subprocess.run(
+        [sys.executable, "-m", "archivum_v2.hooks", "stop", "codex"],
+        input=json.dumps(event),
+        capture_output=True,
+        text=True,
+        check=True,
+        env={**os.environ, **env},
+        cwd=tmp_path,
+    )
+
+    company = Spool(spool_path).pending("https://archivum.test", scope_id="company", credential_id="company-client")
+    assert [item["text"] for item in company] == ["user: Registered company phrase"]
+    assert company[0]["repo_id"] == "https://github.com/hexera/allowed"
 
 
 def test_pending_limit_is_applied_in_query(tmp_path):

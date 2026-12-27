@@ -78,6 +78,65 @@ def test_capture_scope_metadata_comes_from_credential(tmp_path):
     assert memory.sources(scope_id="company") == []
 
 
+def test_enabled_company_capture_requires_registered_repo_policy(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    memory.upsert_user("alice", "Alice", workspace_role="member")
+    project = memory.upsert_project("project-a", "Project A")
+    memory.map_repo("git@github.com:hexera/project-a.git", project["id"])
+    company = memory.issue_client("company", "agent", scope_id="company", user_id="alice")
+    headers = {"Authorization": f"Bearer {company['token']}"}
+    payload = {
+        "agent": "codex",
+        "external_id": "session",
+        "text": "Company-scoped fact",
+        "scope_id": "company",
+        "project_id": project["id"],
+        "repo_id": "https://github.com/hexera/project-a",
+        "session_id": "session",
+        "branch": "main",
+    }
+    app = create_app(memory, lambda text, candidates: [], worker=False, company_capture_enabled=True)
+    with TestClient(app) as client:
+        response = client.post("/v1/sources", headers=headers, json=payload)
+        assert response.status_code == 202
+        mismatched = client.post(
+            "/v1/sources",
+            headers=headers,
+            json={**payload, "external_id": "wrong", "repo_id": "github.com/hexera/other"},
+        )
+        assert mismatched.status_code == 403
+
+    sources = memory.sources(scope_id="company")
+    assert [source["text"] for source in sources] == ["Company-scoped fact"]
+    assert sources[0]["author_id"] == "alice"
+    assert sources[0]["client_id"] == company["id"]
+    assert sources[0]["project_id"] == project["id"]
+    assert sources[0]["repo_id"] == "github.com/hexera/project-a"
+    assert all("other" not in source["text"] for source in sources)
+
+
+def test_process_pending_does_not_pass_source_context_for_private_sources(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    source = memory.capture(
+        "codex",
+        "session/1",
+        "I prefer small reviewable changes",
+        author_id="owner",
+    )
+
+    class ContextAwareExtractor:
+        def with_context(self, source_context):
+            raise AssertionError(f"private source reached context path: {source_context}")
+
+        def __call__(self, text, candidates):
+            return [{"text": "The owner prefers small reviewable changes", "topic": "owner:review-style"}]
+
+    process_pending(memory, ContextAwareExtractor())
+    facts = memory.recall("reviewable")
+    assert memory.source_status(source) == "done"
+    assert [fact["text"] for fact in facts] == ["The owner prefers small reviewable changes"]
+
+
 def test_company_brief_does_not_reuse_private_entity_summary(tmp_path):
     memory = Memory(tmp_path / "brain.sqlite")
     company_token = memory.issue_client("company agent", "agent", scope_id="company")["token"]
@@ -142,6 +201,41 @@ def test_worker_leaves_company_sources_pending_without_provider_approval(tmp_pat
     assert memory.recall("Company pending", scope_id="company") == []
 
 
+def test_worker_extracts_company_sources_only_with_provider_approval(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    memory.upsert_user("alice", "Alice", workspace_role="member")
+    project = memory.upsert_project("project-a", "Project A")
+    source_id = memory.capture(
+        "manual",
+        "company",
+        "I prefer short PRs",
+        scope_id="company",
+        author_id="alice",
+        project_id=project["id"],
+        repo_id="github.com/hexera/project-a",
+    )
+    seen = []
+
+    class CompanyExtractor:
+        def with_context(self, source_context):
+            seen.append(source_context)
+            return self
+
+        def __call__(self, text, candidates):
+            return [{"text": "Alice prefers short PRs", "topic": "person:alice:review-style"}]
+
+    worker_cycle(memory, CompanyExtractor(), company_provider_approved=True)
+
+    assert memory.source_status(source_id, scope_id="company") == "done"
+    assert [fact["text"] for fact in memory.recall("short PRs", scope_id="company")] == ["Alice prefers short PRs"]
+    assert seen == [{
+        "scope_id": "company",
+        "author_id": "alice",
+        "project_id": project["id"],
+        "repo_id": "github.com/hexera/project-a",
+    }]
+
+
 def test_company_scope_cannot_mutate_global_entities(tmp_path):
     memory = Memory(tmp_path / "brain.sqlite")
     company_owner = memory.issue_client("company owner", "owner", scope_id="company")["token"]
@@ -173,6 +267,98 @@ def test_company_owner_cannot_manage_private_clients(tmp_path):
     assert memory.authenticate(private_owner["token"]) is not None
 
 
+def test_owner_administers_company_members_projects_and_repo_mappings(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    owner_token = memory.issue_client("owner", "owner")["token"]
+    company_token = memory.issue_client("company", "agent", scope_id="company")["token"]
+    owner_headers = {"Authorization": f"Bearer {owner_token}"}
+    company_headers = {"Authorization": f"Bearer {company_token}"}
+
+    app = create_app(memory, lambda text, candidates: [], worker=False, company_capture_enabled=True)
+    with TestClient(app) as client:
+        assert client.post("/v1/company/users", headers=company_headers, json={"handle": "alice", "display_name": "Alice"}).status_code == 403
+        user = client.post("/v1/company/users", headers=owner_headers, json={"handle": "alice", "display_name": "Alice"}).json()
+        project = client.post("/v1/company/projects", headers=owner_headers, json={"slug": "project-a", "label": "Project A"}).json()
+        mapping = client.post(
+            "/v1/company/repo-mappings",
+            headers=owner_headers,
+            json={"repo": "git@github.com:hexera/project-a.git", "project": "project-a"},
+        ).json()
+        users = client.get("/v1/company/users", headers=owner_headers).json()
+        projects = client.get("/v1/company/projects", headers=owner_headers).json()
+        mappings = client.get("/v1/company/repo-mappings", headers=owner_headers).json()
+
+    assert user["id"] == "alice"
+    assert project["slug"] == "project-a"
+    assert mapping["canonical_host_owner_repo"] == "github.com/hexera/project-a"
+    assert mapping["project_id"] == project["id"]
+    assert [row["id"] for row in users] == ["alice", "owner"]
+    assert [row["slug"] for row in projects] == ["project-a"]
+    assert mappings == [mapping]
+
+
+def test_company_admin_routes_are_hidden_while_company_sharing_is_off(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    owner_token = memory.issue_client("owner", "owner")["token"]
+    owner_headers = {"Authorization": f"Bearer {owner_token}"}
+    app = create_app(memory, lambda text, candidates: [], worker=False)
+
+    with TestClient(app) as client:
+        assert client.get("/v1/company/users", headers=owner_headers).status_code == 404
+        assert client.post("/v1/company/users", headers=owner_headers, json={"handle": "alice", "display_name": "Alice"}).status_code == 404
+        assert client.get("/v1/company/projects", headers=owner_headers).status_code == 404
+        assert client.get("/v1/company/repo-mappings", headers=owner_headers).status_code == 404
+        assert client.get("/v1/company/capture-pause", headers=owner_headers).status_code == 404
+
+
+def test_company_user_update_without_state_preserves_existing_state(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    owner_token = memory.issue_client("owner", "owner")["token"]
+    owner_headers = {"Authorization": f"Bearer {owner_token}"}
+    memory.upsert_user("alice", "Alice", state="disabled", workspace_role="member")
+    app = create_app(memory, lambda text, candidates: [], worker=False, company_capture_enabled=True)
+
+    with TestClient(app) as client:
+        response = client.post("/v1/company/users", headers=owner_headers, json={"handle": "alice", "display_name": "Alice New"})
+
+    assert response.status_code == 200
+    assert response.json()["state"] == "disabled"
+    assert memory.users()[0]["state"] == "disabled"
+
+
+def test_company_capture_pause_blocks_storage_before_text_is_written(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    owner_token = memory.issue_client("owner", "owner")["token"]
+    memory.upsert_user("alice", "Alice")
+    project = memory.upsert_project("project-a", "Project A")
+    memory.map_repo("github.com/hexera/project-a", project["id"])
+    company = memory.issue_client("company", "agent", scope_id="company", user_id="alice")
+    owner_headers = {"Authorization": f"Bearer {owner_token}"}
+    company_headers = {"Authorization": f"Bearer {company['token']}"}
+    payload = {
+        "agent": "codex",
+        "external_id": "session",
+        "text": "Company paused capture text",
+        "scope_id": "company",
+        "project_id": project["id"],
+        "repo_id": "github.com/hexera/project-a",
+    }
+
+    app = create_app(memory, lambda text, candidates: [], worker=False, company_capture_enabled=True)
+    with TestClient(app) as client:
+        paused = client.post("/v1/company/capture-pause", headers=owner_headers, json={"paused": True}).json()
+        blocked = client.post("/v1/sources", headers=company_headers, json=payload)
+        resumed = client.post("/v1/company/capture-pause", headers=owner_headers, json={"paused": False}).json()
+        stored = client.post("/v1/sources", headers=company_headers, json=payload)
+
+    assert paused == {"paused": True}
+    assert resumed == {"paused": False}
+    assert blocked.status_code == 403
+    assert stored.status_code == 202
+    sources = memory.sources(scope_id="company")
+    assert [source["text"] for source in sources] == ["Company paused capture text"]
+
+
 def test_corrections_are_attributed_to_the_authenticated_user(tmp_path):
     memory = Memory(tmp_path / "brain.sqlite")
     memory.upsert_user("alice", "Alice", workspace_role="member")
@@ -194,6 +380,51 @@ def test_corrections_are_attributed_to_the_authenticated_user(tmp_path):
     corrected = memory.recall("uv", scope_id="company")[0]
     assert corrected["text"] == "Company deploy uses uv"
     assert corrected["author_id"] == "bob"
+
+
+def test_company_agent_can_correct_shared_project_fact(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    memory.upsert_user("alice", "Alice", workspace_role="member")
+    memory.upsert_user("bob", "Bob", workspace_role="member")
+    project = memory.upsert_project("deploy", "Deploy")["id"]
+    bob = memory.issue_client("bob company agent", "agent", scope_id="company", user_id="bob")
+    source = memory.capture("manual", "alice-shared", "Alice source", scope_id="company", author_id="alice", project_id=project)
+    memory.apply(source, [{"text": "Deploy uses rsync", "topic": "project:deploy:tool"}], scope_id="company")
+    fact_id = memory.recall("rsync", scope_id="company")[0]["id"]
+
+    app = create_app(memory, lambda text, candidates: [], worker=False)
+    with TestClient(app) as client:
+        response = client.post(
+            f"/v1/facts/{fact_id}/correct",
+            headers={"Authorization": f"Bearer {bob['token']}"},
+            json={"text": "Deploy uses uv"},
+        )
+
+    assert response.status_code == 200
+    corrected = memory.recall("uv", scope_id="company")[0]
+    assert corrected["author_id"] == "bob"
+    assert corrected["project_id"] == project
+
+
+def test_company_member_cannot_correct_another_personal_claim(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    memory.upsert_user("alice", "Alice", workspace_role="member")
+    memory.upsert_user("bob", "Bob", workspace_role="admin")
+    bob = memory.issue_client("bob company owner", "owner", scope_id="company", user_id="bob")
+    source = memory.capture("manual", "alice-personal", "Alice source", scope_id="company", author_id="alice")
+    memory.apply(source, [{"text": "Alice prefers vim", "topic": "person:alice:editor"}], scope_id="company")
+    fact_id = memory.recall("vim", scope_id="company")[0]["id"]
+
+    app = create_app(memory, lambda text, candidates: [], worker=False)
+    with TestClient(app) as client:
+        response = client.post(
+            f"/v1/facts/{fact_id}/correct",
+            headers={"Authorization": f"Bearer {bob['token']}"},
+            json={"text": "Alice prefers emacs"},
+        )
+
+    assert response.status_code == 403
+    assert [fact["text"] for fact in memory.recall("prefers", scope_id="company")] == ["Alice prefers vim"]
 
 
 def test_company_entities_do_not_expose_private_aliases(tmp_path):
