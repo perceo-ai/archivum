@@ -454,6 +454,11 @@ session start and at most once an hour otherwise. Paused sessions show nothing. 
 agent hook diagnostics and source status; a successful hook or queued source is
 not proof that a fact was extracted.
 
+From a transcript record over 1 MB only the text is captured: images and other encoded data are
+removed, and a record that cannot be read or is over 64 MB is passed. A long backlog is taken in short
+steps within the hook's time; the next Stop goes on from there. If a session's position has not moved
+since the previous Stop although there is more to read, or the spool cannot be written, the agent shows a warning.
+
 ## MCP
 
 Run `uv run python -m archivum_v2.mcp_server` as a **stdio** MCP server with
