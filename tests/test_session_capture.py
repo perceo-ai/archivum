@@ -44,7 +44,7 @@ def tool_result(transcript, text, is_error=True):
 class Rig:
     """A live server plus a hook runner whose session search setting can be switched per call."""
 
-    def __init__(self, root, audiences=("private",)):
+    def __init__(self, root, audiences=("private",), **settings):
         self.root = root
         self.memory = Memory(root / "brain.sqlite")
         self.transcripts = Transcripts(self.memory, audiences)
@@ -58,7 +58,7 @@ class Rig:
         listener.bind(("127.0.0.1", 0))
         listener.listen(10)
         self.url = f"http://127.0.0.1:{listener.getsockname()[1]}"
-        app = create_app(self.memory, lambda text, candidates: [], worker=False, transcripts=self.transcripts)
+        app = create_app(self.memory, lambda text, candidates: [], worker=False, transcripts=self.transcripts, **settings)
         self.server = uvicorn.Server(uvicorn.Config(app, log_level="error"))
         self.thread = threading.Thread(target=self.server.run, kwargs={"sockets": [listener]}, daemon=True)
         self.thread.start()

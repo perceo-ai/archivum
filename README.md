@@ -177,6 +177,8 @@ messages and failed tool calls, each error cut to 2 KB. Successful tool output
 and attachments are never stored, error text is never sent to the extraction
 model, and sessions captured before the setting was on are not added later.
 Deleting a source deletes its chunks. Redaction is not comprehensive here either.
+Expect the database to grow to about 2.5 times its size without search;
+`scripts/bench_session_search.py` measures storage and speed on synthetic data.
 
 ### Problems and fixes
 
