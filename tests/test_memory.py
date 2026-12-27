@@ -238,6 +238,28 @@ def test_backup_command_copies_without_migrating_source(tmp_path, monkeypatch):
         assert "scope_id" not in {row[1] for row in database.execute("PRAGMA table_info(sources)")}
 
 
+@pytest.mark.parametrize("name", ["brain#prod.sqlite", "brain?prod.sqlite", "brain%41prod.sqlite"])
+def test_backup_command_quotes_database_path_and_verifies_counts(tmp_path, monkeypatch, name):
+    source = tmp_path / name
+    target = tmp_path / f"{name}.backup"
+    with sqlite3.connect(source) as database:
+        database.executescript("""
+            CREATE TABLE sources (id TEXT PRIMARY KEY, text TEXT NOT NULL);
+            CREATE TABLE facts (id TEXT PRIMARY KEY, text TEXT NOT NULL);
+            INSERT INTO sources VALUES ('s1', 'source text');
+            INSERT INTO facts VALUES ('f1', 'fact text');
+        """)
+
+    monkeypatch.setenv("ARCHIVUM_DB", str(source))
+    monkeypatch.setattr(sys, "argv", ["backup", str(target)])
+    backup.main()
+
+    assert target.stat().st_size > 0
+    with sqlite3.connect(source) as original, sqlite3.connect(target) as copied:
+        for table in ("sources", "facts"):
+            assert copied.execute(f"SELECT COUNT(*) FROM {table}").fetchone() == original.execute(f"SELECT COUNT(*) FROM {table}").fetchone()
+
+
 def test_keyword_recall_keeps_specific_match_in_large_private_corpus(memory):
     vocabulary = ["server", "build", "deploy", "test", "queue", "worker", "token", "index", "cache", "graph"]
     facts = [

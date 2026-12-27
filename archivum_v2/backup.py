@@ -4,6 +4,20 @@ import sys
 from pathlib import Path
 
 
+def _readonly_uri(path):
+    return f"{Path(path).resolve().as_uri()}?mode=ro"
+
+
+def _row_counts(database):
+    tables = [
+        row[0]
+        for row in database.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+        )
+    ]
+    return {table: database.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0] for table in tables}
+
+
 def main():
     if len(sys.argv) != 2:
         raise SystemExit("Usage: python -m archivum_v2.backup /path/to/new-backup.sqlite")
@@ -14,8 +28,11 @@ def main():
     descriptor = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     os.close(descriptor)
     try:
-        with sqlite3.connect(f"file:{source}?mode=ro", uri=True) as database, sqlite3.connect(target) as destination:
+        with sqlite3.connect(_readonly_uri(source), uri=True) as database, sqlite3.connect(target) as destination:
+            expected = _row_counts(database)
             database.backup(destination)
+            if _row_counts(destination) != expected:
+                raise RuntimeError("Backup row counts did not match source")
     except Exception:
         target.unlink(missing_ok=True)
         raise
