@@ -71,6 +71,7 @@ class Spool:
                     private_paused_open INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE TABLE IF NOT EXISTS queue (external_id TEXT PRIMARY KEY, agent TEXT NOT NULL, text TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS company_queue (external_id TEXT PRIMARY KEY, agent TEXT NOT NULL, text TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS queue_metadata (
                     external_id TEXT PRIMARY KEY REFERENCES queue(external_id) ON DELETE CASCADE,
                     scope_id TEXT NOT NULL DEFAULT 'private:owner',
@@ -107,6 +108,16 @@ class Spool:
                 for name, kind in additions:
                     if name not in columns:
                         database.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
+            database.execute("""
+                INSERT OR IGNORE INTO company_queue(external_id, agent, text)
+                SELECT q.external_id, q.agent, q.text
+                FROM queue q JOIN queue_metadata m ON m.external_id = q.external_id
+                WHERE m.scope_id = 'company'
+            """)
+            database.execute("""
+                DELETE FROM queue
+                WHERE external_id IN (SELECT external_id FROM queue_metadata WHERE scope_id = 'company')
+            """)
             database.execute("INSERT OR IGNORE INTO settings VALUES ('machine', ?)", (uuid.uuid4().hex,))
         self.path.chmod(0o600)
 
@@ -279,8 +290,9 @@ class Spool:
                 if len(content) > 1000000:
                     raise ValueError("capture chunk too large; cursor not advanced")
                 external_id = f"{machine}/{key}/{offset}-{end}"
+                queue_table = "company_queue" if scope_id == "company" else "queue"
                 database.execute(
-                    "INSERT OR IGNORE INTO queue(external_id, agent, text) VALUES (?, ?, ?)",
+                    f"INSERT OR IGNORE INTO {queue_table}(external_id, agent, text) VALUES (?, ?, ?)",
                     (external_id, agent, content),
                 )
                 database.execute(
@@ -315,9 +327,11 @@ class Spool:
         """
         scope_id = require_capture_scope(scope_id)
         if scope_id == "company":
+            queue_table = "company_queue"
             where = "d.destination = ? AND COALESCE(m.scope_id, 'private:owner') = ? AND m.client_id = ?"
             values = (destination, scope_id, credential_id, limit)
         else:
+            queue_table = "queue"
             where = "(d.destination IS NULL OR d.destination = ?) AND COALESCE(m.scope_id, 'private:owner') = ?"
             values = (destination, scope_id, limit)
         with sqlite3.connect(self.path) as database:
@@ -325,7 +339,7 @@ class Spool:
             return [dict(row) for row in database.execute(
                 "SELECT q.external_id, q.agent, q.text, COALESCE(m.scope_id, 'private:owner') AS scope_id, "
                 "m.project_id, m.repo_id, m.client_id, m.session_id, m.branch, COALESCE(m.kind, 'session') AS kind "
-                "FROM queue q LEFT JOIN queue_destinations d ON d.external_id = q.external_id "
+                f"FROM {queue_table} q LEFT JOIN queue_destinations d ON d.external_id = q.external_id "
                 "LEFT JOIN queue_metadata m ON m.external_id = q.external_id "
                 f"WHERE {where} ORDER BY q.rowid LIMIT ?",
                 values,
@@ -334,6 +348,7 @@ class Spool:
     def ack(self, external_id):
         with sqlite3.connect(self.path) as database:
             database.execute("DELETE FROM queue WHERE external_id = ?", (external_id,))
+            database.execute("DELETE FROM company_queue WHERE external_id = ?", (external_id,))
             database.execute("DELETE FROM queue_metadata WHERE external_id = ?", (external_id,))
             database.execute("DELETE FROM queue_destinations WHERE external_id = ?", (external_id,))
 
