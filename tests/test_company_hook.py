@@ -1,0 +1,447 @@
+"""Company capture uploads only a turn that was recorded as company when it started."""
+import json
+import shutil
+import sqlite3
+
+import pytest
+
+from archivum_v2.company_hook import Store
+from company_world import Company, Session, checkout, long_ago, serving
+
+
+@pytest.fixture
+def company(tmp_path):
+    world = Company(tmp_path)
+    with serving(world.app()) as url:
+        world.url = url
+        yield world
+
+
+def shared(company):
+    """Stored company text without the timestamps the hook prefixes."""
+    return [line.split("] ", 1)[-1] for text in company.stored() for line in text.split("\n\n")]
+
+
+def test_a_recorded_turn_is_shared_once(company):
+    session = Session(company).open()
+    session.turn("work one", reply="done one")
+    session.hook("stop")
+    session.turn("work two")
+    assert shared(company) == ["user: work one", "assistant: done one", "user: work two"]
+
+
+def test_a_codex_turn_is_shared(company):
+    session = Session(company, agent="codex").open()
+    session.hook("prompt")
+    with session.file.open("a") as stream:
+        now = "2099-01-01T00:00:00Z"
+        stream.write(json.dumps({"type": "turn_context", "timestamp": now, "payload": {"cwd": str(session.cwd)}}) + "\n")
+        stream.write(json.dumps({"type": "response_item", "timestamp": now, "payload": {
+            "type": "message", "role": "user", "content": [{"type": "input_text", "text": "codex work"}]}}) + "\n")
+    session.hook("stop")
+    assert shared(company) == ["user: codex work"]
+
+
+def test_the_working_directory_counts_when_records_do_not_name_it(company):
+    session = Session(company, agent="codex").open()
+    session.hook("prompt", cwd=company.diary)
+    with session.file.open("a") as stream:
+        stream.write(json.dumps({"type": "response_item", "timestamp": "2099-01-01T00:00:00Z", "payload": {
+            "type": "message", "role": "user", "content": "dear diary"}}) + "\n")
+    session.hook("stop")
+    assert shared(company) == []
+
+
+def test_the_prompt_hook_prints_nothing_into_the_conversation(company):
+    session = Session(company).open()
+    assert session.hook("prompt").stdout == ""
+    assert session.hook("prompt", env=session.private()).stdout == ""
+
+
+# Skipped turns: this turn is lost, the session goes on.
+
+def test_a_first_turn_whose_transcript_appears_late_is_skipped(company):
+    session = Session(company)
+    session.start()
+    session.turn("late first turn")
+    session.turn("work two")
+    assert shared(company) == ["user: work two"]
+
+
+def test_text_without_a_recorded_start_is_skipped(company):
+    session = Session(company).open()
+    session.write("no prompt hook ran")
+    session.hook("stop")
+    session.turn("work two")
+    assert shared(company) == ["user: work two"]
+
+
+def test_an_interrupted_turn_is_skipped(company):
+    session = Session(company).open()
+    session.hook("prompt")
+    session.write("interrupted")
+    session.turn("work two")
+    assert shared(company) == ["user: work two"]
+
+
+def test_a_turn_the_server_never_received_is_not_retried(tmp_path):
+    company = Company(tmp_path)
+    app = company.app()
+    with serving(app) as company.url:
+        session = Session(company).open()
+        session.hook("prompt")
+        session.write("sent while the server was away")
+    session.hook("stop")
+    with serving(app, company.url):
+        session.write("a closing remark")
+        session.hook("stop")
+        session.turn("work two")
+    assert shared(company) == ["user: work two"]
+
+
+def test_an_earlier_ticket_never_covers_a_later_turn(tmp_path):
+    company = Company(tmp_path)
+    app = company.app()
+    with serving(app) as company.url:
+        session = Session(company).open()
+        session.hook("prompt")
+        session.write("interrupted")
+    session.hook("prompt")
+    session.write("asked while the server was away")
+    with serving(app, company.url):
+        session.hook("stop")
+    assert shared(company) == []
+
+
+def test_an_unreadable_record_skips_its_turn(company):
+    session = Session(company).open()
+    session.hook("prompt")
+    session.write("before the damage")
+    with session.file.open("a") as stream:
+        stream.write("{not json\n")
+    session.hook("stop")
+    session.turn("work two")
+    assert shared(company) == ["user: work two"]
+
+
+def test_a_turn_too_large_to_send_whole_is_skipped(company):
+    session = Session(company).open()
+    session.turn("word " * 210000)
+    session.turn("work two")
+    assert shared(company) == ["user: work two"]
+
+
+def test_a_compaction_summary_is_never_shared(company):
+    session = Session(company).open()
+    session.hook("prompt")
+    session.write("work one")
+    session.start(source="compact")
+    session.write("summary of every earlier turn", isCompactSummary=True)
+    session.write("done", role="assistant")
+    session.hook("stop")
+    assert shared(company) == ["user: work one", "assistant: done"]
+
+
+def test_a_record_still_being_written_at_turn_start_skips_the_turn(company):
+    session = Session(company).open()
+    before = session.file.read_text()
+    session.write("older text")
+    older = session.file.read_text().removeprefix(before)
+    session.file.write_text(before)
+    with session.file.open("a") as stream:
+        stream.write(older[:40])
+    session.hook("prompt")
+    with session.file.open("a") as stream:
+        stream.write(older[40:])
+    session.write("newer text")
+    session.hook("stop")
+    assert shared(company) == []
+
+
+# Ended sessions: later replies could repeat text that was not company, so nothing more is shared.
+
+def test_a_turn_in_a_personal_repo_ends_sharing(company):
+    session = Session(company).open()
+    session.turn("work one")
+    session.turn("dear diary", cwd=company.diary)
+    session.turn("as I wrote in my diary")
+    assert shared(company) == ["user: work one"]
+
+
+def test_moving_to_a_personal_repo_during_a_turn_drops_the_turn(company):
+    session = Session(company).open()
+    session.hook("prompt")
+    session.write("work one")
+    session.write("dear diary", role="assistant", cwd=company.diary)
+    session.write("back at work", role="assistant")
+    session.hook("stop")
+    session.turn("work two")
+    assert shared(company) == []
+
+
+def test_a_nested_personal_checkout_is_not_the_company_repo(company):
+    nested = checkout(company.repos["a"] / "nested", "git@github.com:alice/diary.git")
+    session = Session(company).open()
+    session.turn("nested diary", cwd=nested)
+    assert shared(company) == []
+
+
+def test_an_unregistered_or_missing_checkout_shares_nothing(company, tmp_path):
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    for number, cwd in enumerate((company.diary, plain, tmp_path / "gone")):
+        session = Session(company, f"u{number}")
+        session.file.write_text("")
+        session.start(cwd=cwd)
+        session.turn("private text", cwd=cwd)
+    unregistered = Session(company, "unregistered")
+    unregistered.env["ARCHIVUM_REPO_ID"] = "github.com/alice/diary"
+    unregistered.cwd = company.diary
+    unregistered.open().turn("private text")
+    assert shared(company) == []
+
+
+@pytest.mark.parametrize("finish", [True, False], ids=["finished", "interrupted"])
+def test_a_locally_paused_turn_ends_sharing(company, finish):
+    session = Session(company).open()
+    session.turn("work one")
+    session.hook("prompt", env={"ARCHIVUM_OFF": "1"})
+    session.write("paused text")
+    if finish:
+        session.hook("stop", env={"ARCHIVUM_OFF": "1"})
+    session.hook("stop")
+    session.turn("you said earlier")
+    assert shared(company) == ["user: work one"]
+
+
+def test_a_session_started_paused_is_never_shared(company):
+    session = Session(company)
+    session.file.write_text("")
+    session.start(env={"ARCHIVUM_OFF": "1"})
+    session.write("paused text")
+    session.hook("stop")
+    session.turn("after the pause")
+    assert shared(company) == []
+
+
+@pytest.mark.parametrize("undo_first", [True, False])
+def test_an_admin_pause_drops_the_turn_and_ends_sharing(company, undo_first):
+    session = Session(company).open()
+    session.hook("prompt")
+    session.write("said during the pause")
+    company.pause(True)
+    if undo_first:
+        company.pause(False)
+    session.hook("stop")
+    company.pause(False)
+    session.turn("after the pause")
+    assert shared(company) == []
+    Session(company, "fresh").open().turn("fresh work")
+    assert shared(company) == ["user: fresh work"]
+
+
+def test_a_turn_started_during_an_admin_pause_is_dropped(company):
+    session = Session(company).open()
+    company.pause(True)
+    session.hook("prompt")
+    company.pause(False)
+    session.write("said during the pause")
+    session.hook("stop")
+    assert shared(company) == []
+
+
+def test_text_from_a_disabled_user_is_dropped_not_delayed(company):
+    session = Session(company).open()
+    company.admin("/v1/company/users", {"handle": "alice", "display_name": "Alice", "state": "disabled"})
+    session.turn("while disabled")
+    company.admin("/v1/company/users", {"handle": "alice", "display_name": "Alice", "state": "active"})
+    session.turn("after")
+    assert shared(company) == []
+
+
+def test_a_private_turn_in_the_session_ends_sharing(company):
+    session = Session(company).open()
+    session.turn("work one")
+    session.start(source="resume", env=session.private())
+    session.write("private question")
+    session.hook("stop", env=session.private())
+    session.start(source="resume")
+    session.turn("as you asked privately")
+    assert shared(company) == ["user: work one"]
+    assert "private question" in " ".join(source["text"] for source in company.memory.sources())
+
+
+def test_a_private_hook_during_a_company_turn_ends_sharing(company):
+    session = Session(company).open()
+    session.hook("prompt")
+    session.hook("stop", env=session.private())
+    session.write("written by either process")
+    session.hook("stop")
+    assert shared(company) == []
+
+
+def test_a_resumed_company_session_goes_on(company):
+    session = Session(company).open()
+    session.turn("work one")
+    session.start(source="resume")
+    session.turn("work two")
+    assert shared(company) == ["user: work one", "user: work two"]
+
+
+def test_a_resume_with_text_the_hook_never_saw_ends_sharing(company):
+    session = Session(company).open()
+    session.turn("work one")
+    session.write("written while hooks were off")
+    session.start(source="resume")
+    session.turn("work two")
+    assert shared(company) == ["user: work one"]
+
+
+def test_a_session_resumed_from_before_sharing_is_never_shared(company):
+    session = Session(company)
+    session.write("private history")
+    session.start(source="resume")
+    session.turn("work")
+    assert shared(company) == []
+
+
+@pytest.mark.parametrize("late", [False, True])
+def test_a_fork_of_a_private_session_is_never_shared(company, late):
+    original = Session(company, "original")
+    original.write("private history", at=long_ago())
+    fork = Session(company, "fork")
+    if not late:
+        shutil.copy(original.file, fork.file)
+    fork.start(source="resume")
+    fork.hook("prompt")
+    if late:
+        shutil.copy(original.file, fork.file)
+    fork.write("work")
+    fork.hook("stop")
+    fork.turn("more work")
+    assert shared(company) == []
+
+
+def test_copied_history_is_refused_even_when_the_session_claims_to_be_new(company):
+    late = Session(company, "late")
+    late.start()
+    late.hook("prompt")
+    late.write("private history", at=long_ago())
+    late.hook("stop")
+    late.turn("work")
+    foreign = Session(company, "foreign").open()
+    foreign.hook("prompt")
+    foreign.write("private history", sessionId="original")
+    foreign.hook("stop")
+    foreign.turn("work")
+    assert shared(company) == []
+
+
+def test_a_rewritten_transcript_ends_sharing(company):
+    replaced = Session(company, "replaced").open()
+    replaced.turn("work one")
+    replaced.hook("prompt")
+    other = company.path / "other.jsonl"
+    other.write_text(replaced.file.read_text())
+    other.replace(replaced.file)
+    replaced.write("into a new file")
+    replaced.hook("stop")
+    edited = Session(company, "edited").open()
+    edited.turn("work two")
+    edited.hook("prompt")
+    edited.file.write_text(edited.file.read_text().replace("work two", "WORK TWO"))
+    edited.write("after an edit")
+    edited.hook("stop")
+    shrunk = Session(company, "shrunk").open()
+    shrunk.turn("work three")
+    shrunk.hook("prompt")
+    shrunk.file.write_text("")
+    shrunk.write("after truncation")
+    shrunk.hook("stop")
+    assert shared(company) == ["user: work one", "user: work two", "user: work three"]
+
+
+@pytest.mark.parametrize("change", ["ARCHIVUM_TOKEN", "ARCHIVUM_REPO_ID"])
+@pytest.mark.parametrize("during", [True, False], ids=["during a turn", "between turns"])
+def test_changed_settings_end_sharing(company, change, during):
+    session = Session(company).open()
+    if during:
+        session.hook("prompt")
+        session.write("work")
+    session.env[change] = {"ARCHIVUM_TOKEN": company.clients["bob"]["token"], "ARCHIVUM_REPO_ID": "github.com/hexera/project-b"}[change]
+    if during:
+        session.hook("stop")
+    session.turn("more")
+    assert shared(company) == []
+
+
+def test_an_event_without_a_start_reason_is_not_a_new_session(company):
+    session = Session(company)
+    session.file.write_text("")
+    session.hook("start")
+    session.turn("work")
+    assert shared(company) == []
+
+
+# Everything around the capture.
+
+def test_company_rows_queued_by_an_earlier_version_are_never_sent(company):
+    from archivum_v2.hooks import Spool
+    session = Session(company).open()
+    spool = Spool(session.env["ARCHIVUM_SPOOL"])
+    with sqlite3.connect(spool.path) as database:
+        database.execute("INSERT INTO company_queue VALUES ('old', 'claude', 'old queued text')")
+        database.execute("INSERT INTO queue_metadata(external_id, scope_id, repo_id, client_id, session_id) VALUES "
+                         "('old', 'company', 'github.com/hexera/project-a', ?, 's1')", (company.clients["alice"]["id"],))
+        database.execute("INSERT INTO queue_destinations VALUES ('old', ?)", (company.url,))
+    session.turn("work")
+    assert shared(company) == ["user: work"]
+
+
+def test_the_user_is_told_once_when_sharing_ends(company):
+    session = Session(company).open()
+    session.hook("prompt")
+    session.write("dear diary", cwd=company.diary)
+    assert "start a new session" in json.loads(session.hook("stop").stdout)["systemMessage"]
+    assert session.hook("stop").stdout.strip() == "{}"
+
+
+def test_the_brief_still_appears_while_capture_is_paused(company):
+    company.pause(True)
+    session = Session(company)
+    assert "Archivum memory" in session.start().stdout
+
+
+def test_a_company_agent_that_only_reads_gets_its_brief_anywhere(company):
+    session = Session(company)
+    session.env["ARCHIVUM_COMPANY_CAPTURE"] = ""
+    assert "Archivum memory" in session.start(cwd=company.diary).stdout
+    session.env["ARCHIVUM_COMPANY_CAPTURE"] = "1"
+    assert session.start(cwd=company.diary).stdout == ""
+
+
+def test_a_session_that_cannot_be_ended_loses_every_record(tmp_path, monkeypatch):
+    store = Store(tmp_path / "spool.sqlite")
+    store.record("key", {"turn": {"ticket": "open"}})
+    monkeypatch.setattr(store, "_run", lambda *args: (_ for _ in ()).throw(sqlite3.OperationalError("disk full")))
+    store.end("key")
+    assert Store(tmp_path / "spool.sqlite").load("key") is None
+
+
+def test_private_hooks_leave_no_company_state(company):
+    session = Session(company, "private")
+    session.write("private text")
+    session.hook("start", env=session.private(), source="startup")
+    session.hook("stop", env=session.private())
+    assert not (company.path / "alice-spool" / "company-turns.sqlite").exists()
+    assert len(company.memory.sources()) == 1
+
+
+@pytest.mark.parametrize("remote", [
+    "https://github.com/Hexera/project-a.git", "https://alice:token@github.com/hexera/project-a", "https://token@github.com/hexera/project-a.git",
+    "ssh://git@github.com/hexera/project-a.git", "ssh://git@github.com:22/hexera/project-a.git", "git@github.com:hexera/project-a.git",
+])
+def test_every_way_of_writing_the_remote_names_the_same_repo(remote):
+    from archivum_v2.hooks import canonical_repo as hook_side
+    from archivum_v2.memory import canonical_repo as server_side
+    assert hook_side(remote) == server_side(remote) == "github.com/hexera/project-a"

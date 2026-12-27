@@ -29,26 +29,28 @@ def is_ours(group, suffix):
             and group["hooks"][0]["command"].endswith(suffix))
 
 
-def configure(path, agent, python, install):
-    """Point our two hooks at `python`: a program that runs Python, given as a path."""
+def configure(path, agent, python, install, company=False):
+    """Point our hooks at `python`: a program that runs Python, given as a path.
+    `company` adds the turn-start hook that company capture needs; private capture does not use it."""
     path = Path(path)
     if agent not in ("claude", "codex"):
         raise ValueError("unsupported agent")
     settings = read_settings(path)
     hooks = settings.setdefault("hooks", {})
-    for event, operation in EVENTS:
+    for event, operation in (*EVENTS, ("UserPromptSubmit", "prompt")):
         groups = hooks.get(event, [])
         if not isinstance(groups, list):
             raise ValueError("invalid hook groups")
         suffix = f" -m archivum_v2.hooks {operation} {agent}"
+        wanted = install and (operation != "prompt" or company)
         command = shlex.quote(python) + suffix
         ours = [group for group in groups if is_ours(group, suffix)]
-        if install and ours:  # in its place and with its options: Codex trusts a hook by both
+        if wanted and ours:  # in its place and with its options: Codex trusts a hook by both
             ours[0]["hooks"][0]["command"] = command
-        elif install:
+        elif wanted:
             ours = [{"hooks": [{"type": "command", "command": command, "timeout": 15}]}]
             groups = [*groups, *ours]
-        groups = [group for group in groups if not is_ours(group, suffix) or (install and group is ours[0])]
+        groups = [group for group in groups if not is_ours(group, suffix) or (wanted and group is ours[0])]
         if groups:
             hooks[event] = groups
         else:
@@ -124,6 +126,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("action", choices=("install", "uninstall"))
     parser.add_argument("agent", choices=("claude", "codex"))
+    parser.add_argument("--company", action="store_true", help="also install the turn-start hook company sharing needs")
     args = parser.parse_args()
     if args.agent == "claude":
         path = Path.home() / ".claude" / "settings.json"
@@ -136,7 +139,7 @@ def main():
             present = own_launcher(path, args.agent)
             standard = str(folder / "bin" / f"python-{args.agent}")
             program = present if present and present != standard and knows_settings(present) else prepare_launcher(folder, args.agent, sys.executable)
-        configure(path, args.agent, program, args.action == "install")
+        configure(path, args.agent, program, args.action == "install", company=args.company)
     except ValueError as error:
         raise SystemExit(str(error)) from error
     print(f"Updated {path}. " + ("Review and trust the hooks in Codex /hooks." if args.agent == "codex" and args.action == "install" else ""))

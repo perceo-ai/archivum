@@ -25,6 +25,23 @@ def test_install_and_uninstall_preserve_existing_hooks(tmp_path):
     assert json.loads(path.read_text()) == original
 
 
+def test_the_prompt_hook_is_installed_only_for_company_sharing(tmp_path):
+    path = tmp_path / "settings.json"
+    path.write_text(json.dumps({"hooks": {"UserPromptSubmit": [{"hooks": [{"type": "command", "command": "other-hook"}]}]}}))
+    original = path.read_text()
+    prompts = lambda: [group["hooks"][0]["command"] for group in json.loads(path.read_text())["hooks"]["UserPromptSubmit"]]
+    configure(path, "claude", "/python", install=True)
+    assert prompts() == ["other-hook"]
+    configure(path, "claude", "/python", install=True, company=True)
+    configure(path, "claude", "/python", install=True, company=True)
+    assert prompts() == ["other-hook", "/python -m archivum_v2.hooks prompt claude"]
+    configure(path, "claude", "/python", install=True)
+    assert prompts() == ["other-hook"]
+    configure(path, "claude", "/python", install=True, company=True)
+    configure(path, "claude", "/python", install=False)
+    assert json.loads(path.read_text()) == json.loads(original)
+
+
 def test_invalid_settings_are_never_overwritten(tmp_path):
     path = tmp_path / "settings.json"
     path.write_text("not json")

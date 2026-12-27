@@ -14,6 +14,7 @@ from pathlib import Path
 from .entities import entity_key, entity_matches, named_in, normalize_name
 from .migrations import run as run_migrations
 from .redaction import redact
+from .repos import canonical_repo
 from .search import VectorIndex, normalized, rrf
 from .session_schema import migrate as migrate_session_search
 from .sign_out import sign_out
@@ -92,14 +93,6 @@ def require_scope(scope_id):
     if scope_id != "company" and not scope_id.startswith("private:"):
         raise ValueError("scope_id must be company or private:<user_id>")
     return scope_id
-
-
-def canonical_repo(value):
-    canonical = (value or "").strip().lower().rstrip("/").removesuffix(".git")
-    canonical = canonical.removeprefix("https://").removeprefix("http://").removeprefix("ssh://").removeprefix("git@")
-    if ":" in canonical and "/" in canonical:
-        canonical = canonical.replace(":", "/", 1)
-    return canonical
 
 
 def _first_person_text(text):
