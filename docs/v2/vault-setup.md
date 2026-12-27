@@ -157,16 +157,8 @@ git -C ~/hexera-brain push
 
 ## A personal vault
 
-The same tools work for private notes, in a **separate** repository with its own
-`namespace` and a private credential:
-
-```sh
-uv run python -m archivum_v2.vault private:owner owner-notes
-```
-
-Turn it on with `ARCHIVUM_VAULT_AUDIENCES=private,company`, or `private` without the team
-vault. Allow each of your agents under Agents in the owner console, where *Allow pages*
-is separate from *Allow sessions*. A hosted agent can also be allowed on its approval page.
+The same tools work for private notes, in a **separate** repository with its own name and
+credential. [personal-vault-setup.md](personal-vault-setup.md) has the steps.
 
 ## Undoing things
 

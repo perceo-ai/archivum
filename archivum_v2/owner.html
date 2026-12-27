@@ -308,6 +308,7 @@
       try { detail = (await response.json()).detail || detail; } catch {}
       throw new Error(detail);
     }
+    if (path === "/v1/clients") state.pages = response.headers.has("X-Archivum-Pages");
     const mode = response.headers.get("X-Archivum-Recall-Mode");
     // An empty query is always answered by recency, so only real searches say how search works.
     if (mode && /[?&]q=[^&]/.test(path)) setMode(mode);
@@ -589,7 +590,7 @@
       h("div", {}, h("strong", { style: { fontWeight: 500 } }, client.label), " ", h("span", { class: "badge", style: { "--c": client.role === "owner" ? "var(--accent)" : "var(--muted)" } }, client.role),
         client.revoked_at ? h("span", { class: "faint", style: { fontSize: "12px", marginLeft: "8px" } }, `revoked ${day(client.revoked_at)}`) : null,
         ...(client.revoked_at ? [] : client.permissions).map(name => h("span", { class: "faint", style: { fontSize: "12px", marginLeft: "8px" } }, PERMISSIONS[name]?.shown || name))),
-      h("div", { class: "side" }, ...(client.revoked_at || client.role === "owner" ? [] : Object.entries(PERMISSIONS)).map(([permission, { ask, allow, stop }]) => h("button", { class: "btn", onclick: async () => {
+      h("div", { class: "side" }, ...(client.revoked_at || client.role === "owner" ? [] : Object.entries(PERMISSIONS).filter(([permission]) => permission !== "pages" || state.pages || client.permissions.includes(permission))).map(([permission, { ask, allow, stop }]) => h("button", { class: "btn", onclick: async () => {
         const granted = !client.permissions.includes(permission);
         if (granted && !confirm(`Let ${client.label} ${ask}?`)) return;
         try { await api(`/v1/clients/${encodeURIComponent(client.id)}/permissions`, { method: "POST", body: JSON.stringify({ permission, granted }) }); toast(granted ? "Approved." : "Withdrawn. It applies immediately."); agentsView(); } catch (error) { toast(error.message); }

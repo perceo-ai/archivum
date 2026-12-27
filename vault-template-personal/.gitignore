@@ -1,0 +1,6 @@
+.DS_Store
+.trash/
+# Each device keeps its own Obsidian settings and plugins; only these two are shared.
+.obsidian/*
+!.obsidian/app.json
+!.obsidian/templates.json

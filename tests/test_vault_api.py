@@ -161,7 +161,7 @@ def test_the_owner_allows_company_agents_too_and_can_always_withdraw(world):
         return http.post(path, headers=headers(token), json={"permission": permission, "granted": granted}).status_code
 
     owner = world.owner["token"]
-    with TestClient(create_app(world.memory, lambda text, candidates: [], worker=False, company_capture_enabled=True)) as sharing:
+    with TestClient(create_app(world.memory, lambda text, candidates: [], worker=False, company_capture_enabled=True, vault={"company"})) as sharing:
         for token in (world.company["token"], world.private["token"], agent["token"], world.memory.issue_client("company owner", "owner", scope_id="company")["token"]):
             assert change(sharing, token, True) == 403
         assert held() == []
@@ -193,6 +193,27 @@ def test_letting_an_agent_read_pages_needs_a_recent_sign_in_check(tmp_path, scop
         database.execute("UPDATE web_sessions SET verified_at = 0")
     assert browser.post(path, json={"permission": "pages", "granted": False}).status_code == 200  # taking away is always allowed
     assert held() == []
+
+
+@pytest.mark.parametrize("on", [(), ("private",), ("company",), ("private", "company")])
+def test_pages_can_be_allowed_only_where_the_vault_is_on_and_always_withdrawn(world, on):
+    app = create_app(world.memory, lambda text, candidates: [], worker=False, vault=frozenset(on), company_capture_enabled=True, public_url=PUBLIC)
+    with TestClient(app, base_url=PUBLIC) as http:
+        for client, scope, base in ((world.private, "private", "/v1/clients"), (world.company, "company", "/v1/company/clients")):
+            path, held = f"{base}/{client['id']}/permissions", lambda: world.memory.client(client["id"])["permissions"]
+            change = lambda granted, name="pages": http.post(path, headers=headers(world.owner["token"]), json={"permission": name, "granted": granted})
+            assert change(False).status_code == 200 and held() == []
+            answer = change(True)
+            if scope in on:
+                assert answer.status_code == 200 and held() == ["pages"]
+            else:
+                assert answer.status_code == 409 and "switched off" in answer.json()["detail"] and held() == []
+            assert change(True, "sessions").status_code == 200  # sessions are not affected
+        listed = http.get("/v1/clients", headers=headers(world.owner["token"]))
+        assert listed.headers.get("x-archivum-pages") == ("1" if "private" in on else None)
+        # A hosted agent is always private, so the approval page follows the private switch.
+        page = http.get("/oauth/consent", params={"request": start_authorization(http, register(http))[0]}).text
+        assert ('value="pages"' in page) == ("private" in on)
 
 
 def test_the_owner_console_offers_every_permission():
