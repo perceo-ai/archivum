@@ -97,7 +97,8 @@ def test_enabled_company_capture_requires_registered_repo_policy(tmp_path):
     }
     app = create_app(memory, lambda text, candidates: [], worker=False, company_capture_enabled=True)
     with TestClient(app) as client:
-        turn = client.post("/v1/company/turns", headers=headers, json=payload).json()["turn"]
+        session = client.post("/v1/company/sessions", headers=headers, json=payload).json()["session"]
+        turn = client.post("/v1/company/turns", headers=headers, json={**payload, "session": session}).json()["turn"]
         response = client.post("/v1/sources", headers=headers, json={**payload, "turn": turn})
         assert response.status_code == 202
         mismatched = client.post(
@@ -348,11 +349,13 @@ def test_company_capture_pause_blocks_storage_before_text_is_written(tmp_path):
 
     app = create_app(memory, lambda text, candidates: [], worker=False, company_capture_enabled=True)
     with TestClient(app) as client:
-        turn = client.post("/v1/company/turns", headers=company_headers, json=payload).json()["turn"]
+        session = client.post("/v1/company/sessions", headers=company_headers, json=payload).json()["session"]
+        turn = client.post("/v1/company/turns", headers=company_headers, json={**payload, "session": session}).json()["turn"]
         paused = client.post("/v1/company/capture-pause", headers=owner_headers, json={"paused": True}).json()
         blocked = client.post("/v1/sources", headers=company_headers, json={**payload, "turn": turn})
         resumed = client.post("/v1/company/capture-pause", headers=owner_headers, json={"paused": False}).json()
-        turn = client.post("/v1/company/turns", headers=company_headers, json=payload).json()["turn"]
+        session = client.post("/v1/company/sessions", headers=company_headers, json=payload).json()["session"]
+        turn = client.post("/v1/company/turns", headers=company_headers, json={**payload, "session": session}).json()["turn"]
         stored = client.post("/v1/sources", headers=company_headers, json={**payload, "turn": turn})
 
     assert paused == {"paused": True}

@@ -42,7 +42,13 @@ class World:
     def post(self, path, body, client):
         return self.http.post(path, json=body, headers={"Authorization": f"Bearer {client['token']}"})
 
+    def session(self, client=None, **changes):
+        return self.post("/v1/company/sessions", {"agent": "claude", "session_id": "s1", "repo_id": REPO, **changes}, client or self.alice)
+
     def turn(self, client=None, **changes):
+        """A turn, in a session opened just now unless `session` is given."""
+        if "session" not in changes:
+            changes["session"] = self.session(client, **changes).json().get("session")
         return self.post("/v1/company/turns", {"agent": "claude", "session_id": "s1", "repo_id": REPO, **changes}, client or self.alice)
 
     def upload(self, turn, client=None, **changes):
@@ -121,6 +127,34 @@ def test_a_policy_change_during_a_turn_drops_it_even_after_the_change_is_undone(
     assert world.upload(world.turn().json()["turn"]).status_code == 202
 
 
+def test_a_session_opened_before_a_policy_change_gets_no_more_turns(world):
+    opened = world.session().json()["session"]
+    assert world.turn(session=opened).status_code == 200
+    world.post("/v1/company/capture-pause", {"paused": True}, world.owner)
+    world.post("/v1/company/capture-pause", {"paused": False}, world.owner)
+    assert world.turn(session=opened).status_code == 403
+    assert world.turn().status_code == 200
+
+
+def test_a_turn_needs_a_ticket_from_its_own_session(world):
+    opened = world.session().json()["session"]
+    for wrong in ({"session": None}, {"session": "forged.ticket"}, {"session": opened, "session_id": "other"}, {"session": opened, "agent": "codex"},
+                  {"session": opened, "repo_id": "github.com/hexera/project-b"}, {"session": opened, "client": world.bob},
+                  {"session": world.turn(session=opened).json()["turn"]}):
+        assert world.turn(**wrong).status_code == 403
+
+
+def test_a_session_ticket_does_not_allow_an_upload(world):
+    assert world.upload(world.session().json()["session"]).status_code == 403
+    assert world.stored() == []
+
+
+def test_a_session_can_last_longer_than_a_turn(world, monkeypatch):
+    opened, later = world.session().json()["session"], time.time() + 25 * 3600
+    monkeypatch.setattr("archivum_v2.turns.time.time", lambda: later)
+    assert world.turn(session=opened).status_code == 200
+
+
 def test_adding_an_unrelated_mapping_keeps_open_turns(world):
     turn = world.turn().json()["turn"]
     world.post("/v1/company/repo-mappings", {"repo": "github.com/hexera/new", "project": "project-b"}, world.owner)
@@ -135,14 +169,18 @@ def test_a_server_restart_drops_open_turns(world):
 
 
 def test_no_ticket_is_issued_unless_policy_allows_capture(world):
-    assert world.turn(repo_id="github.com/alice/diary").status_code == 403
-    assert world.turn(repo_id="project-a").status_code == 403  # a bare name is not a checkout's identity
-    assert world.turn(client=world.owner).status_code == 403
+    opened = world.session().json()["session"]
+
+    def refused(**changes):
+        return world.session(**changes).status_code == world.turn(session=opened, **changes).status_code == 403
+    assert refused(repo_id="github.com/alice/diary")
+    assert refused(repo_id="project-a")  # a bare name is not a checkout's identity
+    assert refused(client=world.owner)
     world.post("/v1/company/capture-pause", {"paused": True}, world.owner)
-    assert world.turn().status_code == 403
+    assert refused()
     world.post("/v1/company/capture-pause", {"paused": False}, world.owner)
     world.start(enabled=False)
-    assert world.turn().status_code == 403
+    assert refused()
 
 
 def test_a_private_client_cannot_forge_the_client_id_of_its_sources(world):

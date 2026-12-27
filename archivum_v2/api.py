@@ -59,10 +59,14 @@ class Capture(BaseModel):
     turn: str | None = Field(default=None, max_length=5000)
 
 
-class CompanyTurn(BaseModel):
+class CompanySession(BaseModel):
     agent: str = Field(min_length=1, max_length=100)
     session_id: str = Field(min_length=1, max_length=200)
     repo_id: str = Field(min_length=1, max_length=300)
+
+
+class CompanyTurn(CompanySession):
+    session: str | None = Field(default=None, max_length=5000)
 
 
 class Correction(BaseModel):
@@ -403,21 +407,37 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
             raise HTTPException(status_code=403, detail="Company capture repo is not registered")
         return mapping
 
-    @app.post("/v1/company/turns")
-    def start_company_turn(payload: CompanyTurn, principal=Depends(authenticate)):
-        """Allow one company turn to be captured. Its text is accepted only with this ticket."""
+    def ticket_claims(payload, principal, mapping):
+        return {"client": principal["id"], "repo": mapping["canonical_host_owner_repo"], "project": mapping["project_id"],
+                "session": payload.session_id, "agent": payload.agent}
+
+    @app.post("/v1/company/sessions")
+    def start_company_session(payload: CompanySession, principal=Depends(authenticate)):
+        """Allow a new session to ask for turns, until the next policy change."""
         if principal["scope_id"] != "company":
             raise HTTPException(status_code=403, detail="Company credential required")
         key = tickets.key
         mapping = company_capture_mapping(payload.repo_id)
-        return {"turn": tickets.issue(key, client=principal["id"], repo=mapping["canonical_host_owner_repo"],
-                                      project=mapping["project_id"], session=payload.session_id, agent=payload.agent)}
+        return {"session": tickets.issue(key, use="session", **ticket_claims(payload, principal, mapping))}
+
+    @app.post("/v1/company/turns")
+    def start_company_turn(payload: CompanyTurn, principal=Depends(authenticate)):
+        """Allow one company turn to be captured. Its text is accepted only with this ticket.
+
+        The session ticket shows that no pause came and went since the session started, unseen by the hook."""
+        if principal["scope_id"] != "company":
+            raise HTTPException(status_code=403, detail="Company credential required")
+        key = tickets.key
+        mapping = company_capture_mapping(payload.repo_id)
+        claims = ticket_claims(payload, principal, mapping)
+        if not tickets.check(payload.session, use="session", **claims):
+            raise HTTPException(status_code=403, detail="Company sharing changed since this session started")
+        return {"turn": tickets.issue(key, use="turn", **claims)}
 
     def company_source(payload, principal):
         """Where a company turn's text belongs, from its ticket and credential, never from the request."""
         mapping = company_capture_mapping(payload.repo_id)
-        turn_id = tickets.check(payload.turn, client=principal["id"], repo=mapping["canonical_host_owner_repo"],
-                                project=mapping["project_id"], session=payload.session_id, agent=payload.agent)
+        turn_id = tickets.check(payload.turn, use="turn", **ticket_claims(payload, principal, mapping))
         if not turn_id:
             raise HTTPException(status_code=403, detail="Company text needs a current turn ticket; upgrade the hook")
         return {"external_id": f"{principal['id']}/turn/{turn_id}", "project_id": mapping["project_id"],
