@@ -29,26 +29,28 @@ def is_ours(group, suffix):
             and group["hooks"][0]["command"].endswith(suffix))
 
 
-def configure(path, agent, python, install):
-    """Point our two hooks at `python`: a program that runs Python, given as a path."""
+def configure(path, agent, python, install, company=False):
+    """Point our hooks at `python`: a program that runs Python, given as a path.
+    `company` adds the turn-start hook that company capture needs; private capture does not use it."""
     path = Path(path)
     if agent not in ("claude", "codex"):
         raise ValueError("unsupported agent")
     settings = read_settings(path)
     hooks = settings.setdefault("hooks", {})
-    for event, operation in EVENTS:
+    for event, operation in (*EVENTS, ("UserPromptSubmit", "prompt")):
         groups = hooks.get(event, [])
         if not isinstance(groups, list):
             raise ValueError("invalid hook groups")
         suffix = f" -m archivum_v2.hooks {operation} {agent}"
+        wanted = install and (operation != "prompt" or company)
         command = shlex.quote(python) + suffix
         ours = [group for group in groups if is_ours(group, suffix)]
-        if install and ours:  # in its place and with its options: Codex trusts a hook by both
+        if wanted and ours:  # in its place and with its options: Codex trusts a hook by both
             ours[0]["hooks"][0]["command"] = command
-        elif install:
+        elif wanted:
             ours = [{"hooks": [{"type": "command", "command": command, "timeout": 15}]}]
             groups = [*groups, *ours]
-        groups = [group for group in groups if not is_ours(group, suffix) or (install and group is ours[0])]
+        groups = [group for group in groups if not is_ours(group, suffix) or (wanted and group is ours[0])]
         if groups:
             hooks[event] = groups
         else:
@@ -96,10 +98,26 @@ def write_private(path, text, mode):
             os.unlink(temporary)
 
 
-def prepare_launcher(folder, agent, python):
-    """A program that loads this agent's saved address and token and then runs Python. Returns its path."""
+def prepare_launcher(folder, agent, python, company=False):
+    """A program that loads this agent's saved address and token and then runs Python. Returns its path.
+
+    Only a private token is ever saved. A `company` machine without one handles just the sessions that
+    bring company settings, and leaves the others alone."""
     saved, launcher = folder / f"{agent}.env", folder / "bin" / f"python-{agent}"
     url, token = os.environ.get("ARCHIVUM_URL"), os.environ.get("ARCHIVUM_TOKEN")
+    if company or os.environ.get("ARCHIVUM_SCOPE") == "company":
+        url = token = None
+    if company and not saved.exists():
+        write_private(launcher, f"""#!/bin/sh
+# Archivum: only sessions that bring their own address and token; no private memory is set up here.
+if [ -z "$ARCHIVUM_URL" ] || [ -z "$ARCHIVUM_TOKEN" ]; then
+  cat > /dev/null
+  echo '{{}}'
+  exit 0
+fi
+exec {shlex.quote(python)} "$@"
+""", 0o700)
+        return str(launcher)
     if not saved.exists():
         if not url or not token:
             raise ValueError("Set ARCHIVUM_URL and ARCHIVUM_TOKEN, then run this again. Without them the hooks would capture but never upload. Nothing was changed.")
@@ -124,6 +142,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("action", choices=("install", "uninstall"))
     parser.add_argument("agent", choices=("claude", "codex"))
+    parser.add_argument("--company", action="store_true", help="also install the turn-start hook company sharing needs")
     args = parser.parse_args()
     if args.agent == "claude":
         path = Path.home() / ".claude" / "settings.json"
@@ -135,8 +154,8 @@ def main():
             folder = Path.home() / ".local" / "share" / "archivum-v2"
             present = own_launcher(path, args.agent)
             standard = str(folder / "bin" / f"python-{args.agent}")
-            program = present if present and present != standard and knows_settings(present) else prepare_launcher(folder, args.agent, sys.executable)
-        configure(path, args.agent, program, args.action == "install")
+            program = present if present and present != standard and knows_settings(present) else prepare_launcher(folder, args.agent, sys.executable, args.company)
+        configure(path, args.agent, program, args.action == "install", company=args.company)
     except ValueError as error:
         raise SystemExit(str(error)) from error
     print(f"Updated {path}. " + ("Review and trust the hooks in Codex /hooks." if args.agent == "codex" and args.action == "install" else ""))

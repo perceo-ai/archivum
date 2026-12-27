@@ -25,6 +25,23 @@ def test_install_and_uninstall_preserve_existing_hooks(tmp_path):
     assert json.loads(path.read_text()) == original
 
 
+def test_the_prompt_hook_is_installed_only_for_company_sharing(tmp_path):
+    path = tmp_path / "settings.json"
+    path.write_text(json.dumps({"hooks": {"UserPromptSubmit": [{"hooks": [{"type": "command", "command": "other-hook"}]}]}}))
+    original = path.read_text()
+    prompts = lambda: [group["hooks"][0]["command"] for group in json.loads(path.read_text())["hooks"]["UserPromptSubmit"]]
+    configure(path, "claude", "/python", install=True)
+    assert prompts() == ["other-hook"]
+    configure(path, "claude", "/python", install=True, company=True)
+    configure(path, "claude", "/python", install=True, company=True)
+    assert prompts() == ["other-hook", "/python -m archivum_v2.hooks prompt claude"]
+    configure(path, "claude", "/python", install=True)
+    assert prompts() == ["other-hook"]
+    configure(path, "claude", "/python", install=True, company=True)
+    configure(path, "claude", "/python", install=False)
+    assert json.loads(path.read_text()) == json.loads(original)
+
+
 def test_invalid_settings_are_never_overwritten(tmp_path):
     path = tmp_path / "settings.json"
     path.write_text("not json")
@@ -59,8 +76,8 @@ class Machine:
         kept = {key: value for key, value in os.environ.items() if not key.startswith("ARCHIVUM_") and key != "CODEX_HOME"}
         return {**kept, "HOME": str(self.home), "PYTHONPATH": str(ROOT), **values}
 
-    def install(self, agent="claude", action="install", **values):
-        return subprocess.run([sys.executable, "-m", "archivum_v2.install", action, agent], env=self.env(**values), capture_output=True, text=True)
+    def install(self, agent="claude", action="install", *options, **values):
+        return subprocess.run([sys.executable, "-m", "archivum_v2.install", action, agent, *options], env=self.env(**values), capture_output=True, text=True)
 
     def commands(self, agent="claude"):
         hooks = json.loads(self.settings[agent].read_text())["hooks"]
@@ -169,3 +186,40 @@ def test_uninstalling_needs_no_settings(machine):
     configure(machine.settings["claude"], "claude", "/old/python", install=True)
     assert machine.install(action="uninstall").returncode == 0
     assert "hooks" not in json.loads(machine.settings["claude"].read_text())
+
+
+# A member of the company who has no private Archivum: only sessions that bring company settings are handled.
+
+@pytest.mark.parametrize("shell", [{}, {"ARCHIVUM_URL": "http://server.test:1", "ARCHIVUM_TOKEN": "company-token", "ARCHIVUM_SCOPE": "company"}])
+def test_company_hooks_install_without_a_private_token_and_never_save_the_company_one(machine, shell):
+    result = machine.install("claude", "install", "--company", **shell)
+    assert result.returncode == 0, result.stderr
+    assert not (machine.data / "claude.env").exists()
+    assert "company-token" not in result.stdout + "".join(path.read_text() for path in machine.home.rglob("*") if path.is_file())
+    assert machine.seen_by_hook(ARCHIVUM_URL="http://server.test:1", ARCHIVUM_TOKEN="alice") == "http://server.test:1 alice"
+
+
+def test_a_personal_session_on_a_company_only_machine_is_left_alone(machine):
+    machine.install("claude", "install", "--company")
+    transcript = machine.home / "personal.jsonl"
+    transcript.write_text(json.dumps({"type": "user", "message": {"role": "user", "content": "dear diary"}}) + "\n")
+    event = json.dumps({"session_id": "s", "transcript_path": str(transcript), "cwd": str(machine.home)})
+    for command in machine.commands():
+        ran = subprocess.run(command, shell=True, env=machine.env(), input=event, capture_output=True, text=True)
+        assert (ran.returncode, ran.stdout.strip(), ran.stderr) == (0, "{}", "")
+    assert not list(machine.home.rglob("*.sqlite"))
+
+
+def test_adding_company_hooks_keeps_the_saved_private_token(machine):
+    machine.install(ARCHIVUM_URL="http://server.test:1", ARCHIVUM_TOKEN="private")
+    assert machine.install("claude", "install", "--company").returncode == 0
+    assert machine.seen_by_hook() == "http://server.test:1 private"
+
+
+def test_private_memory_can_be_added_to_a_company_only_machine(machine):
+    machine.install("claude", "install", "--company")
+    company = {"ARCHIVUM_URL": "http://server.test:1", "ARCHIVUM_TOKEN": "company-token", "ARCHIVUM_SCOPE": "company"}
+    assert machine.install().returncode != 0 and machine.install(**company).returncode != 0
+    assert not (machine.data / "claude.env").exists()
+    assert machine.install(ARCHIVUM_URL="http://server.test:1", ARCHIVUM_TOKEN="private").returncode == 0
+    assert machine.seen_by_hook() == "http://server.test:1 private"

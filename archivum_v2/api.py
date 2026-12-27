@@ -11,16 +11,17 @@ import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from .entities import Summarizer
 from .extraction import Extractor, parse_extra_body
 from .knowledge_map import KnowledgeMap, fact_versions, topic_facts
-from .memory import DEFAULT_SCOPE, Memory, SourceConflict, canonical_repo, is_record
+from .memory import DEFAULT_SCOPE, DEFAULT_USER, Memory, NotYourClaim, SourceConflict, canonical_repo, is_record
 from .oauth import agent_name, consent_page, create_remote_mcp
 from .records import Records
 from .search import Embedder
 from .transcripts import Transcripts, parse_audiences
+from .turns import TurnTickets
 from .vault import RECALL_PAGES, SYNC_PURPOSE, audience, parse_audiences as parse_vault_audiences, search as search_pages
 from .vault_api import vault_routes
 from .web_login import PrivateResponses, WebLogin, consent_purpose, login_router, require_verified, with_policy
@@ -57,6 +58,17 @@ class Capture(BaseModel):
     branch: str | None = None
     kind: str = "session"
     chunks: list[Chunk] = Field(default_factory=list, max_length=50000)  # stored only where session search is on
+    turn: str | None = Field(default=None, max_length=5000)
+
+
+class CompanySession(BaseModel):
+    agent: str = Field(min_length=1, max_length=100)
+    session_id: str = Field(min_length=1, max_length=200)
+    repo_id: str = Field(min_length=1, max_length=300)
+
+
+class CompanyTurn(CompanySession):
+    session: str | None = Field(default=None, max_length=5000)
 
 
 class Correction(BaseModel):
@@ -78,6 +90,8 @@ class ProblemStatus(BaseModel):
 
 
 class ClientRequest(BaseModel):
+    # A request naming a company user or scope must fail, not quietly return a private token.
+    model_config = ConfigDict(extra="forbid")
     label: str = Field(min_length=1, max_length=100)
     role: str
 
@@ -85,6 +99,12 @@ class ClientRequest(BaseModel):
 class PermissionChange(BaseModel):
     permission: str = Field(min_length=1, max_length=50)
     granted: bool
+
+
+class CompanyClientRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    label: str = Field(min_length=1, max_length=100)
+    user: str = Field(min_length=1, max_length=63)
 
 
 class CompanyUserRequest(BaseModel):
@@ -133,7 +153,9 @@ def next_piece(text, start, limit=PIECE_CHARS):
 
 def process_pending(memory, extractor, company_provider_approved=False):
     for source in memory.pending(due_only=True):
-        if source.get("scope_id", DEFAULT_SCOPE) != DEFAULT_SCOPE and not company_provider_approved:
+        scope_id = source.get("scope_id", DEFAULT_SCOPE)
+        # Approval covers company text only, never another person's private scope.
+        if scope_id != DEFAULT_SCOPE and not (scope_id == "company" and company_provider_approved):
             continue
         text, start = source["text"], source["processed"]
         try:
@@ -234,15 +256,6 @@ def _format_fact(fact, memory=None):
     return f"- {label}{fact['text']} ({detail}, occurred {fact['occurred_at'] or 'unknown'})"
 
 
-def _personal_topic_owner(topic):
-    if not isinstance(topic, str):
-        return None
-    if not topic.startswith("person:"):
-        return None
-    _prefix, subject, _rest = topic.split(":", 2) if topic.count(":") >= 2 else (None, None, None)
-    return subject
-
-
 def brief_text(memory, q="", repo=None, scope_id=DEFAULT_SCOPE, recent="", records=True):
     """Bounded context for a session: the repo's entity summary, the owner profile, `recent` sections, then facts neither covers.
     Without `records`, problem and fix records are left out of those facts."""
@@ -311,6 +324,7 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
     transcripts = transcripts or Transcripts(memory)
     records = Records(memory, transcripts)
     memory.company_provider_approved = bool(company_provider_approved)
+    tickets = TurnTickets()
 
     def make_brief(q="", repo="", scope_id=DEFAULT_SCOPE, permissions=()):
         sections = [records.open_text(repo, scope_id), transcripts.recent_text(repo, scope_id)] if "sessions" in permissions else []
@@ -396,19 +410,63 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
             raise HTTPException(status_code=404, detail="Not found")
         return principal
 
-    def company_capture_repo(payload):
+    def company_capture_mapping(repo_id):
+        """The repo mapping company capture may use now, or 403."""
         if not company_capture_enabled:
             raise HTTPException(status_code=403, detail="Company capture is disabled")
         if memory.company_capture_paused():
             raise HTTPException(status_code=403, detail="Company capture is paused")
-        if payload.scope_id and payload.scope_id != "company":
-            raise HTTPException(status_code=403, detail="Capture scope does not match credential")
-        if not payload.project_id or not payload.repo_id:
-            raise HTTPException(status_code=403, detail="Company capture requires project and repo policy")
-        mapping = memory.repo_mapping(payload.repo_id)
-        if not mapping or mapping["project_id"] != payload.project_id:
-            raise HTTPException(status_code=403, detail="Company capture repo is not registered for this project")
-        return canonical_repo(payload.repo_id)
+        repo = canonical_repo(repo_id)
+        mapping = memory.repo_mapping(repo) if repo else None
+        # repo_mapping also resolves bare names, for briefs; a checkout's identity must be exact.
+        if not mapping or mapping["canonical_host_owner_repo"] != repo:
+            raise HTTPException(status_code=403, detail="Company capture repo is not registered")
+        return mapping
+
+    def verified_company_admin(principal=Depends(company_admin_owner)):
+        """For routes that widen company access. Withdrawing it is always allowed."""
+        require_verified(principal)
+        return principal
+
+    def ticket_claims(payload, principal, mapping):
+        return {"client": principal["id"], "repo": mapping["canonical_host_owner_repo"], "project": mapping["project_id"],
+                "session": payload.session_id, "agent": payload.agent}
+
+    @app.post("/v1/company/sessions")
+    def start_company_session(payload: CompanySession, principal=Depends(authenticate)):
+        """Allow a new session to ask for turns, until the next policy change."""
+        if principal["scope_id"] != "company":
+            raise HTTPException(status_code=403, detail="Company credential required")
+        key = tickets.key
+        mapping = company_capture_mapping(payload.repo_id)
+        return {"session": tickets.issue(key, use="session", **ticket_claims(payload, principal, mapping))}
+
+    @app.post("/v1/company/turns")
+    def start_company_turn(payload: CompanyTurn, principal=Depends(authenticate)):
+        """Allow one company turn to be captured. Its text is accepted only with this ticket.
+
+        The session ticket shows that no pause came and went since the session started, unseen by the hook."""
+        if principal["scope_id"] != "company":
+            raise HTTPException(status_code=403, detail="Company credential required")
+        key = tickets.key
+        mapping = company_capture_mapping(payload.repo_id)
+        claims = ticket_claims(payload, principal, mapping)
+        if not tickets.check(payload.session, use="session", **claims):
+            raise HTTPException(status_code=403, detail="Company sharing changed since this session started")
+        return {"turn": tickets.issue(key, use="turn", **claims)}
+
+    def company_source(payload, principal):
+        """Where a company turn's text belongs, from its ticket and credential, never from the request."""
+        mapping = company_capture_mapping(payload.repo_id)
+        turn_id = tickets.check(payload.turn, use="turn", **ticket_claims(payload, principal, mapping))
+        if not turn_id:
+            raise HTTPException(status_code=403, detail="Company text needs a current turn ticket; upgrade the hook")
+        # Search may hold only the turn's own messages: nothing beside its text, such as tool errors.
+        repeated = "\n\n".join(f"[{chunk.at}] {chunk.role}: {chunk.text}" for chunk in payload.chunks)
+        if payload.chunks and (repeated != payload.text or any(chunk.role not in ("user", "assistant") for chunk in payload.chunks)):
+            raise HTTPException(status_code=422, detail="Company search text must repeat the turn's text exactly")
+        return {"external_id": f"{principal['id']}/turn/{turn_id}", "project_id": mapping["project_id"],
+                "repo_id": mapping["canonical_host_owner_repo"], "kind": "session"}
 
     @app.post("/v1/clients", status_code=201, dependencies=[Depends(owner)])
     def issue_client(payload: ClientRequest, principal=Depends(owner)):
@@ -459,22 +517,48 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
             raise HTTPException(status_code=404, detail="Active agent not found")
         return {"id": client_id, "permissions": held}
 
+    @app.post("/v1/company/clients", status_code=201, dependencies=[Depends(verified_company_admin)])
+    def issue_company_client(payload: CompanyClientRequest):
+        """A company-only agent credential for one active member. The token is shown once."""
+        member = next((user for user in memory.users() if user["id"] == payload.user), None)
+        if not member or member["state"] != "active":
+            raise HTTPException(status_code=422, detail="Company credentials need an active company user")
+        if member["id"] == DEFAULT_USER:
+            raise HTTPException(status_code=422, detail="Add yourself as a company user with your own handle first")
+        return {**memory.issue_client(payload.label, "agent", scope_id="company", user_id=member["id"]), "scope_id": "company", "user_id": member["id"]}
+
+    # Seeing and withdrawing access work even while sharing is off.
+    @app.get("/v1/company/clients", dependencies=[Depends(private_owner)])
+    def company_clients():
+        return memory.clients(scope_id="company")
+
+    @app.post("/v1/company/clients/{client_id}/revoke", status_code=204, dependencies=[Depends(private_owner)])
+    def revoke_company_client(client_id: str):
+        if not memory.revoke_client(client_id, scope_id="company"):
+            raise HTTPException(status_code=404, detail="Active company client not found")
+        return Response(status_code=204)
+
     @app.get("/v1/company/users", dependencies=[Depends(company_admin_owner)])
     def company_users():
         return memory.users()
 
-    @app.post("/v1/company/users", dependencies=[Depends(company_admin_owner)])
-    def upsert_company_user(payload: CompanyUserRequest):
+    @app.post("/v1/company/users")
+    def upsert_company_user(payload: CompanyUserRequest, principal=Depends(company_admin_owner)):
+        if payload.state != "disabled":
+            require_verified(principal)
         try:
-            return memory.upsert_user(payload.handle, payload.display_name, state=payload.state, workspace_role=payload.workspace_role)
+            user = memory.upsert_user(payload.handle, payload.display_name, state=payload.state, workspace_role=payload.workspace_role)
         except ValueError as error:
             raise HTTPException(status_code=422, detail=str(error)) from error
+        if user["state"] != "active":
+            tickets.void()
+        return user
 
     @app.get("/v1/company/projects", dependencies=[Depends(company_admin_owner)])
     def company_projects():
         return memory.projects()
 
-    @app.post("/v1/company/projects", dependencies=[Depends(company_admin_owner)])
+    @app.post("/v1/company/projects", dependencies=[Depends(verified_company_admin)])
     def upsert_company_project(payload: CompanyProjectRequest):
         try:
             return memory.upsert_project(payload.slug, payload.label)
@@ -485,44 +569,59 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
     def company_repo_mappings():
         return memory.repo_mappings()
 
-    @app.post("/v1/company/repo-mappings", dependencies=[Depends(company_admin_owner)])
+    @app.post("/v1/company/repo-mappings", dependencies=[Depends(verified_company_admin)])
     def upsert_company_repo_mapping(payload: CompanyRepoMappingRequest):
+        previous = memory.repo_mapping(payload.repo)
         try:
-            return memory.map_repo(payload.repo, payload.project)
+            mapping = memory.map_repo(payload.repo, payload.project)
         except ValueError as error:
             raise HTTPException(status_code=422, detail=str(error)) from error
+        if previous and previous["project_id"] != mapping["project_id"]:
+            tickets.void()
+        return mapping
+
+    @app.delete("/v1/company/repo-mappings", status_code=204, dependencies=[Depends(private_owner)])
+    def remove_company_repo_mapping(repo: str):
+        if not memory.unmap_repo(repo):
+            raise HTTPException(status_code=404, detail="Repo mapping not found")
+        tickets.void()
+        return Response(status_code=204)
 
     @app.get("/v1/company/capture-pause", dependencies=[Depends(company_admin_owner)])
     def company_capture_pause():
         return {"paused": memory.company_capture_paused()}
 
-    @app.post("/v1/company/capture-pause", dependencies=[Depends(company_admin_owner)])
-    def set_company_capture_pause(payload: CompanyCapturePauseRequest):
-        return memory.set_company_capture_paused(payload.paused)
+    @app.post("/v1/company/capture-pause")
+    def set_company_capture_pause(payload: CompanyCapturePauseRequest, principal=Depends(company_admin_owner)):
+        if not payload.paused:
+            require_verified(principal)
+        result = memory.set_company_capture_paused(payload.paused)
+        if payload.paused:
+            tickets.void()
+        return result
 
     @app.post("/v1/sources", status_code=202)
     def capture(payload: Capture, principal=Depends(authenticate)):
-        repo_id = payload.repo_id
+        if payload.scope_id and payload.scope_id != principal["scope_id"]:
+            raise HTTPException(status_code=403, detail="Capture scope does not match credential")
         if principal["scope_id"] == "company":
-            repo_id = company_capture_repo(payload)
-        elif principal["scope_id"] != DEFAULT_SCOPE:
+            placed = company_source(payload, principal)
+        elif principal["scope_id"] == DEFAULT_SCOPE:
+            placed = {"external_id": f"{principal['id']}/{payload.external_id}", "project_id": payload.project_id,
+                      "repo_id": payload.repo_id, "kind": payload.kind}
+        else:
             raise HTTPException(status_code=403, detail="Capture is not enabled for this scope")
         try:
-            if payload.scope_id and payload.scope_id != principal["scope_id"]:
-                raise HTTPException(status_code=403, detail="Capture scope does not match credential")
             source_id = memory.capture(
                 payload.agent,
-                f"{principal['id']}/{payload.external_id}",
-                payload.text,
+                text=payload.text,
                 scope_id=principal["scope_id"],
                 author_id=principal.get("user_id") or "owner",
-                client_id=payload.client_id or principal["id"],
-                project_id=payload.project_id,
-                repo_id=repo_id,
+                client_id=principal["id"],
                 branch=payload.branch,
                 session_id=payload.session_id,
-                kind=payload.kind,
                 on_insert=transcripts.recorder([chunk.model_dump() for chunk in payload.chunks], principal["scope_id"]),
+                **placed,
             )
         except SourceConflict as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
@@ -709,12 +808,11 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
         if principal["scope_id"] != "company" and principal["role"] != "owner":
             raise HTTPException(status_code=403, detail="Owner access required")
         if principal["scope_id"] == "company":
+            if memory.company_capture_paused():
+                raise HTTPException(status_code=403, detail="Company sharing is paused")
             fact = memory.current_fact(fact_id, scope_id=principal["scope_id"])
             if not fact or (is_record(fact) and "sessions" not in principal["permissions"]):
                 raise HTTPException(status_code=404, detail="Fact not found")
-            personal_owner = _personal_topic_owner(fact.get("topic"))
-            if personal_owner and personal_owner != principal.get("user_id"):
-                raise HTTPException(status_code=403, detail="Cannot correct another member's personal claim")
         try:
             return {"id": memory.correct(
                 fact_id,
@@ -723,6 +821,8 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
                 author_id=principal.get("user_id") or "owner",
                 client_id=principal["id"],
             )}
+        except NotYourClaim as error:
+            raise HTTPException(status_code=403, detail=str(error)) from error
         except ValueError as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
 
