@@ -111,6 +111,7 @@ class Memory:
     def __init__(self, path):
         self.path = Path(path)
         self.embedder, self.vectors = None, VectorIndex()
+        self.company_provider_approved = False
         self._versions = itertools.count(1)  # next() is atomic, unlike += from several threads
         self._vector_version = 0
         self._local = threading.local()
@@ -1055,7 +1056,8 @@ class Memory:
             return [fact for fact in recent if keep(fact)][:limit]
         depth = FILTERED_CANDIDATES if filtered else CANDIDATES
         rankings = [self.keyword_ranked(query, depth, scope_id=scope_id, project_id=project_id)]
-        if self.embedder and mode != "keyword":
+        provider_allowed = scope_id == DEFAULT_SCOPE or self.company_provider_approved
+        if self.embedder and mode != "keyword" and provider_allowed:
             try:
                 vector = self.embedder([query], timeout=QUERY_EMBED_TIMEOUT)[0]
                 vector_ranking = self.vectors.load(self, scope_id=scope_id).search(vector, depth)

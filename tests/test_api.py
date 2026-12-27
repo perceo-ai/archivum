@@ -201,6 +201,41 @@ def test_worker_leaves_company_sources_pending_without_provider_approval(tmp_pat
     assert memory.recall("Company pending", scope_id="company") == []
 
 
+def test_worker_extracts_company_sources_only_with_provider_approval(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    memory.upsert_user("alice", "Alice", workspace_role="member")
+    project = memory.upsert_project("project-a", "Project A")
+    source_id = memory.capture(
+        "manual",
+        "company",
+        "I prefer short PRs",
+        scope_id="company",
+        author_id="alice",
+        project_id=project["id"],
+        repo_id="github.com/hexera/project-a",
+    )
+    seen = []
+
+    class CompanyExtractor:
+        def with_context(self, source_context):
+            seen.append(source_context)
+            return self
+
+        def __call__(self, text, candidates):
+            return [{"text": "Alice prefers short PRs", "topic": "person:alice:review-style"}]
+
+    worker_cycle(memory, CompanyExtractor(), company_provider_approved=True)
+
+    assert memory.source_status(source_id, scope_id="company") == "done"
+    assert [fact["text"] for fact in memory.recall("short PRs", scope_id="company")] == ["Alice prefers short PRs"]
+    assert seen == [{
+        "scope_id": "company",
+        "author_id": "alice",
+        "project_id": project["id"],
+        "repo_id": "github.com/hexera/project-a",
+    }]
+
+
 def test_company_scope_cannot_mutate_global_entities(tmp_path):
     memory = Memory(tmp_path / "brain.sqlite")
     company_owner = memory.issue_client("company owner", "owner", scope_id="company")["token"]
