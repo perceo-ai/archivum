@@ -130,6 +130,42 @@ def test_a_secret_in_a_large_record_is_removed(session):
     assert "secretsecret" not in text and "ghp_" not in text and "done" in text
 
 
+KEY_BODY = base64.b64encode(random.Random(3).randbytes(1200)).decode()
+KEY_LINES = "\n".join(KEY_BODY[i:i + 64] for i in range(0, 320, 64))
+BEGIN, END = "-----BEGIN PRIVATE KEY-----", "-----END PRIVATE KEY-----"
+
+
+@pytest.mark.parametrize("search", [False, True])
+@pytest.mark.parametrize("key", [
+    f"{BEGIN}\n{KEY_BODY}{END}",
+    f"{BEGIN}{KEY_BODY}{END}",
+    f"{BEGIN}{KEY_BODY}\n{KEY_LINES}\n{END}",
+    f"{KEY_BODY}{BEGIN}\n{KEY_LINES}\n{END}",
+    f"{BEGIN}\n{KEY_BODY.replace('+', '-').replace('/', '_')}-{END}",
+], ids=["one line before END", "all on one line", "body after BEGIN", "data before BEGIN", "web-safe body"])
+def test_a_key_touching_its_marks_in_a_large_record_is_removed_and_the_session_goes_on(session, key, search):
+    session.add(said("before"), said(f"look {key} done", "user", image()), said("after", "assistant"))
+    text = "\n".join(session.capture(search=search))
+    with sqlite3.connect(session.spool.path) as database:
+        stored = "\n".join(database.iterdump())
+    assert [word in text for word in ("before", "look", "done", "after")] == [True] * 4
+    for body in (KEY_BODY, KEY_BODY.replace("+", "-").replace("/", "_")):
+        assert not any(body[i:i + 16] in stored for i in range(0, len(body) - 16, 8))
+
+
+def test_a_key_from_an_earlier_record_ends_in_a_large_one(session):
+    session.add(said(f"before {BEGIN}\n{KEY_LINES}"), said(f"{KEY_BODY}{END} done", "user", image()), said("after"))
+    text = "\n".join(session.capture())
+    assert [word in text for word in ("before", "done", "after")] == [True] * 3
+    assert not any(KEY_BODY[i:i + 16] in text for i in range(0, len(KEY_BODY) - 16, 8))
+
+
+def test_image_data_after_dashes_is_not_kept(session):
+    session.add(said(f"before -----{IMAGE}----- after"))
+    text = "".join(session.capture())
+    assert "before" in text and "after" in text and len(text) < 200
+
+
 def test_a_large_record_becomes_searchable_without_its_image(session):
     session.spool.mark_searchable("claude", "s", "private:owner", True)
     late = {**said("look", "user", image()), "timestamp": "2099-01-01T00:00:00Z"}
