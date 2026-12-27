@@ -176,7 +176,30 @@ from another audience gives the same `404` as a missing one. Results are marked
 messages and failed tool calls, each error cut to 2 KB. Successful tool output
 and attachments are never stored, error text is never sent to the extraction
 model, and sessions captured before the setting was on are not added later.
-Deleting a source deletes its chunks. Redaction is not comprehensive here either.
+Redaction is not comprehensive here either. Tool errors go through stricter rules than
+messages: values after secret-looking names, flags, headers, URL queries and long random
+strings are cut, at the price of losing parts of some errors, and an error that may hold
+part of a private key is dropped.
+
+Reading needs the owner's approval for each token, and every agent starts without it.
+Approve or withdraw it under Agents in the owner console, or with
+`POST /v1/clients/{id}/session-access` and `{"approved": true}`. `GET /v1/clients`
+shows it as `session_access`. The owner's own token always has access. Agents without
+it can still capture sessions.
+
+**Retention and deletion.** Session text has no expiry: it stays until you delete it.
+Turning search off only hides it. Deleting a source deletes its chunks, and
+
+```sh
+ARCHIVUM_DB=/path/to/brain.sqlite uv run python -m archivum_v2.delete_session_text --yes
+```
+
+deletes all of them for every audience, with their indexes, and keeps sources and facts;
+the messages also remain in the sources until those are deleted. Turn the hooks'
+setting off first, or machines may send what they still have queued. Deleted
+text is overwritten in the database file, not just unlinked, but backups, snapshots and
+copies made earlier still hold it: delete or expire those separately.
+
 
 ### Importing existing assistant memories
 

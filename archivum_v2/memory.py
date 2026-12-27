@@ -364,6 +364,7 @@ class Memory:
         database = sqlite3.connect(self.path, timeout=30)
         database.row_factory = sqlite3.Row
         database.execute("PRAGMA foreign_keys = ON")
+        database.execute("PRAGMA secure_delete = ON")  # overwrite deleted text instead of leaving it in the file
         try:
             yield database
             database.commit()
@@ -546,7 +547,7 @@ class Memory:
     def authenticate(self, token):
         with self.connect() as database:
             row = database.execute(
-                "SELECT c.id, c.label, c.role, c.scope_id, c.user_id, c.permitted_audiences, c.purpose "
+                "SELECT c.id, c.label, c.role, c.scope_id, c.user_id, c.permitted_audiences, c.purpose, c.session_access "
                 "FROM clients c JOIN users u ON u.id = c.user_id "
                 "WHERE c.token_hash = ? AND c.revoked_at IS NULL AND u.state = 'active'",
                 (hashlib.sha256(token.encode()).hexdigest(),),
@@ -557,14 +558,14 @@ class Memory:
         scope_id = require_scope(scope_id)
         with self.connect() as database:
             return [self._client_dict(row) for row in database.execute(
-                "SELECT id, label, role, scope_id, user_id, permitted_audiences, purpose, created_at, revoked_at FROM clients WHERE scope_id = ? ORDER BY created_at",
+                "SELECT id, label, role, scope_id, user_id, permitted_audiences, purpose, session_access, created_at, revoked_at FROM clients WHERE scope_id = ? ORDER BY created_at",
                 (scope_id,),
             )]
 
     def client(self, client_id):
         with self.connect() as database:
             row = database.execute(
-                "SELECT id, label, role, scope_id, user_id, permitted_audiences, purpose, created_at, revoked_at FROM clients WHERE id = ?",
+                "SELECT id, label, role, scope_id, user_id, permitted_audiences, purpose, session_access, created_at, revoked_at FROM clients WHERE id = ?",
                 (client_id,),
             ).fetchone()
         return self._client_dict(row) if row else None
@@ -573,7 +574,16 @@ class Memory:
     def _client_dict(row):
         client = dict(row)
         client["permitted_audiences"] = json.loads(client["permitted_audiences"])
+        client["session_access"] = client["role"] == "owner" or bool(client["session_access"])
         return client
+
+    def set_session_access(self, client_id, approved, scope_id=DEFAULT_SCOPE):
+        """Let an active agent of this audience read session text and problem records, or stop it. False if there is none."""
+        with self.connect() as database:
+            return database.execute(
+                "UPDATE clients SET session_access = ? WHERE id = ? AND scope_id = ? AND role = 'agent' AND revoked_at IS NULL",
+                (int(bool(approved)), client_id, require_scope(scope_id)),
+            ).rowcount > 0
 
     def revoke_client(self, client_id, scope_id=None):
         with self.connect() as database:
