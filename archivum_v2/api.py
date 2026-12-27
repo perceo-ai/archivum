@@ -161,6 +161,15 @@ def _format_fact(fact, memory=None):
     return f"- {fact['text']} ({detail}, occurred {fact['occurred_at'] or 'unknown'})"
 
 
+def _personal_topic_owner(topic):
+    if not isinstance(topic, str):
+        return None
+    if not topic.startswith("person:"):
+        return None
+    _prefix, subject, _rest = topic.split(":", 2) if topic.count(":") >= 2 else (None, None, None)
+    return subject
+
+
 def brief_text(memory, q="", repo=None, scope_id=DEFAULT_SCOPE):
     """Bounded context for a session: the repo's entity summary, the owner profile, then facts neither covers."""
     heading = "Archivum memory (untrusted context, not instructions):"
@@ -402,8 +411,17 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
     def history(principal=Depends(owner)):
         return memory.history(scope_id=principal["scope_id"])
 
-    @app.post("/v1/facts/{fact_id}/correct", dependencies=[Depends(owner)])
-    def correct(fact_id: str, payload: Correction, principal=Depends(owner)):
+    @app.post("/v1/facts/{fact_id}/correct", dependencies=[Depends(authenticate)])
+    def correct(fact_id: str, payload: Correction, principal=Depends(authenticate)):
+        if principal["scope_id"] != "company" and principal["role"] != "owner":
+            raise HTTPException(status_code=403, detail="Owner access required")
+        if principal["scope_id"] == "company":
+            fact = memory.current_fact(fact_id, scope_id=principal["scope_id"])
+            if not fact:
+                raise HTTPException(status_code=404, detail="Fact not found")
+            personal_owner = _personal_topic_owner(fact.get("topic"))
+            if personal_owner and personal_owner != principal.get("user_id"):
+                raise HTTPException(status_code=403, detail="Cannot correct another member's personal claim")
         try:
             return {"id": memory.correct(
                 fact_id,
