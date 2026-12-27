@@ -558,6 +558,9 @@ passes when the agent stops. Anything else is dropped for good, never sent later
    uv run python -m archivum_v2.install install claude --company
    ```
 
+   This never saves the company token. On a machine without private memory, the hooks handle only
+   sessions started with the settings of step 7 and leave all others alone.
+
 7. Only in the environment that launches a company session, set these. `COMPANY_TOKEN` is that
    member's token from step 5, and `ARCHIVUM_REPO_ID` the repository they are working in. The
    project comes from the mapping. Other sessions keep their private settings.
