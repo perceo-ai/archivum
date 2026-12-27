@@ -20,9 +20,10 @@ from archivum_v2.api import brief_text, create_app, process_pending
 from archivum_v2.hooks import Spool
 from archivum_v2.mcp_server import create_mcp
 from archivum_v2.memory import Memory
-from archivum_v2.session_chunks import tool_errors
+from archivum_v2.session_chunks import git_branch, tool_errors
 from archivum_v2.transcripts import Transcripts
 
+from test_error_redaction import SHAPES
 from test_oauth import PUBLIC, approve, call, payload, register, start_authorization
 
 ROOT = Path(__file__).parents[1]
@@ -308,6 +309,61 @@ def test_a_private_key_split_across_messages_never_reaches_chunks(rig):
     assert "MII" not in stored and "after key" in stored
 
 
+def test_a_broken_character_in_a_tool_error_never_stops_capture(rig):
+    rig.hook("start")
+    say(rig.transcript, "user", "first turn")
+    tool_result(rig.transcript, "bad \ud83d cut")  # half of an emoji, as JSON allows
+    rig.hook("stop")
+    say(rig.transcript, "user", "second turn")
+    rig.hook("stop")
+    assert rig.chunks() == [("user", "first turn"), ("error", "bad \ufffd cut"), ("user", "second turn")]
+    assert Spool(rig.spool).pending(rig.url) == []
+
+
+def test_a_branch_name_that_is_not_text_never_stops_capture(tmp_path):
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    (fake / "git").write_text("#!/bin/sh\nprintf 'fix/\\377x\\n'\n")
+    (fake / "git").chmod(0o755)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("PATH", f"{fake}:{os.environ['PATH']}")
+        assert git_branch(str(tmp_path)) == "fix/\ufffdx"
+
+
+def test_the_hook_never_queues_a_secret_from_a_tool_error(rig):
+    rig.hook("start")
+    say(rig.transcript, "user", "go")
+    for text in SHAPES.values():
+        tool_result(rig.transcript, f"Exit code 2\n{text}\ngrep: missing: No such file")
+    rig.hook("stop", url="http://127.0.0.1:1")  # offline, so this is what the machine itself kept
+    chunks = Spool(rig.spool).pending("http://127.0.0.1:1")[0]["chunks"]
+    assert len(chunks) == len(SHAPES)  # the message and every error but the one with a key
+    assert "SECRETaa1" not in json.dumps(chunks)
+
+
+def test_a_key_cut_across_captures_is_dropped(rig):
+    rig.hook("start")
+    for text in ("-----BEGIN RSA PRIVATE KEY-----\nKEYPART1", "KEYPART2\n-----END RSA PRIVATE KEY-----", "zebra"):
+        say(rig.transcript, "user", "go")
+        tool_result(rig.transcript, text)
+        rig.hook("stop")
+    assert "KEYPART" not in str(rig.chunks()) and ("error", "zebra") in rig.chunks()
+
+
+def test_a_replaced_transcript_file_adds_no_duplicates(rig):
+    rig.hook("start")
+    say(rig.transcript, "user", "zebra question")
+    tool_result(rig.transcript, "zebra failed")
+    rig.hook("stop")
+    copy = rig.root / "copy"
+    copy.write_bytes(rig.transcript.read_bytes())
+    copy.replace(rig.transcript)
+    rig.hook("start")
+    say(rig.transcript, "user", "later")
+    rig.hook("stop")
+    assert rig.chunks() == [("user", "zebra question"), ("error", "zebra failed"), ("user", "later")]
+
+
 def test_errors_per_capture_are_bounded(rig):
     rig.hook("start")
     say(rig.transcript, "user", "go")
@@ -409,8 +465,10 @@ def test_mcp_search_ranks_the_named_repository_first(tmp_path):
 def test_stdio_tools_appear_only_with_the_setting_and_use_the_same_checks(tmp_path):
     memory, on = seeded(tmp_path)
     add(on, "p1", "owner", "zebra private", 1, scope="private:owner")
-    private = memory.issue_client("o", "agent")["token"]
-    company = memory.issue_client("b", "agent", scope_id="company", user_id="bob")["token"]
+    private, company = memory.issue_client("o", "agent"), memory.issue_client("b", "agent", scope_id="company", user_id="bob")
+    memory.set_session_access(private["id"], True)
+    memory.set_session_access(company["id"], True, scope_id="company")
+    private, company = private["token"], company["token"]
     app = create_app(memory, lambda text, candidates: [], worker=False, transcripts=on)
     with TestClient(app) as client:
         async def exercise():
@@ -433,21 +491,57 @@ def test_stdio_tools_appear_only_with_the_setting_and_use_the_same_checks(tmp_pa
         asyncio.run(exercise())
 
 
-def test_remote_agents_need_an_approval_that_mentioned_sessions(tmp_path):
+def test_an_agent_sees_session_text_nowhere_until_the_owner_approves_it(tmp_path):
+    memory, on = seeded(tmp_path)
+    add(on, "p1", "owner", "zebra private", 1, scope="private:owner", repo_id="github.com/hexera/queue")
+    owner, agent = memory.issue_client("owner", "owner")["token"], memory.issue_client("agent", "agent")
+    app = create_app(memory, lambda text, candidates: [], worker=False, public_url=PUBLIC, transcripts=on)
+    with TestClient(app, base_url=PUBLIC) as client:
+        remote = approve(client, owner, register(client))["access_token"]
+        remote_id, = [item["id"] for item in memory.clients() if item["label"].startswith("oauth:")]
+        stdio = create_mcp(PUBLIC, agent["token"], client, session_search=True)
+        hit = on.search("zebra")[0]["id"]
+
+        def seen():
+            """What each way in gives this agent and the hosted one, as text."""
+            texts = [client.get(path, headers={"Authorization": f"Bearer {agent['token']}"}).text
+                     for path in ("/v1/brief?repo=queue", "/v1/search?q=zebra", f"/v1/sessions/{hit}")]
+            for name, arguments in (("brief", {"repo": "queue"}), ("search", {"query": "zebra"}), ("get_session", {"id": hit})):
+                try:
+                    texts.append(asyncio.run(stdio.call_tool(name, arguments))[0].text)
+                except Exception as error:
+                    texts.append(str(error))
+                texts.append(call(client, remote, name, arguments).text)
+            return ["zebra private" in text for text in texts]
+
+        assert seen() == [False] * 9
+        for approved in (True, False):
+            for target in (agent["id"], remote_id):
+                memory.set_session_access(target, approved)
+            assert seen() == [approved] * 9
+
+
+def test_a_hosted_agent_gets_sessions_only_if_the_owner_ticks_the_box(tmp_path):
     memory, on = seeded(tmp_path)
     add(on, "p1", "owner", "zebra private", 1, scope="private:owner")
     owner = memory.issue_client("owner", "owner")["token"]
     build = lambda transcripts: TestClient(create_app(memory, lambda text, candidates: [], worker=False, public_url=PUBLIC, transcripts=transcripts), base_url=PUBLIC)
+
+    def page(client, client_id):
+        return client.get("/oauth/consent", params={"request": start_authorization(client, client_id)[0]}).text
+
     with build(None) as client:
-        earlier = approve(client, owner, register(client))["access_token"]
-        assert payload(call(client, earlier, "recall", {"query": "x"}))["facts"] == []
+        client_id = register(client)
+        assert "session" not in page(client, client_id)
+        earlier = approve(client, owner, client_id, sessions="yes")["access_token"]  # a box that was not on the page
         assert "Unknown tool" in call(client, earlier, "search", {"query": "zebra"}).text
     with build(on) as client:
         client_id = register(client)
-        refused = call(client, earlier, "search", {"query": "zebra"}).text
-        assert "zebra private" not in refused and "not approved" in refused
-        fresh = approve(client, owner, client_id)["access_token"]
+        shown = page(client, client_id)
+        assert 'type="checkbox" name="sessions"' in shown and "checked" not in shown
+        for token in (earlier, approve(client, owner, client_id)["access_token"]):
+            refused = call(client, token, "search", {"query": "zebra"}).text
+            assert "zebra private" not in refused and "not approved" in refused
+        fresh = approve(client, owner, client_id, sessions="yes")["access_token"]
         hit, = payload(call(client, fresh, "search", {"query": "zebra", "repo": "queue"}))["hits"]
         assert payload(call(client, fresh, "get_session", {"id": hit["id"]}))["chunks"][0]["text"] == "zebra private"
-        assert "session" in client.get("/oauth/consent", params={"request": start_authorization(client, client_id)[0]}).text
-

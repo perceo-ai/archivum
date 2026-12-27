@@ -41,11 +41,11 @@ def start_authorization(client, client_id):
     return parse_qs(consent.query)["request"][0], verifier
 
 
-def approve(client, owner, client_id):
+def approve(client, owner, client_id, **fields):
     request_id, verifier = start_authorization(client, client_id)
     page = client.get("/oauth/consent", params={"request": request_id})
     assert page.status_code == 200 and "Instinct" in page.text and "agent.example" in page.text
-    response = client.post("/oauth/consent", data={"request": request_id, "owner_token": owner, "decision": "approve"}, follow_redirects=False)
+    response = client.post("/oauth/consent", data={"request": request_id, "owner_token": owner, "decision": "approve", **fields}, follow_redirects=False)
     assert response.status_code == 302
     query = parse_qs(urlparse(response.headers["location"]).query)
     assert query["state"] == ["xyz"]

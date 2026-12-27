@@ -7,7 +7,7 @@ import re
 import subprocess
 from datetime import datetime, timezone
 
-from .redaction import redact_fragment
+from .error_redaction import key_left_open, redact_error
 
 ERROR_BYTES = 2048
 MAX_ERRORS = 100  # per capture
@@ -34,7 +34,7 @@ def repo_identity(remote):
 def git_branch(cwd):
     """The checked-out branch, or None."""
     try:
-        result = subprocess.run(["git", "-C", cwd, "branch", "--show-current"], capture_output=True, text=True, timeout=0.5)
+        result = subprocess.run(["git", "-C", cwd, "branch", "--show-current"], capture_output=True, text=True, errors="replace", timeout=0.5)
     except (OSError, subprocess.SubprocessError):
         return None
     return result.stdout.strip() or None if result.returncode == 0 else None
@@ -136,7 +136,9 @@ class Collector:
             source = record.get("message") if record["type"] in ("user", "assistant") else record["payload"]
             self.chunks.append({"role": source["role"], "at": when, "text": re.sub(r"^(?:\[[^\]\n]*\] )?(?:user|assistant): ", "", text)})
         for error in tool_errors(record):
-            safe, self.error_key_open = redact_fragment(error, self.error_key_open or key_open)
+            inside_key = self.error_key_open or key_open
+            self.error_key_open = key_left_open(error, inside_key)
+            safe = "" if inside_key else redact_error(error)
             if safe.strip() and self.errors < MAX_ERRORS:
                 self.errors += 1
                 self.chunks.append({"role": "error", "at": when, "text": cap_error(safe)})

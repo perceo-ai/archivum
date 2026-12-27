@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field
 from .entities import Summarizer
 from .extraction import Extractor, parse_extra_body
 from .memory import DEFAULT_SCOPE, Memory, SourceConflict, canonical_repo
-from .oauth import SESSION_PURPOSE, consent_page, create_remote_mcp
+from .oauth import consent_page, create_remote_mcp
 from .search import Embedder
 from .transcripts import Transcripts, parse_audiences
 
@@ -285,7 +285,7 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
     transcripts = transcripts or Transcripts(memory)
     memory.company_provider_approved = bool(company_provider_approved)
 
-    def make_brief(q="", repo="", scope_id=DEFAULT_SCOPE, sessions=True):
+    def make_brief(q="", repo="", scope_id=DEFAULT_SCOPE, sessions=False):
         return brief_text(memory, q, repo or None, scope_id=scope_id, recent=transcripts.recent_text(repo, scope_id) if sessions else "")
 
     remote, provider = create_remote_mcp(memory, public_url, make_brief, transcripts) if public_url else (None, None)
@@ -585,7 +585,7 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
 
     @app.get("/v1/brief", dependencies=[Depends(authenticate)])
     def brief(q: str = "", repo: str = "", principal=Depends(authenticate)):
-        return {"text": make_brief(q, repo, principal["scope_id"])}
+        return {"text": make_brief(q, repo, principal["scope_id"], principal["session_access"])}
 
     if remote:
         no_frame = {"Cache-Control": "no-store", "X-Frame-Options": "DENY"}
@@ -617,7 +617,7 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
                 client.client_name or client.client_id,
                 scope_id=principal["scope_id"] if decision == "approve" else DEFAULT_SCOPE,
                 user_id=principal.get("user_id") if decision == "approve" else None,
-                purpose=SESSION_PURPOSE if transcripts.audiences else None,
+                session_access=bool(transcripts.audiences) and form.get("sessions") == "yes",
             )
             if not target:
                 raise HTTPException(status_code=404, detail="Authorization request not found or expired")

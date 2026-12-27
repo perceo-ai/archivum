@@ -46,6 +46,12 @@ PATTERNS = [(re.compile(pattern), replacement) for pattern, replacement in (
 )]
 
 
+def key_left_open(text, was_open=False):
+    """Whether a private key begun in or before this text has not ended by its end."""
+    marks = re.findall(r"-----(BEGIN|END) [A-Z ]{0,40}PRIVATE KEY", text)
+    return marks[-1] == "BEGIN" if marks else was_open
+
+
 def redact_error(text):
     """The start of a tool error without anything that looks like a secret, or "" when it may hold part of a key."""
     text = re.sub("[\ud800-\udfff]", "\ufffd", text)
