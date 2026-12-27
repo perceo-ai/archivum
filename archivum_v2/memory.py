@@ -91,6 +91,22 @@ def canonical_repo(value):
     return canonical
 
 
+def _first_person_text(text):
+    return bool(re.search(r"\b(i|i'm|i’ve|i've|me|my|mine)\b", text.lower(), flags=re.UNICODE))
+
+
+def author_scoped_topic(topic, content, author_id):
+    topic = normalize_topic(redact(topic)) if isinstance(topic, str) else None
+    if not topic or author_id == DEFAULT_USER:
+        return topic
+    if topic.startswith("owner:"):
+        return normalize_topic(f"person:{author_id}:{topic.removeprefix('owner:')}")
+    match = re.match(r"person:([^:]+):(.+)", topic)
+    if match and match.group(1) != author_id and _first_person_text(content):
+        return normalize_topic(f"person:{author_id}:{match.group(2)}")
+    return topic
+
+
 class Memory:
     def __init__(self, path):
         self.path = Path(path)
@@ -596,10 +612,12 @@ class Memory:
                 return
             for fact in facts:
                 content = redact(fact["text"].strip())
+                topic = author_scoped_topic(fact.get("topic"), content, source["author_id"])
+                topic = self._redirect(database, topic, source_scope)
                 existing = database.execute(
-                    "SELECT id, occurred_at, topic FROM facts f WHERE f.scope_id = ? AND f.project_id IS ? AND f.text = ? COLLATE NOCASE "
+                    "SELECT id, occurred_at, topic FROM facts f WHERE f.scope_id = ? AND f.project_id IS ? AND f.topic IS ? AND f.text = ? COLLATE NOCASE "
                     "AND NOT EXISTS (SELECT 1 FROM facts child WHERE child.scope_id = f.scope_id AND child.supersedes = f.id)",
-                    (source_scope, source["project_id"], content),
+                    (source_scope, source["project_id"], topic, content),
                 ).fetchone()
                 new_time = event_time(fact.get("occurred_at"))
                 if existing:
@@ -614,10 +632,6 @@ class Memory:
                     (source_scope, source["project_id"], predecessor_id),
                 ).fetchone() if predecessor_id else None
                 old_time = event_time(predecessor["occurred_at"]) if predecessor else None
-                topic = normalize_topic(redact(fact["topic"])) if isinstance(fact.get("topic"), str) else None
-                if topic and topic.startswith("owner:") and source["author_id"] != DEFAULT_USER:
-                    topic = normalize_topic(f"person:{source['author_id']}:{topic.removeprefix('owner:')}")
-                topic = self._redirect(database, topic, source_scope)
                 # Stored keys may predate normalization, so compare normalized forms.
                 if not predecessor or not topic or topic != normalize_topic(predecessor["topic"]) or not new_time or not old_time or new_time <= old_time:
                     predecessor_id = None

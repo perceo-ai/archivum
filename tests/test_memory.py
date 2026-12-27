@@ -130,6 +130,33 @@ def test_owner_topics_are_normalized_to_the_authenticated_author(memory):
     assert {fact["topic"] for fact in results} == {"person:alice:editor", "person:bob:editor"}
 
 
+def test_identical_personal_claims_do_not_dedup_across_authors(memory):
+    memory.upsert_user("alice", "Alice", workspace_role="member")
+    memory.upsert_user("bob", "Bob", workspace_role="member")
+    alice = memory.capture("manual", "alice-same", "Alice editor", scope_id="company", author_id="alice")
+    bob = memory.capture("manual", "bob-same", "Bob editor", scope_id="company", author_id="bob")
+
+    memory.apply(alice, [{"text": "I prefer vim", "topic": "owner:editor"}], scope_id="company")
+    memory.apply(bob, [{"text": "I prefer vim", "topic": "owner:editor"}], scope_id="company")
+
+    results = memory.recall("vim", scope_id="company")
+    assert len(results) == 2
+    assert {fact["author_id"] for fact in results} == {"alice", "bob"}
+    assert {fact["topic"] for fact in results} == {"person:alice:editor", "person:bob:editor"}
+
+
+def test_person_topic_from_another_author_is_rewritten_to_source_author(memory):
+    memory.upsert_user("alice", "Alice", workspace_role="member")
+    memory.upsert_user("bob", "Bob", workspace_role="member")
+    bob = memory.capture("manual", "bob-forged", "Bob editor", scope_id="company", author_id="bob")
+
+    memory.apply(bob, [{"text": "I prefer emacs", "topic": "person:alice:editor"}], scope_id="company")
+
+    fact = memory.recall("emacs", scope_id="company")[0]
+    assert fact["author_id"] == "bob"
+    assert fact["topic"] == "person:bob:editor"
+
+
 def test_disabled_users_cannot_authenticate_clients(memory):
     memory.upsert_user("bob", "Bob", workspace_role="member")
     client = memory.issue_client("bob laptop", "agent", scope_id="private:bob", user_id="bob")
