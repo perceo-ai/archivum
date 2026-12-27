@@ -321,6 +321,25 @@ or replace them. A problem stays open until someone resolves it or records a fix
 it with `confirmed`. Records with similar wording in the same audience are linked, so
 a problem lists fixes from other projects as advice. The brief for a repository shows
 up to three open problems, each with one similar fix.
+### Vault pages (off by default)
+
+`ARCHIVUM_VAULT_AUDIENCES` turns vault pages on for `private`, `company` or both
+(`private,company`). Unset, nobody has them, and naming one never turns on the other.
+The server then also holds markdown pages from a Git repository edited in Obsidian. `scripts/sync_vault.py` sends the pages committed at
+HEAD: edits replace every old section, renames move, and deleted pages leave the
+index. Pages are redacted and indexed by heading, and never sent to a model.
+
+- **Who can read a page** depends only on the sync credential and its namespace,
+  which belongs to one audience permanently. Nothing written in a page changes it.
+- `GET /v1/pages?q=...&project=...` returns matching sections with the page's path,
+  project, links, Git revision and Git's author name (a label, not verified). The MCP
+  `recall` tools add up to five as `pages`, unless `since`, `until` or `entity` is given.
+- `scripts/export_vault.py` writes company summaries (lists of current company facts by
+  project) and open problems into the vault's `_generated/` folder for you to review
+  and commit. That folder is never imported.
+
+`vault-template/` is a ready-made vault, and
+[docs/v2/vault-setup.md](docs/v2/vault-setup.md) has the setup steps.
 
 Records need the same approval as sessions (the `sessions` permission). An agent without
 it cannot read, write or correct them, and they are left out of its recall, briefs,

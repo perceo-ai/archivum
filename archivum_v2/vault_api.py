@@ -2,7 +2,7 @@
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
-from . import vault
+from . import vault, vault_export
 
 
 class PageUpsert(BaseModel):
@@ -60,5 +60,11 @@ def vault_routes(memory, identify, reader, audiences):
     @router.get("/v1/pages")
     def pages(q: str = "", limit: int = 10, project: str = "", principal=Depends(page_reader)):
         return vault.search(memory, q, principal["scope_id"], limit=limit, project=project or None)
+
+    @router.get("/v1/vault/export")
+    def export(principal=Depends(page_reader)):
+        if principal["scope_id"] != vault_export.SCOPE:
+            raise HTTPException(status_code=403, detail="Only company memory can be exported")
+        return {"files": vault_export.export(memory)}
 
     return router
