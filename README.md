@@ -157,11 +157,15 @@ A machine takes part only when its agent environment sets
 `ARCHIVUM_SESSION_SEARCH=1`: the hooks then send chunks along with the repository
 and branch, and the stdio MCP server offers `search` and `get_session`. A session
 counts from its first start hook with the setting on. Text from before that, from
-a paused turn (`ARCHIVUM_OFF=1`) or copied from another session is left out. With
-the setting on, any agent token can search its audience's excerpts, not only
-facts. A hosted OAuth agent gets the two tools only if it was approved while the
-server setting was on, because only then does the approval page mention sessions.
-When the brief is asked for with a repository, it gains a "Recently here" section:
+a paused turn (`ARCHIVUM_OFF=1`) or copied from another session is left out. If a
+pause ends without a new session start, later text is not searchable until the next
+start hook, such as a resume; ordinary memory capture is not affected. If a transcript
+file is replaced by a rewritten copy, only messages that are not stored yet are added.
+
+An agent's token needs the owner's approval to read any of this (below). The local
+MCP server and the start hook use such a token, so approve the ones that should see
+sessions. For a hosted OAuth agent, the approval page has a box for it, unticked.
+When asked for with a repository, an approved token's brief gains a "Recently here" section:
 each author's latest searchable session there, with its branch, date and opening
 request.
 
@@ -176,7 +180,30 @@ from another audience gives the same `404` as a missing one. Results are marked
 messages and failed tool calls, each error cut to 2 KB. Successful tool output
 and attachments are never stored, error text is never sent to the extraction
 model, and sessions captured before the setting was on are not added later.
-Deleting a source deletes its chunks. Redaction is not comprehensive here either.
+Redaction is not comprehensive here either. Tool errors go through stricter rules than
+messages: values after secret-looking names, flags, headers, URL queries and long random
+strings are cut, at the price of losing parts of some errors, and an error that may hold
+part of a private key is dropped.
+
+Reading needs the owner's approval for each token, and every agent starts without it.
+Approve or withdraw it under Agents in the owner console, or with
+`POST /v1/clients/{id}/permissions` and `{"permission": "sessions", "granted": true}`.
+`GET /v1/clients` lists each token's `permissions`. The owner's own token always has
+all of them. Agents without it can still capture sessions.
+
+**Retention and deletion.** Session text has no expiry: it stays until you delete it.
+Turning search off only hides it. Deleting a source deletes its chunks, and
+
+```sh
+ARCHIVUM_DB=/path/to/brain.sqlite uv run python -m archivum_v2.delete_session_text --yes
+```
+
+deletes all of them for every audience, with their indexes, and keeps sources and facts;
+the messages also remain in the sources until those are deleted. Turn the hooks'
+setting off first, or machines may send what they still have queued. Deleted
+text is overwritten in the database file, not just unlinked, but backups, snapshots and
+copies made earlier still hold it: delete or expire those separately.
+
 
 ### Problems and fixes
 
@@ -188,6 +215,10 @@ or replace them. A problem stays open until someone resolves it or records a fix
 it with `confirmed`. Records with similar wording in the same audience are linked, so
 a problem lists fixes from other projects as advice. The brief for a repository shows
 up to three open problems, each with one similar fix.
+
+Records need the same approval as sessions (the `sessions` permission). An agent without
+it cannot read, write or correct them, and they are left out of its recall, briefs and
+entity pages. Entity summaries never include them.
 
 ### Importing existing assistant memories
 

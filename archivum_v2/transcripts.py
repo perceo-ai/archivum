@@ -8,9 +8,11 @@ audience's word statistics never affect another's ranking.
 import hashlib
 import json
 import re
+import sqlite3
 from datetime import timedelta
 
 from .entities import normalize_name
+from .error_redaction import redact_error
 from .memory import DEFAULT_SCOPE, event_time, match_expression, require_scope, timestamp
 from .redaction import redact
 from .session_chunks import ERROR_BYTES, cap_error, repo_identity
@@ -23,7 +25,7 @@ CHUNK_CHARS = 2000
 MAX_HITS = 50
 MAX_WINDOW = 20  # chunks on each side of a hit
 WINDOW_CHARS = 20000
-CURRENT_PROJECT_WEIGHT = 1.5
+CURRENT_PROJECT_WEIGHT = 1.15  # enough to win between similar matches, not over a clearly stronger one
 EXCERPT_TOKENS = 40
 RECENT_AUTHORS = 4
 LABEL_CHARS = 120
@@ -64,6 +66,9 @@ def ensure_index(database, scope_id):
         return
     scope = "'" + scope_id.replace("'", "''") + "'"
     database.execute(f"CREATE VIRTUAL TABLE {name} USING fts5(text, content='source_chunks', content_rowid='id', tokenize='porter unicode61')")
+    if sqlite3.sqlite_version_info >= (3, 42):
+        # Otherwise the words of a deleted message stay in the index until it happens to be rewritten.
+        database.execute(f"INSERT INTO {name}({name}, rank) VALUES ('secure-delete', 1)")
     database.execute(f"CREATE TRIGGER {name}_add AFTER INSERT ON source_chunks WHEN new.scope_id = {scope} "
                      f"BEGIN INSERT INTO {name}(rowid, text) VALUES (new.id, new.text); END")
     database.execute(f"CREATE TRIGGER {name}_remove AFTER DELETE ON source_chunks WHEN old.scope_id = {scope} "
@@ -131,9 +136,17 @@ class Transcripts:
                 when = None
             if not when or when < since or chunk["role"] not in ("user", "assistant", "error"):
                 continue
-            text = redact(chunk["text"])  # before cutting, so no secret survives as two halves
-            pieces = [cap_error(text)] if chunk["role"] == "error" else split_text(text)
+            # Before cutting, so no secret survives as two halves.
+            pieces = [cap_error(redact_error(chunk["text"]))] if chunk["role"] == "error" else split_text(redact(chunk["text"]))
             rows.extend((chunk["role"], piece, when) for piece in pieces if piece.strip())
+        if rows and source["session_id"]:
+            # A rewritten transcript is captured again from its start; keep only what is new.
+            times = [when for _, _, when in rows]
+            stored = {tuple(row) for row in database.execute(
+                "SELECT k.role, k.text, k.occurred_at FROM transcript_sources t CROSS JOIN source_chunks k ON k.source_id = t.source_id "
+                "WHERE t.scope_id = ? AND t.session_id = ? AND t.author_id = ? AND t.agent = ? AND k.occurred_at BETWEEN ? AND ?",
+                (source["scope_id"], source["session_id"], source["author_id"], source["agent"], min(times), max(times)))}
+            rows = [row for row in rows if row not in stored]
         if not rows:
             return
         ensure_index(database, source["scope_id"])
@@ -145,6 +158,26 @@ class Transcripts:
         database.executemany(
             "INSERT INTO source_chunks(scope_id, source_id, seq, role, text, occurred_at) VALUES (?, ?, ?, ?, ?, ?)",
             [(source["scope_id"], source_id, seq, *row) for seq, row in enumerate(rows)])
+
+    # Deletion
+
+    def count(self):
+        with self.memory.connect() as database:
+            return database.execute("SELECT COUNT(*) FROM source_chunks").fetchone()[0]
+
+    def delete_all(self):
+        """Delete every stored message and tool error, of every audience, and how many there were."""
+        with self.memory.connect() as database:
+            database.execute("BEGIN IMMEDIATE")
+            count = database.execute("SELECT COUNT(*) FROM source_chunks").fetchone()[0]
+            # The next capture makes the indexes again.
+            for name, in database.execute("SELECT name FROM sqlite_master WHERE sql LIKE 'CREATE VIRTUAL TABLE chunks\\_fts\\_%' ESCAPE '\\'").fetchall():
+                database.execute(f"DROP TRIGGER {name}_add")
+                database.execute(f"DROP TRIGGER {name}_remove")
+                database.execute(f"DROP TABLE {name}")
+            database.execute("DELETE FROM source_chunks")
+            database.execute("DELETE FROM transcript_sources")
+        return count
 
     # Reads
 

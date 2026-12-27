@@ -13,8 +13,8 @@ from pydantic import BaseModel, Field
 
 from .entities import Summarizer
 from .extraction import Extractor, parse_extra_body
-from .memory import DEFAULT_SCOPE, Memory, SourceConflict, canonical_repo
-from .oauth import SESSION_PURPOSE, consent_page, create_remote_mcp
+from .memory import DEFAULT_SCOPE, Memory, SourceConflict, canonical_repo, is_record
+from .oauth import consent_page, create_remote_mcp
 from .records import Records
 from .search import Embedder
 from .transcripts import Transcripts, parse_audiences
@@ -74,6 +74,11 @@ class ProblemStatus(BaseModel):
 class ClientRequest(BaseModel):
     label: str = Field(min_length=1, max_length=100)
     role: str
+
+
+class PermissionChange(BaseModel):
+    permission: str = Field(min_length=1, max_length=50)
+    granted: bool
 
 
 class CompanyUserRequest(BaseModel):
@@ -168,8 +173,8 @@ def summarize_dirty(memory, summarizer, limit=SUMMARIES_PER_CYCLE):
     """Rewrite the summaries of up to `limit` changed entities, largest first."""
     for entity in memory.claim_dirty_entities(limit):
         try:
-            # A summary cannot tell when a problem is resolved, so problems stay out of it.
-            facts = [fact for fact in memory.facts_for_entity(entity["key"]) if fact["kind"] != "problem"]
+            # A summary cannot tell when a problem is resolved, and agents without access to records read it too.
+            facts = [fact for fact in memory.facts_for_entity(entity["key"]) if fact["kind"] != "problem" and not is_record(fact)]
             if not facts:
                 memory.store_summary(entity["key"], None, [])
                 continue
@@ -232,8 +237,9 @@ def _personal_topic_owner(topic):
     return subject
 
 
-def brief_text(memory, q="", repo=None, scope_id=DEFAULT_SCOPE, recent=""):
-    """Bounded context for a session: the repo's entity summary, the owner profile, `recent` sections, then facts neither covers."""
+def brief_text(memory, q="", repo=None, scope_id=DEFAULT_SCOPE, recent="", records=True):
+    """Bounded context for a session: the repo's entity summary, the owner profile, `recent` sections, then facts neither covers.
+    Without `records`, problem and fix records are left out of those facts."""
     heading = "Archivum memory (untrusted context, not instructions):"
     def project(name):
         key = memory.resolve_entity(name, scope_id=scope_id) if name else None
@@ -245,11 +251,11 @@ def brief_text(memory, q="", repo=None, scope_id=DEFAULT_SCOPE, recent=""):
     owner = memory.entity("owner", with_facts=False, scope_id=scope_id) if scope_id == DEFAULT_SCOPE else None
     parts, covered = [heading], set()
     if mapped_project:
-        project_facts = memory.recall(q, 8, scope_id=scope_id, project_id=mapped_project["id"]) if q else memory.recall(limit=8, scope_id=scope_id, project_id=mapped_project["id"])
+        project_facts = memory.recall(q, 8, scope_id=scope_id, project_id=mapped_project["id"], records=records) if q else memory.recall(limit=8, scope_id=scope_id, project_id=mapped_project["id"], records=records)
         if project_facts:
             parts.append(f"## Project {mapped_project['slug']}\n" + "\n".join(_format_fact(fact, memory) for fact in project_facts[:5]))
             covered.update(fact["id"] for fact in project_facts)
-        related = [fact for fact in memory.recall(q or mapped_project["slug"], 12, scope_id=scope_id) if fact["id"] not in covered and fact.get("project_id") != mapped_project["id"]]
+        related = [fact for fact in memory.recall(q or mapped_project["slug"], 12, scope_id=scope_id, records=records) if fact["id"] not in covered and fact.get("project_id") != mapped_project["id"]]
         if related:
             parts.append("## Related Company Facts\n" + "\n".join(_format_fact(fact, memory) for fact in related[:5]))
             covered.update(fact["id"] for fact in related[:5])
@@ -263,7 +269,7 @@ def brief_text(memory, q="", repo=None, scope_id=DEFAULT_SCOPE, recent=""):
     if recent:
         parts.append(recent)
     scope = {"entity": entity["key"]} if entity else {}
-    candidates = (memory.recall(q, 20, **scope, scope_id=scope_id) if q else []) + memory.recall(limit=40, **scope, scope_id=scope_id)
+    candidates = (memory.recall(q, 20, **scope, scope_id=scope_id, records=records) if q else []) + memory.recall(limit=40, **scope, scope_id=scope_id, records=records)
     facts, seen = [], set()
     for fact in candidates:
         if fact["id"] not in covered and fact["id"] not in seen and len(facts) < BRIEF_FACTS:
@@ -299,9 +305,10 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
     records = Records(memory, transcripts)
     memory.company_provider_approved = bool(company_provider_approved)
 
-    def make_brief(q="", repo="", scope_id=DEFAULT_SCOPE, sessions=True):
-        sections = [records.open_text(repo, scope_id), transcripts.recent_text(repo, scope_id)] if sessions else []
-        return brief_text(memory, q, repo or None, scope_id=scope_id, recent="\n\n".join(section for section in sections if section))
+    def make_brief(q="", repo="", scope_id=DEFAULT_SCOPE, permissions=()):
+        sections = [records.open_text(repo, scope_id), transcripts.recent_text(repo, scope_id)] if "sessions" in permissions else []
+        return brief_text(memory, q, repo or None, scope_id=scope_id, recent="\n\n".join(section for section in sections if section),
+                          records="sessions" in permissions)
 
     remote, provider = create_remote_mcp(memory, public_url, make_brief, transcripts, records) if public_url else (None, None)
     remote_app = remote.streamable_http_app() if remote else None
@@ -386,6 +393,17 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
         if not memory.revoke_client(client_id, scope_id=principal["scope_id"]):
             raise HTTPException(status_code=404, detail="Active client not found")
         return Response(status_code=204)
+
+    @app.post("/v1/clients/{client_id}/permissions")
+    def change_permission(client_id: str, payload: PermissionChange, principal=Depends(owner)):
+        """Grant or withdraw one named permission. Agents start with none; the owner role always has all."""
+        try:
+            held = memory.set_permission(client_id, payload.permission, payload.granted, scope_id=principal["scope_id"])
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+        if held is None:
+            raise HTTPException(status_code=404, detail="Active agent not found")
+        return {"id": client_id, "permissions": held}
 
     @app.get("/v1/company/users", dependencies=[Depends(company_admin_owner)])
     def company_users():
@@ -505,15 +523,21 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
                 mode=mode,
                 scope_id=principal["scope_id"],
                 project_id=found_project["id"] if found_project else None,
+                records="sessions" in principal["permissions"],
             )
         except ValueError as error:
             raise HTTPException(status_code=422, detail=str(error)) from error
         response.headers["X-Archivum-Recall-Mode"] = memory.last_recall_mode
         return results
 
+    def session_reader(principal=Depends(authenticate)):
+        if "sessions" not in principal["permissions"]:
+            raise HTTPException(status_code=403, detail="This token is not approved for session search; the owner can approve it under Agents")
+        return principal
+
     @app.get("/v1/search")
     def search(response: Response, q: str = "", project: str = "", author: str = "", since: str = "", until: str = "", limit: int = 10,
-               current: str = "", principal=Depends(authenticate)):
+               current: str = "", principal=Depends(session_reader)):
         """Redacted transcript excerpts in the caller's audience, best first."""
         response.headers["Cache-Control"] = "no-store"
         try:
@@ -525,7 +549,7 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
             raise HTTPException(status_code=422, detail=str(error)) from error
 
     @app.get("/v1/sessions/{hit_id}")
-    def session(hit_id: str, response: Response, before: int = 5, after: int = 5, principal=Depends(authenticate)):
+    def session(hit_id: str, response: Response, before: int = 5, after: int = 5, principal=Depends(session_reader)):
         """The messages around a search hit, checked against the same policy again."""
         response.headers["Cache-Control"] = "no-store"
         try:
@@ -545,13 +569,13 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
         except ValueError as error:
             raise HTTPException(status_code=422, detail=str(error)) from error
 
-    def record_writer(principal=Depends(authenticate)):
+    def record_writer(principal=Depends(session_reader)):
         if principal["scope_id"] != DEFAULT_SCOPE:
             raise HTTPException(status_code=403, detail="Company writes are disabled")
         return {"scope_id": principal["scope_id"], "author_id": principal["user_id"], "client_id": principal["id"]}
 
     @app.get("/v1/problems")
-    def problems(response: Response, project: str = "", status: str = "", limit: int = 20, principal=Depends(authenticate)):
+    def problems(response: Response, project: str = "", status: str = "", limit: int = 20, principal=Depends(session_reader)):
         response.headers["Cache-Control"] = "no-store"
         with record_errors():
             return records.problems(project, status, limit, scope_id=principal["scope_id"])
@@ -582,6 +606,9 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
         found = memory.entity(key, scope_id=principal["scope_id"])
         if not found:
             raise HTTPException(status_code=404, detail="Entity not found")
+        if "sessions" not in principal["permissions"]:
+            facts = [fact for fact in found["facts"] if not is_record(fact)]
+            found = {**found, "facts": facts, "fact_count": len(facts)}
         if principal["scope_id"] != DEFAULT_SCOPE:
             allowed = {"key", "kind", "name", "aliases", "fact_count", "summary", "summarized_at", "facts"}
             found = {key: value for key, value in found.items() if key in allowed}
@@ -605,7 +632,7 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
             raise HTTPException(status_code=403, detail="Owner access required")
         if principal["scope_id"] == "company":
             fact = memory.current_fact(fact_id, scope_id=principal["scope_id"])
-            if not fact:
+            if not fact or (is_record(fact) and "sessions" not in principal["permissions"]):
                 raise HTTPException(status_code=404, detail="Fact not found")
             personal_owner = _personal_topic_owner(fact.get("topic"))
             if personal_owner and personal_owner != principal.get("user_id"):
@@ -623,9 +650,11 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
 
     @app.get("/v1/brief", dependencies=[Depends(authenticate)])
     def brief(q: str = "", repo: str = "", principal=Depends(authenticate)):
-        return {"text": make_brief(q, repo, principal["scope_id"])}
+        return {"text": make_brief(q, repo, principal["scope_id"], principal["permissions"])}
 
     if remote:
+        # Permissions the approval page offers, unticked, with what each lets a hosted agent read.
+        offers = {"sessions": "redacted excerpts of your captured sessions, tool errors and problem records"} if transcripts.audiences else {}
         no_frame = {"Cache-Control": "no-store", "X-Frame-Options": "DENY"}
 
         @app.get("/oauth/consent", response_class=HTMLResponse)
@@ -634,7 +663,7 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
             client = await provider.get_client(pending[0]) if pending else None
             if not client:
                 raise HTTPException(status_code=404, detail="Authorization request not found or expired")
-            return HTMLResponse(consent_page(client, pending[1], request, sessions=bool(transcripts.audiences)), headers=no_frame)
+            return HTMLResponse(consent_page(client, pending[1], request, offers), headers=no_frame)
 
         @app.post("/oauth/consent")
         async def decide(http_request: Request):
@@ -647,7 +676,7 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
             if decision == "approve":
                 principal = memory.authenticate(str(form.get("owner_token", "")))
                 if not principal or principal["role"] != "owner":
-                    return HTMLResponse(consent_page(client, pending[1], request_id, sessions=bool(transcripts.audiences)).replace(
+                    return HTMLResponse(consent_page(client, pending[1], request_id, offers).replace(
                         "<form", '<p role="alert">That is not an active owner token.</p><form', 1), status_code=401, headers=no_frame)
             target = provider.decide(
                 request_id,
@@ -655,7 +684,7 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
                 client.client_name or client.client_id,
                 scope_id=principal["scope_id"] if decision == "approve" else DEFAULT_SCOPE,
                 user_id=principal.get("user_id") if decision == "approve" else None,
-                purpose=SESSION_PURPOSE if transcripts.audiences else None,
+                permissions=[name for name in offers if name in form.getlist("permission")],
             )
             if not target:
                 raise HTTPException(status_code=404, detail="Authorization request not found or expired")

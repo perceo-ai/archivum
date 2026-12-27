@@ -5,8 +5,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 from archivum_v2 import memory as memory_module
-from archivum_v2 import migrations, session_schema
+from archivum_v2 import delete_session_text, migrations, session_schema
 from archivum_v2.api import create_app, process_pending
+from archivum_v2.error_redaction import redact_error
 from archivum_v2.memory import CURRENT, FACT_SELECT, Memory
 from archivum_v2.transcripts import ERROR_BYTES, WINDOW_CHARS, Transcripts, parse_audiences
 
@@ -297,6 +298,97 @@ def test_storing_the_source_and_its_chunks_is_atomic(memory):
     assert memory.sources() == []
 
 
+def test_a_stronger_match_elsewhere_beats_the_current_project_for_many_kinds_of_query(memory):
+    on = Transcripts(memory, {"private"})
+    filler = "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa".split()
+
+    def add(key, repo, text):
+        save(on, key, [chunk("error", text)], session_id=key, repo_id=f"github.com/me/{repo}")
+
+    for number in range(60):
+        add(f"n{number}", f"r{number % 6}", " ".join(filler[(number + step) % 16] for step in range(12)))
+    cases = [  # query, partial match here, full match elsewhere
+        ("zlocked zdatabase", "zdatabase", "zlocked zdatabase"),
+        ("qsqlite qlocked qdatabase", "qlocked qdatabase", "qsqlite qlocked qdatabase"),
+        ("wsqlite woperational wdatabase wlocked", "wsqlite wdatabase wlocked", "wsqlite woperational wdatabase wlocked"),
+        ("xconn xrefused xopening xredis xsocket xhost", "xconn xrefused xopening xredis xsocket", "xconn xrefused xopening xredis xsocket xhost"),
+        ("ytimeout", "ytimeout", "ytimeout ytimeout ytimeout ytimeout"),
+    ]
+    pad = " ".join(filler[:8])
+    for number, (_, here, there) in enumerate(cases):
+        add(f"h{number}", "here", f"{here} {pad}")
+        add(f"t{number}", "there", f"{there} {pad}")
+    add("same-there", "there", f"vequal {pad}")
+    add("same-here", "here", f"vequal {pad} golf hotel")
+    for query, _, _ in cases:
+        assert on.search(query, current="here")[0]["repo"].endswith("/there"), query
+    assert on.search("vequal")[0]["repo"].endswith("/there")
+    assert on.search("vequal", current="here")[0]["repo"].endswith("/here")  # still first when about as good
+
+
+# Rewritten transcripts and deletion
+
+def test_a_rewritten_transcript_adds_only_what_is_new(memory):
+    on = Transcripts(memory, {"private"})
+    first = [chunk("user", "zebra " + "long words " * 400), chunk("error", "zebra failed", 1), chunk("error", "zebra failed", 1)]
+    save(on, "one", first)
+    save(on, "again", first)
+    save(on, "more", [*first, chunk("user", "zebra failed", 1), chunk("user", "zebra later", 2)])
+    save(on, "other", first, session_id="s2")
+
+    def stored(session):
+        with memory.connect() as database:
+            return [(row[0], row[1][:12]) for row in database.execute(
+                "SELECT k.role, k.text FROM source_chunks k JOIN transcript_sources t ON t.source_id = k.source_id WHERE t.session_id = ? ORDER BY k.id", (session,))]
+
+    once = [("user", "zebra long w")] + [entry for entry in stored("s2") if entry[0] == "user"][1:] + [("error", "zebra failed")] * 2
+    assert stored("s2") == once
+    assert stored("s1") == [*once, ("user", "zebra failed"), ("user", "zebra later")]
+
+
+def test_deleting_a_source_erases_its_text_from_the_file(memory):
+    on = Transcripts(memory, {"private"})
+    for number in range(30):
+        save(on, f"n{number}", [chunk("user", f"ordinary words {number}")])
+    save(on, "gone", [chunk("user", "wombatuser " * 300), chunk("error", "wombaterror")])
+    with memory.connect() as database:
+        source, = database.execute("SELECT id FROM sources WHERE external_id = 'gone'").fetchone()
+    assert b"wombat" in memory.path.read_bytes()
+    memory.delete_source(source)
+    assert b"wombat" not in memory.path.read_bytes()
+
+
+def test_the_owner_can_delete_all_session_text(memory, monkeypatch, capsys):
+    on = Transcripts(memory, {"private", COMPANY})
+    on.consent("alice", agreed_at=at(-1))
+    for number in range(30):
+        source = save(on, f"p{number}", [chunk("user", "zebra question"), chunk("error", f"wombat{number}")])
+    save(on, "c", [chunk("error", "wombat company")], scope_id=COMPANY, author_id="alice")
+    memory.apply(source, [{"text": "Zebra fact"}])
+    monkeypatch.setenv("ARCHIVUM_DB", str(memory.path))
+    with pytest.raises(SystemExit):
+        delete_session_text.main([])  # says what it would do, and changes nothing
+    assert "32" in capsys.readouterr().out and len(on.search("wombat3")) == 1
+    delete_session_text.main(["--yes"])
+    assert "32" in capsys.readouterr().out
+    assert b"wombat" not in memory.path.read_bytes()
+    assert on.search("zebra") == [] and on.search("wombat", scope_id=COMPANY) == []
+    assert [fact["text"] for fact in memory.recall("zebra")] == ["Zebra fact"] and len(memory.sources()) == 30
+    save(on, "new", [chunk("user", "zebra again")])  # and capture goes on working
+    assert len(on.search("zebra")) == 1
+    delete_session_text.main(["--yes"])
+    delete_session_text.main(["--yes"])
+
+
+def test_the_server_applies_the_stricter_rules_to_errors_only(memory):
+    on = Transcripts(memory, {"private"})
+    save(on, "one", [chunk("user", "zebra db_pass: visible"), chunk("error", "zebra db_pass: hidden", 1),
+                     chunk("error", "zebra tail\n-----END RSA PRIVATE KEY-----", 2), chunk("error", "zebra \ud83d broken", 3)])
+    with memory.connect() as database:
+        assert [row[0] for row in database.execute("SELECT text FROM source_chunks ORDER BY id")] == [
+            "zebra db_pass: visible", "zebra db_pass: [REDACTED]", "zebra \ufffd broken"]
+
+
 # Migration
 
 def old_database(path, monkeypatch, version=4):
@@ -410,6 +502,76 @@ def test_a_database_upgraded_in_order_records_version_five_and_is_accepted(tmp_p
     assert ran == [6]
 
 
+def test_the_approval_column_is_added_once_and_defaults_to_no(tmp_path, monkeypatch):
+    path = tmp_path / "brain.sqlite"
+    old_database(path, monkeypatch)
+    with sqlite3.connect(path) as database:
+        assert "permissions" not in [row[1] for row in database.execute("PRAGMA table_info(clients)")]
+        database.execute("INSERT INTO clients(id, label, role, token_hash, created_at) VALUES ('old', 'old', 'agent', 'x', 'now'), ('own', 'own', 'owner', 'y', 'now')")
+    for _ in range(2):
+        memory = Memory(path)
+        with memory.connect() as database:
+            session_schema.migrate(database)
+    assert {client["id"]: client["permissions"] for client in memory.clients()} == {"old": [], "own": ["sessions"]}
+
+
+# Approval per token
+
+def test_only_approved_agents_and_the_owner_may_read_sessions(memory):
+    on = Transcripts(memory, {"private", COMPANY})
+    save(on, "one", [chunk("user", "zebra question")])
+    owner, agent, other = (memory.issue_client(name, role) for name, role in (("owner", "owner"), ("agent", "agent"), ("other", "agent")))
+    company = memory.issue_client("b", "agent", scope_id=COMPANY, user_id="bob")
+    as_ = {name: {"Authorization": f"Bearer {client['token']}"} for name, client in
+           (("owner", owner), ("agent", agent), ("other", other), ("company", company))}
+    with TestClient(create_app(memory, lambda text, candidates: [], worker=False, transcripts=on)) as client:
+        hit = client.get("/v1/search?q=zebra", headers=as_["owner"]).json()[0]["id"]
+
+        def reads(name):
+            return [client.get(path, headers=as_[name]).status_code for path in ("/v1/search?q=zebra", f"/v1/sessions/{hit}")]
+
+        def decide(target, approved, name="owner"):
+            return client.post(f"/v1/clients/{target}/permissions", headers=as_[name], json={"permission": "sessions", "granted": approved})
+
+        def listed():
+            return {item["id"]: item["permissions"] == ["sessions"] for item in client.get("/v1/clients", headers=as_["owner"]).json()}
+
+        assert reads("agent") == [403, 403] and reads("company") == [403, 403] and reads("owner") == [200, 200]
+        assert "not approved" in client.get("/v1/search?q=zebra", headers=as_["agent"]).json()["detail"]
+        assert listed() == {owner["id"]: True, agent["id"]: False, other["id"]: False}
+        assert decide(agent["id"], True, "agent").status_code == 403  # an agent cannot approve itself
+        assert decide(agent["id"], True).json() == {"id": agent["id"], "permissions": ["sessions"]}
+        assert listed()[agent["id"]] is True
+        assert reads("agent") == [200, 200] and reads("other") == [403, 403]
+        assert decide(agent["id"], False).json()["permissions"] == []
+        assert reads("agent") == [403, 403] and listed()[agent["id"]] is False
+        # Unknown, another audience's, the owner's own and revoked tokens cannot be changed.
+        memory.revoke_client(other["id"])
+        assert [decide(target, True).status_code for target in ("missing", company["id"], owner["id"], other["id"])] == [404] * 4
+        assert reads("company") == [403, 403]
+        unknown = client.post(f"/v1/clients/{agent['id']}/permissions", headers=as_["owner"], json={"permission": "everything", "granted": True})
+        assert unknown.status_code == 422
+
+
+def test_permissions_are_granted_and_withdrawn_independently(memory, monkeypatch):
+    monkeypatch.setattr(memory_module, "PERMISSIONS", ("sessions", "pages"))
+    agent, owner = memory.issue_client("a", "agent"), memory.issue_client("o", "owner")
+    held = lambda client: memory.authenticate(client["token"])["permissions"]
+    for name, granted, expected in (("pages", True, ["pages"]), ("sessions", True, ["sessions", "pages"]), ("sessions", True, ["sessions", "pages"]),
+                                    ("pages", False, ["sessions"]), ("pages", False, ["sessions"]), ("sessions", False, [])):
+        assert memory.set_permission(agent["id"], name, granted) == expected == held(agent)
+    assert held(owner) == ["sessions", "pages"]
+    memory.set_permission(agent["id"], "pages", True)
+    monkeypatch.setattr(memory_module, "PERMISSIONS", ("sessions",))
+    assert held(agent) == []  # a name this version does not know grants nothing
+
+
+def test_console_shows_and_changes_permissions(memory):
+    with TestClient(create_app(memory, lambda text, candidates: [], worker=False)) as client:
+        html = client.get("/").text
+    assert "/permissions`" in html and "client.permissions" in html
+
+
 # HTTP
 
 def test_http_search_is_off_by_default(memory):
@@ -424,8 +586,10 @@ def test_http_search_is_off_by_default(memory):
 
 
 def test_http_capture_search_and_window(memory):
-    headers = {"Authorization": f"Bearer {memory.issue_client('owner', 'agent')['token']}"}
-    company = {"Authorization": f"Bearer {memory.issue_client('b', 'agent', scope_id=COMPANY, user_id='bob')['token']}"}
+    agent, member = memory.issue_client("agent", "agent"), memory.issue_client("b", "agent", scope_id=COMPANY, user_id="bob")
+    memory.set_permission(agent["id"], "sessions", True)
+    memory.set_permission(member["id"], "sessions", True, scope_id=COMPANY)
+    headers, company = ({"Authorization": f"Bearer {client['token']}"} for client in (agent, member))
     app = create_app(memory, lambda text, candidates: [], worker=False, transcripts=Transcripts(memory, {"private", COMPANY}))
     with TestClient(app) as client:
         body = {"agent": "claude", "external_id": "1", "text": "user: zebra", "session_id": "s1",
