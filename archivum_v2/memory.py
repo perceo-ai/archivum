@@ -15,6 +15,8 @@ from .entities import entity_key, entity_matches, named_in, normalize_name
 from .migrations import run as run_migrations
 from .redaction import redact
 from .search import VectorIndex, normalized, rrf
+from .session_schema import migrate as migrate_session_search
+from .sign_out import sign_out
 from .topics import normalize_topic
 
 
@@ -28,6 +30,10 @@ FTS_SCHEMA = "CREATE VIRTUAL TABLE facts_fts USING fts5(fact_id UNINDEXED, text,
 SCOPED_FTS_SCHEMA = "CREATE VIRTUAL TABLE facts_fts USING fts5(fact_id UNINDEXED, scope_id UNINDEXED, text, topic, tokenize='porter unicode61')"
 DEFAULT_SCOPE = "private:owner"
 DEFAULT_USER = "owner"
+
+
+def is_record(fact):
+    return fact["kind"] in ("problem", "fix") and fact["agent"] == RECORD_AGENT
 
 
 class SourceConflict(ValueError):
@@ -52,6 +58,11 @@ def event_time(value):
     return parsed.astimezone(timezone.utc)
 
 
+# What the owner can approve per agent token. Every agent starts with none; the owner role has all.
+PERMISSIONS = ("sessions",)
+RECORD_AGENT = "record"  # the source of a problem or fix that was recorded deliberately
+# The same test as `is_record`, as SQL over `facts f`.
+RECORD = f"f.kind IN ('problem', 'fix') AND (SELECT agent FROM sources WHERE id = f.source_id) = '{RECORD_AGENT}'"
 CURRENT = "NOT EXISTS (SELECT 1 FROM facts child WHERE child.scope_id = f.scope_id AND child.supersedes = f.id)"
 FACT_SELECT = (
     "SELECT f.*, s.agent, s.external_id, (SELECT GROUP_CONCAT(source_id) FROM fact_sources WHERE scope_id = f.scope_id AND fact_id = f.id) AS source_ids "
@@ -205,6 +216,7 @@ class Memory:
             (2, self._ensure_metadata_columns),
             (3, self._review_legacy_state),
             (4, self._ensure_company_settings),
+            (5, migrate_session_search),
         ))
         database.execute(
             "INSERT OR IGNORE INTO users(id, handle, display_name, state, workspace_role) VALUES (?, ?, ?, 'active', 'admin')",
@@ -362,6 +374,7 @@ class Memory:
         database = sqlite3.connect(self.path, timeout=30)
         database.row_factory = sqlite3.Row
         database.execute("PRAGMA foreign_keys = ON")
+        database.execute("PRAGMA secure_delete = ON")  # overwrite deleted text instead of leaving it in the file
         try:
             yield database
             database.commit()
@@ -480,7 +493,9 @@ class Memory:
         branch=None,
         session_id=None,
         kind="session",
+        on_insert=None,
     ):
+        """Store a source once. `on_insert(database, source_id)` runs in the same transaction, only when it is new."""
         if not all(isinstance(value, str) and value.strip() for value in (agent, external_id, text)):
             raise ValueError("agent, external_id and text are required")
         scope_id = require_scope(scope_id)
@@ -508,9 +523,12 @@ class Memory:
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (source_id, scope_id, agent, external_id, text, digest, timestamp(), author_id, client_id, project_id, repo_id, branch, session_id, kind),
             )
+            if on_insert:
+                on_insert(database, source_id)
             return source_id
 
-    def issue_client(self, label, role, bootstrap=False, scope_id=DEFAULT_SCOPE, user_id=DEFAULT_USER, permitted_audiences=None, purpose=None):
+    def issue_client(self, label, role, bootstrap=False, scope_id=DEFAULT_SCOPE, user_id=DEFAULT_USER, permitted_audiences=None, purpose=None, replace_owner=False):
+        """`replace_owner` first revokes this user's owner tokens and clears every console login, in the same step."""
         if not isinstance(label, str) or not label.strip() or len(label) > 100 or role not in ("owner", "agent"):
             raise ValueError("valid label and role are required")
         scope_id = require_scope(scope_id)
@@ -528,7 +546,10 @@ class Memory:
             database.execute("BEGIN IMMEDIATE")
             if not database.execute("SELECT 1 FROM users WHERE id = ?", (user_id,)).fetchone():
                 raise ValueError("unknown user")
-            if bootstrap and database.execute("SELECT 1 FROM clients WHERE role = 'owner' AND revoked_at IS NULL").fetchone():
+            if replace_owner:
+                database.execute("UPDATE clients SET revoked_at = ? WHERE role = 'owner' AND user_id = ? AND revoked_at IS NULL", (timestamp(), user_id))
+                sign_out(database, passkeys=True)
+            elif bootstrap and database.execute("SELECT 1 FROM clients WHERE role = 'owner' AND revoked_at IS NULL").fetchone():
                 raise ValueError("an active owner already exists")
             database.execute(
                 "INSERT INTO clients(id, label, role, token_hash, created_at, revoked_at, scope_id, user_id, permitted_audiences, purpose) "
@@ -540,7 +561,7 @@ class Memory:
     def authenticate(self, token):
         with self.connect() as database:
             row = database.execute(
-                "SELECT c.id, c.label, c.role, c.scope_id, c.user_id, c.permitted_audiences, c.purpose "
+                "SELECT c.id, c.label, c.role, c.scope_id, c.user_id, c.permitted_audiences, c.purpose, c.permissions "
                 "FROM clients c JOIN users u ON u.id = c.user_id "
                 "WHERE c.token_hash = ? AND c.revoked_at IS NULL AND u.state = 'active'",
                 (hashlib.sha256(token.encode()).hexdigest(),),
@@ -551,14 +572,14 @@ class Memory:
         scope_id = require_scope(scope_id)
         with self.connect() as database:
             return [self._client_dict(row) for row in database.execute(
-                "SELECT id, label, role, scope_id, user_id, permitted_audiences, purpose, created_at, revoked_at FROM clients WHERE scope_id = ? ORDER BY created_at",
+                "SELECT id, label, role, scope_id, user_id, permitted_audiences, purpose, permissions, created_at, revoked_at FROM clients WHERE scope_id = ? ORDER BY created_at",
                 (scope_id,),
             )]
 
     def client(self, client_id):
         with self.connect() as database:
             row = database.execute(
-                "SELECT id, label, role, scope_id, user_id, permitted_audiences, purpose, created_at, revoked_at FROM clients WHERE id = ?",
+                "SELECT id, label, role, scope_id, user_id, permitted_audiences, purpose, permissions, created_at, revoked_at FROM clients WHERE id = ?",
                 (client_id,),
             ).fetchone()
         return self._client_dict(row) if row else None
@@ -567,16 +588,39 @@ class Memory:
     def _client_dict(row):
         client = dict(row)
         client["permitted_audiences"] = json.loads(client["permitted_audiences"])
+        granted = json.loads(client["permissions"])
+        client["permissions"] = [name for name in PERMISSIONS if client["role"] == "owner" or name in granted]
         return client
 
-    def revoke_client(self, client_id, scope_id=None):
+    def set_permission(self, client_id, permission, granted, scope_id=DEFAULT_SCOPE):
+        """Grant one named permission to an active agent of this audience, or withdraw it.
+        Returns the names it now holds, or None when there is no such agent."""
+        if permission not in PERMISSIONS:
+            raise ValueError("unknown permission")
+        with self.connect() as database:
+            database.execute("BEGIN IMMEDIATE")
+            row = database.execute("SELECT role, permitted_audiences, permissions FROM clients WHERE id = ? AND scope_id = ? AND role = 'agent' AND revoked_at IS NULL",
+                                   (client_id, require_scope(scope_id))).fetchone()
+            if not row:
+                return None
+            held = set(json.loads(row["permissions"])) - {permission} | ({permission} if granted else set())
+            stored = json.dumps(sorted(held))
+            database.execute("UPDATE clients SET permissions = ? WHERE id = ?", (stored, client_id))
+            return self._client_dict({**dict(row), "permissions": stored})["permissions"]
+
+    def revoke_client(self, client_id, scope_id=None, clear_logins=False):
+        """`clear_logins` also signs every browser out of the console and removes its passkeys, in the same step."""
         with self.connect() as database:
             if scope_id is None:
-                return database.execute("UPDATE clients SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL", (timestamp(), client_id)).rowcount > 0
-            return database.execute(
-                "UPDATE clients SET revoked_at = ? WHERE id = ? AND scope_id = ? AND revoked_at IS NULL",
-                (timestamp(), client_id, require_scope(scope_id)),
-            ).rowcount > 0
+                revoked = database.execute("UPDATE clients SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL", (timestamp(), client_id)).rowcount > 0
+            else:
+                revoked = database.execute(
+                    "UPDATE clients SET revoked_at = ? WHERE id = ? AND scope_id = ? AND revoked_at IS NULL",
+                    (timestamp(), client_id, require_scope(scope_id)),
+                ).rowcount > 0
+            if revoked and clear_logins:
+                sign_out(database, passkeys=True)
+            return revoked
 
     def pending(self, due_only=False):
         """Unfinished sources; `due_only` leaves out those still waiting to be retried."""
@@ -663,7 +707,7 @@ class Memory:
                     values.append(topic)
                 values.append(content)
                 existing = database.execute(
-                    f"SELECT id, occurred_at, topic FROM facts f WHERE f.scope_id = ? AND f.project_id IS ? {topic_where} AND f.text = ? COLLATE NOCASE "
+                    f"SELECT id, occurred_at, topic, kind, status FROM facts f WHERE f.scope_id = ? AND f.project_id IS ? {topic_where} AND f.text = ? COLLATE NOCASE "
                     "AND NOT EXISTS (SELECT 1 FROM facts child WHERE child.scope_id = f.scope_id AND child.supersedes = f.id)",
                     values,
                 ).fetchone()
@@ -683,6 +727,11 @@ class Memory:
                 # Stored keys may predate normalization, so compare normalized forms.
                 if not predecessor or not topic or topic != normalize_topic(predecessor["topic"]) or not new_time or not old_time or new_time <= old_time:
                     predecessor_id = None
+                kind, status = fact.get("kind") or "fact", fact.get("status")
+                if predecessor and predecessor["kind"] in ("problem", "fix"):
+                    predecessor_id = None  # extraction never replaces these; people correct or resolve them
+                if existing and existing["kind"] in ("problem", "fix"):
+                    kind, status = existing["kind"], existing["status"]
                 if existing and not predecessor_id:
                     # The same statement restated with a newer date replaces the older copy.
                     predecessor_id = existing["id"]
@@ -702,8 +751,8 @@ class Memory:
                         topic,
                         source["author_id"],
                         source["project_id"],
-                        fact.get("kind") or "fact",
-                        fact.get("status"),
+                        kind,
+                        status,
                     ),
                 )
                 database.execute("INSERT INTO fact_sources(scope_id, fact_id, source_id) VALUES (?, ?, ?)", (source_scope, fact_id, source_id))
@@ -877,31 +926,31 @@ class Memory:
         entity["fact_count"] = fact_count
         return entity
 
-    def _fact_counts(self, database, scope_id=DEFAULT_SCOPE):
+    def _fact_counts(self, database, scope_id=DEFAULT_SCOPE, records=True):
         scope_id = require_scope(scope_id)
-        counts = {}
-        for (topic,) in database.execute(f"SELECT topic FROM facts f WHERE f.scope_id = ? AND topic IS NOT NULL AND {CURRENT}", (scope_id,)):
+        counts, hide = {}, "" if records else f" AND NOT ({RECORD})"
+        for (topic,) in database.execute(f"SELECT topic FROM facts f WHERE f.scope_id = ? AND topic IS NOT NULL AND {CURRENT}{hide}", (scope_id,)):
             key = entity_key(topic)
             if key:
                 counts[key] = counts.get(key, 0) + 1
         return counts
 
-    def entities(self, scope_id=DEFAULT_SCOPE):
-        """Entities that have current facts, largest first."""
+    def entities(self, scope_id=DEFAULT_SCOPE, records=True):
+        """Entities that have current facts, largest first. Without `records`, those are not counted."""
         scope_id = require_scope(scope_id)
         with self.connect() as database:
-            counts = self._fact_counts(database, scope_id)
+            counts = self._fact_counts(database, scope_id, records)
             rows = database.execute("SELECT * FROM entities").fetchall()
         include_summary = scope_id == DEFAULT_SCOPE
         listed = [self._entity_row(row, counts.get(row["key"], 0), include_summary=include_summary) for row in rows if counts.get(row["key"])]
         return sorted(listed, key=lambda entity: (-entity["fact_count"], entity["key"]))
 
-    def resolve_entity(self, name, scope_id=DEFAULT_SCOPE):
+    def resolve_entity(self, name, scope_id=DEFAULT_SCOPE, records=True):
         """The entity key for a key, name, alias or repo name (following merges), or None."""
         scope_id = require_scope(scope_id)
         raw = (name or "").strip().lower()
         with self.connect() as database:
-            counts = self._fact_counts(database, scope_id)
+            counts = self._fact_counts(database, scope_id, records)
             if raw.count(":") == 1 and "/" not in raw:
                 if scope_id != DEFAULT_SCOPE:
                     return raw if counts.get(raw) and database.execute("SELECT 1 FROM entities WHERE key = ?", (raw,)).fetchone() else None
@@ -931,23 +980,24 @@ class Memory:
             rows = database.execute(f"{FACT_SELECT} WHERE f.scope_id = ? AND {CURRENT} AND f.topic IS NOT NULL ORDER BY f.recorded_at DESC", (scope_id,)).fetchall()
         return [self.fact_dict(fact) for fact in rows if entity_key(fact["topic"]) == key]
 
-    def entity(self, key, with_facts=True, scope_id=DEFAULT_SCOPE):
+    def entity(self, key, with_facts=True, scope_id=DEFAULT_SCOPE, records=True):
         """An entity with its current facts, newest first; follows merges. None if unknown.
-        Without facts, `fact_count` is None and nothing but the entity row is read."""
+        Without facts, `fact_count` is None and nothing but the entity row is read.
+        Without `records`, an entity that has only those is unknown."""
         scope_id = require_scope(scope_id)
-        key = self.resolve_entity(key, scope_id=scope_id)
+        key = self.resolve_entity(key, scope_id=scope_id, records=records)
         if not key:
             return None
         with self.connect() as database:
             row = database.execute("SELECT * FROM entities WHERE key = ?", (key,)).fetchone()
-            count = self._fact_counts(database, scope_id).get(key, 0)
+            count = self._fact_counts(database, scope_id, records).get(key, 0)
         if not row:
             return None
         if not with_facts:
             if not count:
                 return None
             return self._entity_row(row, None, include_summary=scope_id == DEFAULT_SCOPE)
-        facts = self.facts_for_entity(key, scope_id=scope_id)
+        facts = [fact for fact in self.facts_for_entity(key, scope_id=scope_id) if records or not is_record(fact)]
         return dict(self._entity_row(row, len(facts), include_summary=scope_id == DEFAULT_SCOPE), facts=facts)
 
     def merge_entity(self, from_key, to_key):
@@ -1046,13 +1096,15 @@ class Memory:
                 f"SELECT id FROM facts f WHERE f.scope_id = ? {project_where} AND ({clause}) AND {CURRENT} ORDER BY f.recorded_at DESC LIMIT ?",
                 (scope_id, *project_values, *values, limit))]
 
-    def recall(self, query="", limit=20, since=None, until=None, entity=None, mode="auto", scope_id=DEFAULT_SCOPE, project_id=None):
+    def recall(self, query="", limit=20, since=None, until=None, entity=None, mode="auto", scope_id=DEFAULT_SCOPE, project_id=None, records=True):
         """Current facts for a query, best first, each with a `score`.
 
         Rankings from BM25, embeddings (when an embedder is attached and answers within a
         second) and entities the query names are fused by RRF. `since`/`until` keep facts whose
         event date falls in the window (undated facts are dropped only when a window is given);
-        `entity` keeps only that entity's facts. Sets `last_recall_mode`.
+        `entity` keeps only that entity's facts; without `records`, problem and fix records are
+        left out, and with them they take at most half the places a query's other facts could
+        fill. Sets `last_recall_mode`.
         """
         if mode not in RECALL_MODES:
             raise ValueError("mode must be auto, keyword or hybrid")
@@ -1064,10 +1116,12 @@ class Memory:
             raise ValueError("since and until must be ISO dates or timestamps") from error
         entity = (entity or "").strip().lower() or None
         if entity:
-            entity = self.resolve_entity(entity, scope_id=scope_id) or entity
+            entity = self.resolve_entity(entity, scope_id=scope_id, records=records) or entity
         filtered = bool(start or end or entity)
 
         def keep(fact):
+            if not records and is_record(fact):
+                return False
             if project_id is not None and fact["project_id"] != project_id:
                 return False
             if entity and not entity_matches(fact["topic"], entity):
@@ -1085,6 +1139,8 @@ class Memory:
             if project_id is not None:
                 where += " AND f.project_id IS ?"
                 values.append(project_id)
+            if not records:
+                where += f" AND NOT ({RECORD})"
             # Without a window (or a bare-name entity) the newest `limit` rows are the answer.
             bounded = not windowed and (not entity or prefix)
             with self.connect() as database:
@@ -1092,7 +1148,21 @@ class Memory:
                 rows = database.execute(sql, [scope_id, *values] + ([limit] if bounded else [])).fetchall()
             recent = [dict(self.fact_dict(row), score=0.0) for row in rows]
             return [fact for fact in recent if keep(fact)][:limit]
-        depth = FILTERED_CANDIDATES if filtered else CANDIDATES
+        wanted = FILTERED_CANDIDATES if filtered else CANDIDATES
+        with self.connect() as database:
+            recorded = {row[0] for row in database.execute(f"SELECT f.id FROM facts f WHERE f.scope_id = ? AND {RECORD} AND {CURRENT}", (scope_id,))}
+        # Records must not use up the facts' places in a ranking, so look that much deeper and count each kind by itself.
+        depth = wanted + len(recorded)
+
+        def first(items, key, facts_kept, records_kept):
+            left, kept = {False: facts_kept, True: records_kept}, []
+            for item in items:
+                kind = key(item) in recorded
+                if left[kind] > 0:
+                    left[kind] -= 1
+                    kept.append(item)
+            return kept
+
         rankings = [self.keyword_ranked(query, depth, scope_id=scope_id, project_id=project_id)]
         provider_allowed = scope_id == DEFAULT_SCOPE or self.company_provider_approved
         if self.embedder and mode != "keyword" and provider_allowed:
@@ -1105,10 +1175,17 @@ class Memory:
             except Exception:
                 pass  # embeddings unavailable: keyword results, reported as such
         rankings.append(self._entity_ranked(query, depth, scope_id=scope_id, project_id=project_id))
+        if recorded:
+            rankings = [first(ranking, lambda fact_id: fact_id, wanted, wanted if records else 0) for ranking in rankings]
         fused = rrf([ranking for ranking in rankings if ranking])
         found = self._facts_by_id([fact_id for fact_id, _ in fused], scope_id=scope_id)
         results = [dict(found[fact_id], score=round(score, 6)) for fact_id, score in fused if fact_id in found]
-        return [fact for fact in results if keep(fact)][:limit]
+        results = [fact for fact in results if keep(fact)]
+        if recorded and len(results) > limit:
+            # Records get half the places, or more only where there are too few facts to fill the rest.
+            facts = sum(fact["id"] not in recorded for fact in results)
+            results = first(results, lambda fact: fact["id"], limit, max((limit + 1) // 2, limit - facts))
+        return results[:limit]
 
     def recall_legacy(self, query="", limit=20, scope_id=DEFAULT_SCOPE):
         """Word-counting recall as before the keyword index; kept for evaluation."""
@@ -1128,7 +1205,9 @@ class Memory:
         return results[:limit]
 
     def candidates(self, text, limit=100, scope_id=DEFAULT_SCOPE):
-        """Current facts most related to a source, so updates can reach older facts."""
+        """Current facts most related to a source, so updates can reach older facts.
+
+        Never records: extraction could repeat one as an ordinary fact, which every agent may read."""
         scope_id = require_scope(scope_id)
         words = {word for word in re.findall(r"\w+", text.lower(), flags=re.UNICODE) if len(word) > 2}
         with self.connect() as database:
@@ -1138,7 +1217,7 @@ class Memory:
                 f"WHERE f.scope_id = ? AND {CURRENT} ORDER BY f.recorded_at DESC",
                 (scope_id,),
             ).fetchall()
-        facts = [self.fact_dict(row) for row in rows]
+        facts = [fact for fact in map(self.fact_dict, rows) if not is_record(fact)]
         def overlap(fact):
             return len(words & set(re.findall(r"\w+", f"{fact['text']} {fact['topic'] or ''}".lower(), flags=re.UNICODE)))
         return sorted(facts, key=overlap, reverse=True)[:limit]
@@ -1151,7 +1230,7 @@ class Memory:
         with self.connect() as database:
             database.execute("BEGIN IMMEDIATE")
             old = database.execute(
-                f"SELECT * FROM facts f WHERE f.scope_id = ? AND id = ? AND {CURRENT}",
+                f"SELECT f.*, s.agent FROM facts f JOIN sources s ON s.id = f.source_id WHERE f.scope_id = ? AND f.id = ? AND {CURRENT}",
                 (scope_id, fact_id),
             ).fetchone()
             if old is None:
@@ -1161,8 +1240,8 @@ class Memory:
             now = timestamp()
             database.execute(
                 "INSERT INTO sources(id, scope_id, agent, external_id, text, digest, recorded_at, status, author_id, client_id) "
-                "VALUES (?, ?, 'owner', ?, ?, ?, ?, 'done', ?, ?)",
-                (source_id, scope_id, source_id, text.strip(), hashlib.sha256(text.encode()).hexdigest(), now, author_id, client_id),
+                "VALUES (?, ?, ?, ?, ?, ?, ?, 'done', ?, ?)",
+                (source_id, scope_id, RECORD_AGENT if is_record(old) else "owner", source_id, text.strip(), hashlib.sha256(text.encode()).hexdigest(), now, author_id, client_id),
             )
             database.execute(
                 "INSERT INTO facts(id, scope_id, text, occurred_at, recorded_at, source_id, supersedes, topic, author_id, project_id, kind, status) "

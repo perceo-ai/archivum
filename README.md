@@ -67,8 +67,9 @@ Set `ARCHIVUM_DB` to choose the database; the default is
 It refuses to create another owner while one is active. Open
 `http://127.0.0.1:8474/`, enter the owner token, and browse current
 facts, source status and history. The console has a page per entity with its summary and dated facts, search with date and entity filters (⌘K jumps anywhere), sources with their extraction status, fact history, and the agents that hold tokens, which you can revoke. Corrections preserve history; deleting a source
-removes facts with no other supporting source. The token stays in the page's memory, not browser
-storage. The service processes pending sources on a 30-second cycle. Long
+removes facts with no other supporting source. Opened this way, the token stays in the page's
+memory, not browser storage; to stay signed in, see
+[Signing in with a passkey](#signing-in-with-a-passkey). The service processes pending sources on a 30-second cycle. Long
 sources are extracted in pieces of up to 50,000 characters, saving progress after each,
 while the stored source stays whole. Failures remain visible and are retried: once
 on the next cycle, then after waits that double up to an hour. An unreachable provider
@@ -96,6 +97,94 @@ lowercased and trimmed, spaces become hyphens, and common aliases (`user:` to
 `owner:`, `server:` to `machine:`, `repo:` to `project:`) are mapped. A vague or
 malformed topic such as `general` or `infrastructure` is stored as null; the fact
 itself is kept.
+
+### Signing in with a passkey
+
+With `ARCHIVUM_PUBLIC_URL` set (see [Remote MCP with OAuth](#remote-mcp-with-oauth-for-instinct-and-other-hosted-agents)),
+the console at that address signs you in with Face ID, Touch ID or another passkey:
+
+1. Once, on any device: open the address, paste the owner token and choose **Add Face ID or Touch ID**.
+   A passkey saved in iCloud Keychain also works on your other Apple devices.
+2. From then on: **Sign in with Face ID or Touch ID**. The browser stays signed in until it has not
+   been used for 30 days, or for 180 days in total.
+3. A device without the passkey: on a signed-in browser open **Devices**, then **Sign in another
+   device**, and scan the code. It works once, for 3 minutes. The new device can then add its own passkey.
+
+**Devices** lists every signed-in browser and passkey. You can sign out one or all others, and removing a
+passkey signs out every browser it opened. A browser let in by a one-time link depends on the same passkey or
+owner token as the browser that made the link, so it is signed out with it. If all passkeys are lost, sign in with
+the owner token.
+
+If the owner token may have leaked, choose **Replace** next to it under **Agents**. You get a new token first; then
+the old one is revoked and, unless you untick it, all passkeys are removed and every browser is signed out, because
+whoever had the token could have added a passkey. Then check the agents list for tokens you do not know. The API does
+the same: `POST /v1/clients/{id}/revoke` on a private owner token clears all logins unless you add `?keep_logins=true`.
+
+Adding or removing a passkey, making a link, issuing a token, letting an agent read sessions, revoking an owner token and deleting a source
+ask for the passkey or owner token again if the last check is over 5 minutes old. Approving an OAuth agent
+always asks, for that one request; being signed in is not enough.
+
+The cookie is `HttpOnly`, `Secure` and `SameSite=Strict`, and only a hash of it is stored. Changes made with it
+must come from the `ARCHIVUM_PUBLIC_URL` origin; `Host` and forwarded headers are not trusted for this. After
+ten wrong owner tokens or links from one address within 5 minutes, further wrong ones get `429`. The right token,
+link or passkey always works, so nobody can lock you out by guessing. The addresses are only right with
+`FORWARDED_ALLOW_IPS` set as in the [Cutover](#backup-and-tests) steps.
+
+Changing the public host name makes existing passkeys unusable: sign in with the owner token and add new ones.
+Passkeys (public keys only), session hashes and link hashes are in the tables `web_passkeys`, `web_sessions` and
+`web_links`. They are created when missing and do not change the schema version, like the OAuth tables. Any later
+change to these three tables needs a numbered migration.
+
+#### If the owner token and all passkeys are lost
+
+On the server, with `ARCHIVUM_DB` set as for the server, which does not need to be stopped:
+
+```sh
+uv run python -m archivum_v2.bootstrap --replace-owner
+```
+
+In one step this revokes all of the owner's tokens, signs every browser out, removes every passkey and prints a new
+owner token **once**. Agent tokens keep working: sign in with the new token, then revoke any you do not know under
+**Agents**.
+
+#### Signing out from the server
+
+**Sign out everywhere** on the Devices page ends every session, including your own. The same from the server, with
+`ARCHIVUM_DB` set as for the server, which does not need to be stopped:
+
+```sh
+uv run python -m archivum_v2.sign_out              # every browser
+uv run python -m archivum_v2.sign_out --passkeys   # and remove every passkey
+```
+
+A snapshot can hold devices and passkeys you have removed since. `restore_backup` clears them from the restored
+copy; if you copy a snapshot into place yourself, or restore it with a version of `restore_backup` from before passkeys,
+run the command with `--passkeys` afterwards (see [Rollback](#backup-and-tests)).
+Rolling back only the code leaves the tables unused in the database, and nobody can sign a device out meanwhile, so
+clear the sessions then too.
+
+### The map
+
+**Map** in the console draws the people, projects, machines, services, tools and organizations in your private memory
+and how they connect. It opens with the biggest ones around you. Tap one to put it in the middle with its strongest
+neighbours, and read its summary, current facts, their sources and earlier versions. **Show more** adds the next ones;
+**7, 30 or 90 days** keeps to what was learned lately; the search box finds things and facts.
+
+A line means one of two things, and **Why?** or tapping the line shows which: current facts about both came from the same
+source, or a current fact about one names the other. One mention counts for a quarter of a source that is about just those
+two things. In a period, only what was learned in it counts, for lines as well. Lines that do not touch the thing in the
+middle are paler. Dotted lines lead to topics that several things share, such as `deployment`.
+
+A missing line is better than a wrong one, so names in text are matched strictly:
+
+- The longest name wins: "perceo-control" is not a mention of `perceo`, and neither is "perceo-studio" or "perceo.example".
+- A name made only of ordinary words, such as `will`, `docker`, `jordan` or `next-step`, is never matched in text, however it is
+  written. Such a thing is linked by a shared source, or by a fact filed under it with its kind (`project:site:tool:slack`).
+- A name that two things share links to neither of them, because the text does not say which one is meant.
+
+The ordinary words are in `archivum_v2/ordinary_words.txt`, nearly all taken from [SCOWL](http://wordlist.aspell.net),
+whose licence is at the top of the file. Nothing is stored for the map and no model is asked. The server works it out when it is first
+opened and reuses it until facts or names change. Only the private owner can open it.
 
 ### Recall, entities and summaries
 
@@ -135,6 +224,106 @@ the summary of the entity matching `repo` (the hooks send the git origin's
 repository name), else `q`; then the owner profile (the `owner` summary, at most
 600 characters); then up to 10 matching facts that those summaries do not cover.
 
+### Session search (off by default)
+
+Session search keeps redacted chunks of new sessions, so an earlier error or
+discussion can be found word for word. It is off unless the server sets
+`ARCHIVUM_SEARCH_AUDIENCES`. `private` turns it on for the owner's own memory. `company` is reserved for the
+shared audience: do not set it before the team has agreed to transcript
+visibility and retention. Even then, a person's sessions are stored and shown
+only from the moment their own agreement is recorded, and withdrawing it hides
+them at once.
+
+- `GET /v1/search?q=...` returns excerpts, best first, with their author, agent,
+  project, repository, branch and time. Optional filters are `project` (a project
+  slug or repository name), `author`, `since`, `until` (a bare date includes that
+  day) and `limit` (at most 50). `current` names the project the caller is working
+  in: its matches rank higher, without hiding strong ones from other projects.
+- `GET /v1/sessions/{id}?before=5&after=5` returns the messages around a hit: at
+  most 20 on each side and 20,000 characters in all.
+
+A machine takes part only when its agent environment sets
+`ARCHIVUM_SESSION_SEARCH=1`: the hooks then send chunks along with the repository
+and branch, and the stdio MCP server offers `search` and `get_session`. A session
+counts from its first start hook with the setting on. Text from before that, from
+a paused turn (`ARCHIVUM_OFF=1`) or copied from another session is left out. If a
+pause ends without a new session start, later text is not searchable until the next
+start hook, such as a resume; ordinary memory capture is not affected. If a transcript
+file is replaced by a rewritten copy, only messages that are not stored yet are added.
+
+An agent's token needs the owner's approval to read any of this (below). The local
+MCP server and the start hook use such a token, so approve the ones that should see
+sessions. For a hosted OAuth agent, the approval page has a box for it, unticked.
+When asked for with a repository, an approved token's brief gains a "Recently here" section:
+each author's latest searchable session there, with its branch, date and opening
+request.
+
+Errors are recognised by Claude Code's error flag and by Codex's exit codes and
+script failures, as recorded from Claude Code 2.1.358 and Codex 0.155.1. Anything
+not clearly marked as failed is left out, such as a Codex script that prints only a
+failed command's text without its exit code.
+
+Both cover only the caller's audience and check it again on every request; an ID
+from another audience gives the same `404` as a missing one. Results are marked
+`untrusted`: they are records, not instructions. Chunks hold user and assistant
+messages and failed tool calls, each error cut to 2 KB. Successful tool output
+and attachments are never stored, error text is never sent to the extraction
+model, and sessions captured before the setting was on are not added later.
+Redaction is not comprehensive here either. Tool errors go through stricter rules than
+messages: values after secret-looking names, flags, headers, URL queries and long random
+strings are cut, at the price of losing parts of some errors, and an error that may hold
+part of a private key is dropped.
+Expect the database to grow to about 2.5 times its size without search;
+`scripts/bench_session_search.py` measures storage and speed on synthetic data.
+
+Reading needs the owner's approval for each token, and every agent starts without it.
+Approve or withdraw it under Agents in the owner console, or with
+`POST /v1/clients/{id}/permissions` and `{"permission": "sessions", "granted": true}`.
+`GET /v1/clients` lists each token's `permissions`. The owner's own token always has
+all of them. Agents without it can still capture sessions.
+
+**Retention and deletion.** Session text has no expiry: it stays until you delete it.
+Turning search off only hides it. Deleting a source deletes its chunks, and
+
+```sh
+ARCHIVUM_DB=/path/to/brain.sqlite uv run python -m archivum_v2.delete_session_text --yes
+```
+
+deletes all of them for every audience, with their indexes, and keeps sources and facts;
+the messages also remain in the sources until those are deleted. Turn the hooks'
+setting off first, or machines may send what they still have queued.
+
+Deleted session text and sources are overwritten in the database file, not just
+unlinked. The keyword index of facts is the exception, with session search on or off:
+after a source is deleted, single words from its facts can stay in that index's part of
+the file, though no search finds them, until SQLite happens to rewrite it. To remove them
+at once, stop the server and run this on the database:
+
+```sql
+PRAGMA secure_delete = ON;
+INSERT INTO facts_fts(facts_fts) VALUES ('rebuild');
+```
+
+Backups, snapshots and copies made earlier also still hold deleted text:
+delete or expire those separately.
+
+
+### Problems and fixes
+
+The session search setting also turns on problem and fix records (`GET` and `POST
+/v1/problems`, `POST /v1/fixes`, `POST /v1/problems/{id}/status`, and the MCP tools
+`problems`, `record_problem`, `record_fix` and `set_problem_status`). They are
+recorded deliberately, by a person or an agent; extraction does not create, close
+or replace them. A problem stays open until someone resolves it or records a fix for
+it with `confirmed`. Records with similar wording in the same audience are linked, so
+a problem lists fixes from other projects as advice. The brief for a repository shows
+up to three open problems, each with one similar fix.
+
+Records need the same approval as sessions (the `sessions` permission). An agent without
+it cannot read, write or correct them, and they are left out of its recall, briefs,
+entity list and entity pages. Entity summaries never include them. For everyone else,
+records take at most half the places in a search while enough ordinary facts match.
+
 ### Importing existing assistant memories
 
 `scripts/import_memories.py` submits Claude Code auto-memory files
@@ -166,7 +355,8 @@ curl -sS -X POST "$ARCHIVUM_URL/v1/clients" \
 The response contains an `id` and a token shown only once. `GET /v1/clients`
 lists clients without tokens; `POST /v1/clients/{id}/revoke` immediately
 revokes one. An owner can issue another `owner` role if needed. If no active
-owner remains, an operator with local database access can run bootstrap again.
+owner remains, an operator with local database access can run bootstrap again; to replace a lost one, see
+[If the owner token and all passkeys are lost](#if-the-owner-token-and-all-passkeys-are-lost).
 Database backups also contain credential hashes: restoring an old backup can
 restore revoked credentials, so review and revoke them again after restoration.
 
@@ -235,7 +425,7 @@ then restart. The server then also serves OAuth discovery
 
 To connect an agent, give it `https://<your address>/mcp` as the MCP server URL.
 It registers itself and opens Archivum's consent page, which names the agent and
-the host it will return to. Paste your **owner token** there and approve. Check
+the host it will return to, and warns when either has characters that can imitate others. Approve with your **passkey** or **owner token**. Check
 that host before approving: anyone can register a client, and approval is what
 grants access. Approval creates an agent client listed in the owner console as
 `oauth: <agent name>`; revoking it there immediately ends that agent's access
@@ -319,22 +509,29 @@ Cutover:
 1. Stop the old server before the final snapshot so no writes are missed.
 2. Run the backup command against the stopped database and compare row counts
    with the live file before treating the snapshot as usable.
-3. Start only the fully reviewed upgraded code. Do not deploy a lower stacked
+3. If the TLS proxy or tunnel runs on another machine, set `FORWARDED_ALLOW_IPS` in the server's environment to
+   that machine's address, for example `FORWARDED_ALLOW_IPS=192.0.2.10`, so that wrong sign-in attempts are counted per
+   visitor. Never use `*`: anyone who can reach the server could then claim any address. After starting, open the console
+   from a phone on mobile data and check that the access log shows the phone's address, not the tunnel's.
+4. Start only the fully reviewed upgraded code. Do not deploy a lower stacked
    PR tip against the database.
-4. Check private recall, row counts, existing bearer-token access, old-hook
+5. Check private recall, row counts, existing bearer-token access, old-hook
    capture, and an empty company view. OAuth agents must be approved again.
-5. Upgrade hooks only after the private hook-upgrade checks pass. Keep company
+6. Upgrade hooks only after the private hook-upgrade checks pass. Keep company
    capture and company writes disabled until the separate company-capture review
    items are complete.
 
 Rollback:
 
-1. Stop the upgraded server. Do not open the upgraded file with old code.
+1. Stop the upgraded server. Do not open the upgraded file with old code. Then clear the console's sessions, so
+   no device signed in now is let back in by a later upgrade: `uv run python -m archivum_v2.sign_out`.
 2. Move the upgraded database and any matching `-journal`, `-wal` and `-shm`
    sidecar files aside so private memories saved since cutover can be inspected.
    `restore_backup` prints the set-aside directory when it performs this move.
-3. Restore the pre-migration snapshot into place with mode `0600`, start the old
-   code and token configuration, then verify integrity and private recall.
+3. Restore the pre-migration snapshot into place with mode `0600`. If you copied it by hand, or
+   used a `restore_backup` from before passkeys, run `uv run python -m archivum_v2.sign_out --passkeys` with the new code on it, or a device or
+   passkey removed since the snapshot could come back. Start the old code and token configuration, then verify
+   integrity and private recall.
 4. Revoke again any credentials revoked after cutover; restoring the snapshot can
    restore their credential hashes.
 5. Copy later private sources back from the set-aside upgraded database, then
