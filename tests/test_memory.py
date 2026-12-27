@@ -450,6 +450,8 @@ def test_migration_rollback_rehearsal_restores_real_old_code_database(tmp_path):
     old_root = tmp_path / "old-code"
     old_root.mkdir()
     archive = tmp_path / "old.tar"
+    if subprocess.run(["git", "rev-parse", "--verify", "3b8eaf3^{commit}"], capture_output=True).returncode:
+        subprocess.run(["git", "fetch", "--depth=200", "origin", "main"], check=True)
     subprocess.run(["git", "archive", "--format=tar", "-o", str(archive), "3b8eaf3"], check=True)
     shutil.unpack_archive(str(archive), old_root)
 
