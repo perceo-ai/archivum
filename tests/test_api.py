@@ -115,7 +115,7 @@ def test_enabled_company_capture_requires_registered_repo_policy(tmp_path):
     assert all("other" not in source["text"] for source in sources)
 
 
-def test_process_pending_passes_source_context_to_context_aware_extractors(tmp_path):
+def test_process_pending_does_not_pass_source_context_for_private_sources(tmp_path):
     memory = Memory(tmp_path / "brain.sqlite")
     source = memory.capture(
         "codex",
@@ -123,21 +123,18 @@ def test_process_pending_passes_source_context_to_context_aware_extractors(tmp_p
         "I prefer small reviewable changes",
         author_id="owner",
     )
-    seen = []
 
     class ContextAwareExtractor:
         def with_context(self, source_context):
-            seen.append(source_context)
-            return self
+            raise AssertionError(f"private source reached context path: {source_context}")
 
         def __call__(self, text, candidates):
-            return [{"text": "Alice prefers small reviewable changes", "topic": "person:alice:review-style"}]
+            return [{"text": "The owner prefers small reviewable changes", "topic": "owner:review-style"}]
 
     process_pending(memory, ContextAwareExtractor())
     facts = memory.recall("reviewable")
     assert memory.source_status(source) == "done"
-    assert [fact["text"] for fact in facts] == ["Alice prefers small reviewable changes"]
-    assert seen == [{"scope_id": "private:owner", "author_id": "owner"}]
+    assert [fact["text"] for fact in facts] == ["The owner prefers small reviewable changes"]
 
 
 def test_company_brief_does_not_reuse_private_entity_summary(tmp_path):

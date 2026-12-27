@@ -102,6 +102,25 @@ def test_author_context_is_sent_to_the_provider(monkeypatch):
     assert content[end:].strip() == REMINDER
 
 
+def test_private_process_pending_uses_main_prompt_shape(monkeypatch, tmp_path):
+    requests = []
+    def post(url, **kwargs):
+        requests.append(kwargs["json"])
+        return httpx.Response(200, json={"choices": [{"message": {"content": '{"facts": []}'}}]}, request=httpx.Request("POST", url))
+    monkeypatch.setattr(httpx, "post", post)
+    memory = Memory(tmp_path / "brain.sqlite")
+    memory.capture("codex", "session/1", "I prefer byte-identical prompts", author_id="owner")
+
+    process_pending(memory, Extractor("https://provider.example/v1", "test", "model"))
+
+    content = requests[0]["messages"][1]["content"]
+    data, end = json.JSONDecoder().raw_decode(content)
+    assert requests[0]["messages"][0]["content"] == PROMPT
+    assert data == {"existing_facts": [], "source": "I prefer byte-identical prompts"}
+    assert "source_context" not in data
+    assert content[end:].strip() == REMINDER
+
+
 def test_reply_that_follows_the_transcript_instead_of_the_task_fails(monkeypatch):
     for content in ('<metadata>{"summary": "Goal: repair"}</metadata>', '{"summary": "Goal: repair"}'):
         def post(url, **kwargs):
