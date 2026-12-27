@@ -1,6 +1,6 @@
 from fastapi.testclient import TestClient
 
-from archivum_v2.api import create_app, process_pending
+from archivum_v2.api import create_app, process_pending, worker_cycle
 from archivum_v2.memory import Memory
 
 
@@ -25,6 +25,192 @@ def test_authenticated_capture_extraction_and_brief(tmp_path):
         assert "Owner builds Archivum" in client.get("/v1/brief", headers=headers).json()["text"]
         assert client.post(f"/v1/facts/{fact['id']}/correct", headers=headers, json={"text": "Owner maintains Archivum"}).status_code == 200
         assert len(client.get("/v1/history", headers=headers).json()) == 2
+
+
+def test_api_reads_and_writes_use_the_authenticated_clients_scope(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    private_token = memory.issue_client("private owner", "owner")["token"]
+    company_token = memory.issue_client("company agent", "agent", scope_id="company")["token"]
+    private_headers = {"Authorization": f"Bearer {private_token}"}
+    company_headers = {"Authorization": f"Bearer {company_token}"}
+
+    private = memory.capture("manual", "private", "Private launch code")
+    memory.apply(private, [{"text": "Private launch phrase is bluebird"}])
+    app = create_app(memory, lambda text, candidates: [{"text": "Company launch phrase is falcon"}], worker=False)
+    with TestClient(app) as client:
+        response = client.post(
+            "/v1/sources",
+            headers=company_headers,
+            json={"agent": "codex", "external_id": "session/1", "text": "Company launch code"},
+        )
+        assert response.status_code == 403
+        company = memory.capture("manual", "company", "Company launch code", scope_id="company")
+        memory.apply(company, [{"text": "Company launch phrase is falcon"}], scope_id="company")
+
+        assert client.get("/v1/facts?q=bluebird", headers=company_headers).json() == []
+        assert client.get("/v1/facts?q=falcon", headers=private_headers).json() == []
+        assert client.get("/v1/facts?q=falcon", headers=company_headers).json()[0]["text"] == "Company launch phrase is falcon"
+        assert "bluebird" not in client.get("/v1/brief?q=launch", headers=company_headers).json()["text"]
+
+
+def test_capture_scope_metadata_comes_from_credential(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    memory.upsert_user("alice", "Alice", workspace_role="member")
+    project = memory.upsert_project("project-a", "Project A")
+    company = memory.issue_client("company", "owner", scope_id="company", user_id="alice")
+    headers = {"Authorization": f"Bearer {company['token']}"}
+    payload = {
+        "agent": "codex",
+        "external_id": "session",
+        "text": "Company-scoped fact",
+        "scope_id": "company",
+        "project_id": project["id"],
+        "repo_id": "github.com/hexera/project-a",
+        "session_id": "session",
+        "branch": "main",
+    }
+    app = create_app(memory, lambda text, candidates: [], worker=False)
+    with TestClient(app) as client:
+        assert client.post("/v1/sources", headers=headers, json={**payload, "scope_id": "private:owner"}).status_code == 403
+        response = client.post("/v1/sources", headers=headers, json=payload)
+        assert response.status_code == 403
+
+    assert memory.sources(scope_id="company") == []
+
+
+def test_company_brief_does_not_reuse_private_entity_summary(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    company_token = memory.issue_client("company agent", "agent", scope_id="company")["token"]
+    company_headers = {"Authorization": f"Bearer {company_token}"}
+
+    private = memory.capture("manual", "private", "Private Archivum note")
+    memory.apply(private, [{"text": "Private Archivum codename is bluebird", "topic": "project:archivum:name"}])
+    private_fact = memory.recall("bluebird")[0]["id"]
+    memory.store_summary("project:archivum", "Private summary mentions bluebird", [private_fact])
+    company = memory.capture("manual", "company", "Company Archivum note", scope_id="company")
+    memory.apply(company, [{"text": "Company Archivum codename is falcon", "topic": "project:archivum:name"}], scope_id="company")
+
+    app = create_app(memory, lambda text, candidates: [], worker=False)
+    with TestClient(app) as client:
+        text = client.get("/v1/brief?repo=archivum", headers=company_headers).json()["text"]
+        assert "falcon" in text
+        assert "bluebird" not in text
+
+
+def test_company_entity_detail_hides_private_operational_fields(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    company_token = memory.issue_client("company agent", "agent", scope_id="company")["token"]
+    company_headers = {"Authorization": f"Bearer {company_token}"}
+    private = memory.capture("manual", "private", "Private Archivum note")
+    memory.apply(private, [{"text": "Private Archivum codename is bluebird", "topic": "project:archivum:name"}])
+    memory.summary_failure("project:archivum")
+    company = memory.capture("manual", "company", "Company Archivum note", scope_id="company")
+    memory.apply(company, [{"text": "Company Archivum codename is falcon", "topic": "project:archivum:name"}], scope_id="company")
+
+    app = create_app(memory, lambda text, candidates: [], worker=False)
+    with TestClient(app) as client:
+        detail = client.get("/v1/entities/project:archivum", headers=company_headers).json()
+
+    assert detail["facts"][0]["text"] == "Company Archivum codename is falcon"
+    assert "bluebird" not in str(detail)
+    assert {"dirty", "attempts", "retry_at"} <= set(memory.entity("project:archivum"))
+    assert not ({"dirty", "attempts", "retry_at"} & set(detail))
+
+
+def test_company_sources_do_not_expose_raw_text(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    company_owner = memory.issue_client("company owner", "owner", scope_id="company")["token"]
+    company_headers = {"Authorization": f"Bearer {company_owner}"}
+    memory.capture("manual", "company", "Company raw transcript", scope_id="company")
+
+    app = create_app(memory, lambda text, candidates: [], worker=False)
+    with TestClient(app) as client:
+        assert client.get("/v1/sources", headers=company_headers).status_code == 403
+        assert client.get("/v1/sources/source-id", headers=company_headers).status_code == 403
+
+
+def test_worker_leaves_company_sources_pending_without_provider_approval(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    source_id = memory.capture("manual", "company", "Company pending transcript", scope_id="company")
+
+    def forbidden(text, candidates):
+        raise AssertionError(f"company text reached extractor: {text}")
+
+    worker_cycle(memory, forbidden)
+
+    assert memory.source_status(source_id, scope_id="company") == "pending"
+    assert memory.recall("Company pending", scope_id="company") == []
+
+
+def test_company_scope_cannot_mutate_global_entities(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    company_owner = memory.issue_client("company owner", "owner", scope_id="company")["token"]
+    company_headers = {"Authorization": f"Bearer {company_owner}"}
+    private = memory.capture("manual", "private", "Private Archivum note")
+    memory.apply(private, [{"text": "Private Archivum codename is bluebird", "topic": "project:archivum:name"}])
+    company = memory.capture("manual", "company", "Company Archivum note", scope_id="company")
+    memory.apply(company, [{"text": "Company Archivum codename is falcon", "topic": "project:archivum:name"}], scope_id="company")
+
+    app = create_app(memory, lambda text, candidates: [], worker=False)
+    with TestClient(app) as client:
+        assert client.post("/v1/entities/project:archivum/merge", headers=company_headers, json={"into": "project:other"}).status_code == 403
+        assert client.post("/v1/entities/project:archivum/aliases", headers=company_headers, json={"alias": "private-alias"}).status_code == 403
+    assert memory.recall("bluebird", entity="project:archivum")
+    assert memory.recall("falcon", entity="project:archivum", scope_id="company")
+
+
+def test_company_owner_cannot_manage_private_clients(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    private_owner = memory.issue_client("private owner", "owner")
+    company_owner = memory.issue_client("company owner", "owner", scope_id="company")
+    company_headers = {"Authorization": f"Bearer {company_owner['token']}"}
+    app = create_app(memory, lambda text, candidates: [], worker=False)
+    with TestClient(app) as client:
+        assert client.post("/v1/clients", headers=company_headers, json={"label": "company agent", "role": "agent"}).status_code == 403
+        labels = [row["label"] for row in client.get("/v1/clients", headers=company_headers).json()]
+        assert labels == ["company owner"]
+        assert client.post(f"/v1/clients/{private_owner['id']}/revoke", headers=company_headers).status_code == 404
+    assert memory.authenticate(private_owner["token"]) is not None
+
+
+def test_corrections_are_attributed_to_the_authenticated_user(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    memory.upsert_user("alice", "Alice", workspace_role="member")
+    memory.upsert_user("bob", "Bob", workspace_role="admin")
+    bob = memory.issue_client("bob company owner", "owner", scope_id="company", user_id="bob")
+    source = memory.capture("manual", "alice-fact", "Alice source", scope_id="company", author_id="alice")
+    memory.apply(source, [{"text": "Company deploy uses rsync", "topic": "project:deploy:tool"}], scope_id="company")
+    fact_id = memory.recall("rsync", scope_id="company")[0]["id"]
+
+    app = create_app(memory, lambda text, candidates: [], worker=False)
+    with TestClient(app) as client:
+        response = client.post(
+            f"/v1/facts/{fact_id}/correct",
+            headers={"Authorization": f"Bearer {bob['token']}"},
+            json={"text": "Company deploy uses uv"},
+        )
+
+    assert response.status_code == 200
+    corrected = memory.recall("uv", scope_id="company")[0]
+    assert corrected["text"] == "Company deploy uses uv"
+    assert corrected["author_id"] == "bob"
+
+
+def test_company_entities_do_not_expose_private_aliases(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    company_token = memory.issue_client("company agent", "agent", scope_id="company")["token"]
+    company_headers = {"Authorization": f"Bearer {company_token}"}
+    private = memory.capture("manual", "private", "Private Archivum note")
+    memory.apply(private, [{"text": "Private Archivum codename is bluebird", "topic": "project:archivum:name"}])
+    memory.add_alias("project:archivum", "secret-brain")
+    company = memory.capture("manual", "company", "Company Archivum note", scope_id="company")
+    memory.apply(company, [{"text": "Company Archivum codename is falcon", "topic": "project:archivum:name"}], scope_id="company")
+    app = create_app(memory, lambda text, candidates: [], worker=False)
+    with TestClient(app) as client:
+        detail = client.get("/v1/entities/project:archivum", headers=company_headers).json()
+        assert detail["aliases"] == ["archivum"]
+        assert client.get("/v1/entities/secret-brain", headers=company_headers).status_code == 404
+        assert memory.recall("secret brain", scope_id="company") == []
 
 
 def test_failed_extraction_is_visible_and_retried(tmp_path):
@@ -70,6 +256,36 @@ def test_project_brief_also_includes_general_personal_context(tmp_path):
     with TestClient(app) as client:
         text = client.get("/v1/brief?q=unrelated-project", headers=headers).json()["text"]
         assert "owner likes coffee" in text
+
+
+def test_company_project_brief_and_project_filter_include_attribution(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    memory.upsert_user("alice", "Alice", workspace_role="member")
+    memory.upsert_user("bob", "Bob", workspace_role="member")
+    project_a = memory.upsert_project("project-a", "Project A")
+    project_b = memory.upsert_project("project-b", "Project B")
+    memory.map_repo("github.com/hexera/project-a", "project-a")
+    memory.map_repo("git@github.com:hexera/project-b.git", "project-b")
+    company = memory.issue_client("company", "agent", scope_id="company", user_id="bob")
+    headers = {"Authorization": f"Bearer {company['token']}"}
+
+    a_source = memory.capture("manual", "a", "Project A retry", scope_id="company", author_id="alice", project_id=project_a["id"])
+    memory.apply(a_source, [{"text": "Project A fix: queue retries use capped jitter", "topic": "project:queue:retry", "kind": "fix"}], scope_id="company")
+    b_source = memory.capture("manual", "b", "Project B retry", scope_id="company", author_id="bob", project_id=project_b["id"])
+    memory.apply(b_source, [{"text": "Project B has an open retry timeout problem", "topic": "project:queue:retry", "kind": "problem", "status": "open"}], scope_id="company")
+
+    app = create_app(memory, lambda text, candidates: [], worker=False)
+    with TestClient(app) as client:
+        narrowed = client.get(f"/v1/facts?q=retry&project={project_b['slug']}", headers=headers).json()
+        text = client.get("/v1/brief?q=retry&repo=project-b", headers=headers).json()["text"]
+
+    assert memory.repo_mapping("github.com/hexera/project-b")["project_id"] == project_b["id"]
+    assert [fact["project_id"] for fact in narrowed] == [project_b["id"]]
+    assert "Project B has an open retry timeout problem" in text
+    assert "Project A fix: queue retries use capped jitter" in text
+    assert "alice" in text
+    assert "project-a" in text
+    assert "Owner profile" not in text
 
 
 def test_owner_page_is_served_without_exposing_memory(tmp_path):

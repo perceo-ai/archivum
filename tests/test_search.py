@@ -169,6 +169,61 @@ def test_worker_embeds_new_facts_after_extraction(tmp_path):
     assert texts(memory.recall("airplane japan")) == ["Owner flies to Tokyo"]
 
 
+def test_vector_backfill_does_not_batch_company_and_private_text(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    embedder = FakeEmbedder()
+    memory.attach_embedder(embedder)
+    private = memory.capture("manual", "private", "Private trip")
+    memory.apply(private, [{"text": "Private flight to Tokyo", "topic": "owner:trip"}])
+    company = memory.capture("manual", "company", "Company trip", scope_id="company")
+    memory.apply(company, [{"text": "Company flight to Osaka", "topic": "project:hexera:trip"}], scope_id="company")
+
+    embed_pending(memory, embedder)
+
+    assert embedder.calls
+    embedded_texts = [text for batch, _ in embedder.calls for text in batch]
+    assert embedded_texts == ["owner:trip Private flight to Tokyo"]
+    assert memory.facts_without_vectors(embedder.model, 10, scope_id="company")[0]["text"] == "Company flight to Osaka"
+
+
+def test_company_recall_reports_keyword_when_no_company_vectors_exist(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    embedder = FakeEmbedder()
+    memory.attach_embedder(embedder)
+    private = memory.capture("manual", "private", "Private trip")
+    memory.apply(private, [{"text": "Private flight to Tokyo", "topic": "owner:trip"}])
+    embed_pending(memory, embedder)
+    company = memory.capture("manual", "company", "Company trip", scope_id="company")
+    memory.apply(company, [{"text": "Company flight to Osaka", "topic": "project:hexera:trip"}], scope_id="company")
+
+    assert texts(memory.recall("Osaka", scope_id="company")) == ["Company flight to Osaka"]
+    assert memory.last_recall_mode == "keyword"
+
+
+def test_loaded_vector_snapshot_survives_another_scope_load(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    embedder = FakeEmbedder()
+    memory.attach_embedder(embedder)
+    private = memory.capture("manual", "private", "Private trip")
+    memory.apply(private, [{"text": "Private flight to Tokyo", "topic": "owner:trip"}])
+    company = memory.capture("manual", "company", "Company trip", scope_id="company")
+    memory.apply(company, [{"text": "Company flight to Osaka", "topic": "project:hexera:trip"}], scope_id="company")
+    private_id = memory.recall("Tokyo")[0]["id"]
+    company_id = memory.recall("Osaka", scope_id="company")[0]["id"]
+    memory.store_vectors(
+        embedder.model,
+        [
+            (private_id, [0.0, 1.0, 0.0, 0.0], "owner:trip"),
+            (company_id, [1.0, 0.0, 0.0, 0.0], "project:hexera:trip"),
+        ],
+    )
+
+    company_vectors = memory.vectors.load(memory, scope_id="company")
+    memory.vectors.load(memory)
+
+    assert company_vectors.search([1.0, 0.0, 0.0, 0.0]) == [company_id]
+
+
 def test_named_entity_boosts_but_does_not_filter(tmp_path):
     memory = Memory(tmp_path / "brain.sqlite")
     facts(memory,

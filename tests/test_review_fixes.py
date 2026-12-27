@@ -37,7 +37,10 @@ def test_unresolvable_entity_keys_neither_crash_nor_borrow_facts(tmp_path):
         source = database.execute("SELECT id FROM sources").fetchone()[0]
         database.execute("INSERT INTO facts(id, text, recorded_at, source_id, topic) VALUES ('legacy1', 'Legacy fact', '2026-01-01', ?, 'Project:Legacy:x')", (source,))
         database.execute("INSERT INTO facts(id, text, recorded_at, source_id, topic) VALUES ('slash1', 'Slash fact', '2026-01-01', ?, 'project:perceo-ai/archivum:x')", (source,))
-        database.execute("INSERT INTO fact_sources VALUES ('legacy1', ?), ('slash1', ?)", (source, source))
+        database.execute(
+            "INSERT INTO fact_sources(scope_id, fact_id, source_id) VALUES ('private:owner', 'legacy1', ?), ('private:owner', 'slash1', ?)",
+            (source, source),
+        )
     memory = Memory(tmp_path / "brain.sqlite")
     with memory.connect() as database:
         database.execute("INSERT OR IGNORE INTO entities(key, kind, name) VALUES ('project:perceo-ai/archivum', 'project', 'perceo-ai/archivum')")
@@ -87,7 +90,7 @@ def test_remote_tools_run_off_the_event_loop(tmp_path, monkeypatch):
     slow.model = "fake"
     memory.attach_embedder(slow)
     monkeypatch.setattr(oauth, "get_access_token", lambda: SimpleNamespace(subject=client["id"]))
-    server, _ = oauth.create_remote_mcp(memory, "http://localhost", lambda q, repo="": "brief")
+    server, _ = oauth.create_remote_mcp(memory, "http://localhost", lambda q, repo="", scope_id="private:owner": "brief")
 
     async def both():
         started = time.monotonic()
@@ -124,8 +127,8 @@ def test_vector_index_never_mixes_ids_and_matrix(tmp_path):
         while not stop.is_set():
             try:
                 index.search([1.0, 0.0, 0.0, 0.0])
-                ids, matrix = index.state[1], index.state[2]
-                assert len(ids) == (matrix.shape[0] if matrix.size else 0)
+                snapshot = index.state[1]
+                assert len(snapshot.ids) == (snapshot.matrix.shape[0] if snapshot.matrix.size else 0)
             except Exception as error:  # noqa: BLE001
                 errors.append(repr(error))
 

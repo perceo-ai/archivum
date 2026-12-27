@@ -281,6 +281,43 @@ uv run python -m archivum_v2.backup /safe/path/brain-backup.sqlite
 uv run --group dev python -m pytest -c pyproject.toml tests -q
 ```
 
-To restore, stop the server and replace the database with a copy of the backup,
-including appropriate file permissions; start the server and inspect the owner
-console. Handle backups as sensitive data and test restoration independently.
+Handle backups as sensitive data and test restoration independently.
+
+For a private-only upgrade, rehearse on a restricted copy first. Copy the
+database into a mode-`0700` directory, make a mode-`0600` pre-migration snapshot
+inside that directory before starting upgraded code, run the upgraded code only
+against the copy, and practice rollback from the snapshot. Verify row counts,
+private recall parity, an empty company view, and the restored copy's
+pre-migration schema.
+
+Cutover:
+
+1. Stop the old server before the final snapshot so no writes are missed.
+2. Run the backup command against the stopped database and compare row counts
+   with the live file before treating the snapshot as usable.
+3. Start only the fully reviewed upgraded code. Do not deploy a lower stacked
+   PR tip against the database.
+4. Check private recall, row counts, existing bearer-token access, old-hook
+   capture, and an empty company view. OAuth agents must be approved again.
+5. Upgrade hooks only after the private hook-upgrade checks pass. Keep company
+   capture and company writes disabled until the separate company-capture review
+   items are complete.
+
+Rollback:
+
+1. Stop the upgraded server. Do not open the upgraded file with old code.
+2. Move the upgraded database and any matching `-journal`, `-wal` and `-shm`
+   sidecar files aside so private memories saved since cutover can be inspected.
+   `restore_backup` prints the set-aside directory when it performs this move.
+3. Restore the pre-migration snapshot into place with mode `0600`, start the old
+   code and token configuration, then verify integrity and private recall.
+4. Revoke again any credentials revoked after cutover; restoring the snapshot can
+   restore their credential hashes.
+5. Copy later private sources back from the set-aside upgraded database, then
+   let the old server process them as pending sources:
+
+   ```sh
+   uv run python scripts/copy_private_sources_back.py /path/to/set-aside/brain.sqlite /path/to/restored/brain.sqlite
+   ```
+
+   Corrections made since cutover must be repeated manually.
