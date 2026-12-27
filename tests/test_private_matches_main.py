@@ -1,24 +1,10 @@
 import json
 import os
+import shutil
 import subprocess
 import sys
-import tarfile
 
-
-def materialize_main(tmp_path):
-    archive = subprocess.run(
-        ["git", "archive", "--format=tar", "origin/main"],
-        check=True,
-        capture_output=True,
-        cwd=os.getcwd(),
-    ).stdout
-    root = tmp_path / "main"
-    root.mkdir()
-    tar_path = tmp_path / "main.tar"
-    tar_path.write_bytes(archive)
-    with tarfile.open(tar_path) as tar:
-        tar.extractall(root, filter="data")
-    return root
+from private_baseline import materialize_private_baseline
 
 
 def run_probe(root, tmp_path):
@@ -84,6 +70,28 @@ out["recall"] = {
     "company_query_from_private": [fact["text"] for fact in recall.recall("sunstone")],
 }
 
+scored = Memory(base / "scores.sqlite")
+score_source = scored.capture("manual", "score", "score")
+scored.apply(score_source, [
+    {"text": "Archive search ranks banana apple pear", "topic": "project:search:fruit"},
+    {"text": "Archive search ranks banana apple", "topic": "project:search:banana"},
+    {"text": "Archive search ranks pear only", "topic": "project:search:pear"},
+])
+out["recall_scores"] = [
+    (fact["text"], fact["score"]) for fact in scored.recall("banana apple", limit=5)
+]
+
+pause_spool = Spool(base / "pause-spool.sqlite")
+paused = base / "paused.jsonl"
+paused.write_text("")
+capture_all(pause_spool, "claude", "paused", paused, "http://127.0.0.1:1", enabled=False)
+paused.write_text(json.dumps({"type": "user", "message": {"role": "user", "content": "paused private text"}}) + "\n")
+capture_all(pause_spool, "claude", "paused", paused, "http://127.0.0.1:1", enabled=False)
+with paused.open("a") as stream:
+    stream.write(json.dumps({"type": "user", "message": {"role": "user", "content": "unpaused private text"}}) + "\n")
+capture_all(pause_spool, "claude", "paused", paused, "http://127.0.0.1:1")
+out["pausing"] = [item["text"] for item in pause_spool.pending("http://127.0.0.1:1")]
+
 print(json.dumps(out, sort_keys=True))
 '''
     env = {**os.environ, "PYTHONPATH": str(root)}
@@ -98,8 +106,66 @@ print(json.dumps(out, sort_keys=True))
     return json.loads(result.stdout)
 
 
-def test_private_prompt_dedup_capture_and_recall_match_main(tmp_path):
-    main = run_probe(materialize_main(tmp_path), tmp_path / "main-run")
+def seed_baseline_database(root, database_path):
+    code = r'''
+import sys
+from archivum_v2.memory import Memory
+
+memory = Memory(sys.argv[1])
+source = memory.capture("manual", "upgrade-source", "private upgrade seed")
+memory.apply(source, [
+    {"text": "Private upgrade alpha setting is enabled", "topic": "project:upgrade:alpha"},
+    {"text": "Private upgrade beta setting uses sqlite", "topic": "project:upgrade:beta"},
+])
+'''
+    subprocess.run(
+        [sys.executable, "-c", code, str(database_path)],
+        cwd=root,
+        env={**os.environ, "PYTHONPATH": str(root)},
+        check=True,
+    )
+
+
+def snapshot_private_database(root, database_path):
+    code = r'''
+import json
+import sys
+from archivum_v2.memory import Memory
+
+memory = Memory(sys.argv[1])
+out = {
+    "history": [(fact["text"], fact["topic"]) for fact in memory.history()],
+    "recall": [(fact["text"], fact["score"]) for fact in memory.recall("upgrade setting", limit=5)],
+    "sources": [(source["agent"], source["external_id"], source["text"], source["status"]) for source in memory.sources()],
+}
+print(json.dumps(out, sort_keys=True))
+'''
+    result = subprocess.run(
+        [sys.executable, "-c", code, str(database_path)],
+        cwd=root,
+        env={**os.environ, "PYTHONPATH": str(root)},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return json.loads(result.stdout)
+
+
+def test_private_prompt_dedup_capture_pause_and_recall_match_pinned_baseline(tmp_path):
+    baseline = run_probe(materialize_private_baseline(tmp_path), tmp_path / "baseline-run")
     current = run_probe(os.getcwd(), tmp_path / "current-run")
 
-    assert current == main
+    assert current == baseline
+
+
+def test_upgrading_existing_private_database_matches_pinned_baseline(tmp_path):
+    baseline_root = materialize_private_baseline(tmp_path)
+    baseline_database = tmp_path / "baseline.sqlite"
+    upgraded_database = tmp_path / "upgraded.sqlite"
+    seed_baseline_database(baseline_root, baseline_database)
+    shutil.copy2(baseline_database, upgraded_database)
+
+    before_upgrade = snapshot_private_database(baseline_root, baseline_database)
+    after_upgrade = snapshot_private_database(os.getcwd(), upgraded_database)
+
+    assert after_upgrade == before_upgrade
