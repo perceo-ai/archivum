@@ -93,6 +93,9 @@ the script checks that the checkout is not older than what the server has.
   name, or whose name or text is not UTF-8, is reported and not sent. The rest is.
 - **Altered:** where something may be a secret but probably is not, such as the value
   after `password:`, it is replaced with `[REDACTED]` and the page is reported.
+- **This is a safety net, not a guarantee.** It misses secrets that nothing marks as one,
+  such as a password alone on its line. Never put secrets in a vault. If one gets in,
+  replace the secret itself, because Git keeps the old text.
 - **Exit code 1** means nothing was synced, or that some pages were held back; the
   output says which.
 

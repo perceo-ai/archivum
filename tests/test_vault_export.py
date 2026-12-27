@@ -231,6 +231,23 @@ def test_export_does_not_write_through_a_hard_link(world, tmp_path):
     assert outside.read_bytes() == before and b"Something new" in (world.repo / OPEN).read_bytes()
 
 
+def test_an_interrupted_export_does_not_block_the_next(world, monkeypatch):
+    def killed(*_):
+        raise KeyboardInterrupt
+
+    record(world.memory, "Billing retries twice")
+    left = world.repo / "_generated" / "summaries" / ".billing.md.new"  # what an export killed outright leaves behind
+    left.parent.mkdir(parents=True, exist_ok=True)
+    left.write_text("half")
+    with monkeypatch.context() as patch:
+        patch.setattr(export_vault.os, "replace", killed)
+        with pytest.raises(KeyboardInterrupt):
+            export_vault.export(world.repo, client(world))
+    assert [path.name for path in (world.repo / "_generated").rglob("*.new")] == [left.name]  # stopping it leaves nothing
+    export_vault.export(world.repo, client(world))
+    assert "Billing retries twice" in (left.parent / "billing.md").read_text()
+
+
 @pytest.mark.parametrize("namespace", ["owner-notes", "never-registered"])
 def test_company_text_is_not_written_into_another_vault(world, tmp_path, namespace):
     vault.issue_sync_client(world.memory, "owner-notes", "private:owner")

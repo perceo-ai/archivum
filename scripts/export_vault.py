@@ -16,6 +16,7 @@ import argparse
 import os
 import re
 import sys
+import uuid
 from pathlib import Path
 
 import httpx
@@ -49,10 +50,13 @@ def why_not(target, blob, repo):
 def replace(target, text):
     """Write beside the file and swap it in, so another hard link to the old file keeps its text."""
     target.parent.mkdir(parents=True, exist_ok=True)
-    fresh = target.with_name(f".{target.name}.new")
-    with open(fresh, "x", encoding="utf-8", newline="\n") as stream:
-        stream.write(text)
-    os.replace(fresh, target)
+    fresh = target.with_name(f".{target.name}.{uuid.uuid4().hex}.new")  # its own name, so one left by a killed export is not in the way
+    try:
+        with open(fresh, "x", encoding="utf-8", newline="\n") as stream:
+            stream.write(text)
+        os.replace(fresh, target)
+    finally:
+        fresh.unlink(missing_ok=True)
 
 
 def export(repo, client):
