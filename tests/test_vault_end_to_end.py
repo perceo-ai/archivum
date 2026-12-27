@@ -91,8 +91,10 @@ def test_ship_when(server, tmp_path):
     team, personal = new_vault(tmp_path / "hexera-brain", "hexera-brain"), new_vault(tmp_path / "notes", "owner-notes")
     team_sync = vault.issue_sync_client(memory, "hexera-brain", "company", "alice")["token"]
     personal_sync = vault.issue_sync_client(memory, "owner-notes", "private:owner")["token"]
-    bob = memory.issue_client("bob's agent", "agent", scope_id="company", user_id="bob")["token"]
-    owner = memory.issue_client("owner's agent", "agent")["token"]
+    bob, owner = memory.issue_client("bob's agent", "agent", scope_id="company", user_id="bob"), memory.issue_client("owner's agent", "agent")
+    for client, scope_id, permission in ((bob, "company", "pages"), (bob, "company", "sessions"), (owner, "private:owner", "pages")):  # the owner's approval
+        assert memory.set_permission(client["id"], permission, True, scope_id=scope_id)
+    bob, owner = bob["token"], owner["token"]
 
     # A decision page in project billing links to a reusable pattern.
     (team / "decisions" / "retry-failed-invoices.md").write_text(DECISION)

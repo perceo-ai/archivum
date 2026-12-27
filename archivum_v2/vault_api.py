@@ -62,9 +62,11 @@ def vault_routes(memory, identify, reader, audiences):
         return vault.search(memory, q, principal["scope_id"], limit=limit, project=project or None)
 
     @router.get("/v1/vault/export")
-    def export(principal=Depends(page_reader)):
-        if principal["scope_id"] != vault_export.SCOPE:
+    def export(principal=Depends(reader)):
+        if enabled(principal)["scope_id"] != vault_export.SCOPE:
             raise HTTPException(status_code=403, detail="Only company memory can be exported")
-        return {"files": vault_export.export(memory)}
+        if "sessions" not in principal["permissions"]:
+            raise HTTPException(status_code=403, detail="The export includes problem and fix records, so this token needs the sessions permission")
+        return {"files": vault_export.export(memory), "namespaces": vault.namespaces(memory, vault_export.SCOPE)}
 
     return router

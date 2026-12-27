@@ -27,9 +27,14 @@ def company_facts(memory):
     return projects
 
 
+def inert(text):
+    """On one line, so a fact cannot add headings, and without images or HTML, which Obsidian would load from anywhere."""
+    return " ".join(text.split()).replace("![", "&#33;[").replace("<", "&lt;")
+
+
 def line(fact):
     date = (fact["occurred_at"] or fact["recorded_at"])[:10]
-    return f"- {' '.join(fact['text'].split())} ({fact['handle'] or 'unknown'}, {date})"  # one line, so a fact cannot add headings
+    return f"- {inert(fact['text'])} ({fact['handle'] or 'unknown'}, {date})"
 
 
 def document(title, parts):

@@ -321,6 +321,12 @@ or replace them. A problem stays open until someone resolves it or records a fix
 it with `confirmed`. Records with similar wording in the same audience are linked, so
 a problem lists fixes from other projects as advice. The brief for a repository shows
 up to three open problems, each with one similar fix.
+
+Records need the same approval as sessions (the `sessions` permission). An agent without
+it cannot read, write or correct them, and they are left out of its recall, briefs,
+entity list and entity pages. Entity summaries never include them. For everyone else,
+records take at most half the places in a search while enough ordinary facts match.
+
 ### Vault pages (off by default)
 
 `ARCHIVUM_VAULT_AUDIENCES` turns vault pages on for `private`, `company` or both
@@ -329,22 +335,25 @@ The server then also holds markdown pages from a Git repository edited in Obsidi
 HEAD: edits replace every old section, renames move, and deleted pages leave the
 index. Pages are redacted and indexed by heading, and never sent to a model.
 
-- **Who can read a page** depends only on the sync credential and its namespace,
+- **Whose pages they are** depends only on the sync credential and its namespace,
   which belongs to one audience permanently. Nothing written in a page changes it.
+- **Reading needs the owner's approval for each token**, separately from sessions: the
+  `pages` permission, given the same way. Every agent, existing or new, starts without it,
+  and an agent without it gets the answers it got before. For a company agent, use
+  `POST /v1/company/clients/{id}/permissions`. From a signed-in browser, granting it asks
+  you to confirm it's you if you have not done so recently; withdrawing it never does.
+- **Redaction** covers more credential shapes than captures and leaves ordinary code such as
+  `max_retries = 5` alone. A sync names each page it altered or held back.
 - `GET /v1/pages?q=...&project=...` returns matching sections with the page's path,
   project, links, Git revision and Git's author name (a label, not verified). The MCP
   `recall` tools add up to five as `pages`, unless `since`, `until` or `entity` is given.
 - `scripts/export_vault.py` writes company summaries (lists of current company facts by
   project) and open problems into the vault's `_generated/` folder for you to review
-  and commit. That folder is never imported.
+  and commit. It needs a company token with the `sessions` permission, writes nothing if a
+  file has uncommitted edits, and that folder is never imported.
 
 `vault-template/` is a ready-made vault, and
 [docs/v2/vault-setup.md](docs/v2/vault-setup.md) has the setup steps.
-
-Records need the same approval as sessions (the `sessions` permission). An agent without
-it cannot read, write or correct them, and they are left out of its recall, briefs,
-entity list and entity pages. Entity summaries never include them. For everyone else,
-records take at most half the places in a search while enough ordinary facts match.
 
 ### Importing existing assistant memories
 

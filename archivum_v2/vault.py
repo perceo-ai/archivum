@@ -163,6 +163,11 @@ def register_namespace(memory, namespace, scope_id):
                          f"BEGIN DELETE FROM {index} WHERE rowid = old.id; END")
 
 
+def namespaces(memory, scope_id):
+    with memory.connect() as database:
+        return [row["namespace"] for row in database.execute("SELECT namespace FROM vault_namespaces WHERE scope_id = ? ORDER BY namespace", (require_scope(scope_id),))]
+
+
 def issue_sync_client(memory, namespace, scope_id, user_id=DEFAULT_USER):
     """A credential that can sync this namespace and do nothing else."""
     # Issued first, because that refuses an unknown member or scope, and binding a name is for ever.
