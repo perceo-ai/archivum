@@ -191,6 +191,12 @@ def test_disabled_users_cannot_authenticate_clients(memory):
     assert memory.authenticate(client["token"]) is None
 
 
+def test_owner_user_cannot_be_disabled(memory):
+    with pytest.raises(ValueError, match="owner cannot be disabled"):
+        memory.upsert_user("owner", "Owner", state="disabled", workspace_role="admin")
+    assert memory.users()[0]["state"] == "active"
+
+
 def test_private_clients_must_match_their_user_scope(memory):
     memory.upsert_user("bob", "Bob", workspace_role="member")
 

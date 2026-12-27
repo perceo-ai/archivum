@@ -371,14 +371,18 @@ class Memory:
         finally:
             database.close()
 
-    def upsert_user(self, handle, display_name, *, state="active", workspace_role="member"):
+    def upsert_user(self, handle, display_name, *, state=None, workspace_role="member"):
         if not isinstance(handle, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,62}", handle):
             raise ValueError("user handle must be lowercase letters, numbers, underscore or dash")
         if not isinstance(display_name, str) or not display_name.strip():
             raise ValueError("display_name is required")
-        if state not in ("active", "disabled") or workspace_role not in ("admin", "member"):
+        if state is not None and state not in ("active", "disabled") or workspace_role not in ("admin", "member"):
             raise ValueError("valid user state and workspace role are required")
+        if handle == DEFAULT_USER and state == "disabled":
+            raise ValueError("owner cannot be disabled")
         with self.connect() as database:
+            existing = database.execute("SELECT state FROM users WHERE id = ?", (handle,)).fetchone()
+            state = state or (existing["state"] if existing else "active")
             database.execute(
                 "INSERT INTO users(id, handle, display_name, state, workspace_role) VALUES (?, ?, ?, ?, ?) "
                 "ON CONFLICT(id) DO UPDATE SET handle = excluded.handle, display_name = excluded.display_name, "

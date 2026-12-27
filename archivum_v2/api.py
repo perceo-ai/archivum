@@ -56,7 +56,7 @@ class ClientRequest(BaseModel):
 class CompanyUserRequest(BaseModel):
     handle: str = Field(min_length=1, max_length=63)
     display_name: str = Field(min_length=1, max_length=100)
-    state: str = "active"
+    state: str | None = None
     workspace_role: str = "member"
 
 
@@ -313,6 +313,11 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
             raise HTTPException(status_code=403, detail="Private owner access required")
         return principal
 
+    def company_admin_owner(principal=Depends(private_owner)):
+        if not company_capture_enabled:
+            raise HTTPException(status_code=404, detail="Not found")
+        return principal
+
     def company_capture_repo(payload):
         if not company_capture_enabled:
             raise HTTPException(status_code=403, detail="Company capture is disabled")
@@ -346,44 +351,44 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
             raise HTTPException(status_code=404, detail="Active client not found")
         return Response(status_code=204)
 
-    @app.get("/v1/company/users", dependencies=[Depends(private_owner)])
+    @app.get("/v1/company/users", dependencies=[Depends(company_admin_owner)])
     def company_users():
         return memory.users()
 
-    @app.post("/v1/company/users", dependencies=[Depends(private_owner)])
+    @app.post("/v1/company/users", dependencies=[Depends(company_admin_owner)])
     def upsert_company_user(payload: CompanyUserRequest):
         try:
             return memory.upsert_user(payload.handle, payload.display_name, state=payload.state, workspace_role=payload.workspace_role)
         except ValueError as error:
             raise HTTPException(status_code=422, detail=str(error)) from error
 
-    @app.get("/v1/company/projects", dependencies=[Depends(private_owner)])
+    @app.get("/v1/company/projects", dependencies=[Depends(company_admin_owner)])
     def company_projects():
         return memory.projects()
 
-    @app.post("/v1/company/projects", dependencies=[Depends(private_owner)])
+    @app.post("/v1/company/projects", dependencies=[Depends(company_admin_owner)])
     def upsert_company_project(payload: CompanyProjectRequest):
         try:
             return memory.upsert_project(payload.slug, payload.label)
         except ValueError as error:
             raise HTTPException(status_code=422, detail=str(error)) from error
 
-    @app.get("/v1/company/repo-mappings", dependencies=[Depends(private_owner)])
+    @app.get("/v1/company/repo-mappings", dependencies=[Depends(company_admin_owner)])
     def company_repo_mappings():
         return memory.repo_mappings()
 
-    @app.post("/v1/company/repo-mappings", dependencies=[Depends(private_owner)])
+    @app.post("/v1/company/repo-mappings", dependencies=[Depends(company_admin_owner)])
     def upsert_company_repo_mapping(payload: CompanyRepoMappingRequest):
         try:
             return memory.map_repo(payload.repo, payload.project)
         except ValueError as error:
             raise HTTPException(status_code=422, detail=str(error)) from error
 
-    @app.get("/v1/company/capture-pause", dependencies=[Depends(private_owner)])
+    @app.get("/v1/company/capture-pause", dependencies=[Depends(company_admin_owner)])
     def company_capture_pause():
         return {"paused": memory.company_capture_paused()}
 
-    @app.post("/v1/company/capture-pause", dependencies=[Depends(private_owner)])
+    @app.post("/v1/company/capture-pause", dependencies=[Depends(company_admin_owner)])
     def set_company_capture_pause(payload: CompanyCapturePauseRequest):
         return memory.set_company_capture_paused(payload.paused)
 

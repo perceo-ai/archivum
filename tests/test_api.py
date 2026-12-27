@@ -274,7 +274,7 @@ def test_owner_administers_company_members_projects_and_repo_mappings(tmp_path):
     owner_headers = {"Authorization": f"Bearer {owner_token}"}
     company_headers = {"Authorization": f"Bearer {company_token}"}
 
-    app = create_app(memory, lambda text, candidates: [], worker=False)
+    app = create_app(memory, lambda text, candidates: [], worker=False, company_capture_enabled=True)
     with TestClient(app) as client:
         assert client.post("/v1/company/users", headers=company_headers, json={"handle": "alice", "display_name": "Alice"}).status_code == 403
         user = client.post("/v1/company/users", headers=owner_headers, json={"handle": "alice", "display_name": "Alice"}).json()
@@ -295,6 +295,35 @@ def test_owner_administers_company_members_projects_and_repo_mappings(tmp_path):
     assert [row["id"] for row in users] == ["alice", "owner"]
     assert [row["slug"] for row in projects] == ["project-a"]
     assert mappings == [mapping]
+
+
+def test_company_admin_routes_are_hidden_while_company_sharing_is_off(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    owner_token = memory.issue_client("owner", "owner")["token"]
+    owner_headers = {"Authorization": f"Bearer {owner_token}"}
+    app = create_app(memory, lambda text, candidates: [], worker=False)
+
+    with TestClient(app) as client:
+        assert client.get("/v1/company/users", headers=owner_headers).status_code == 404
+        assert client.post("/v1/company/users", headers=owner_headers, json={"handle": "alice", "display_name": "Alice"}).status_code == 404
+        assert client.get("/v1/company/projects", headers=owner_headers).status_code == 404
+        assert client.get("/v1/company/repo-mappings", headers=owner_headers).status_code == 404
+        assert client.get("/v1/company/capture-pause", headers=owner_headers).status_code == 404
+
+
+def test_company_user_update_without_state_preserves_existing_state(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    owner_token = memory.issue_client("owner", "owner")["token"]
+    owner_headers = {"Authorization": f"Bearer {owner_token}"}
+    memory.upsert_user("alice", "Alice", state="disabled", workspace_role="member")
+    app = create_app(memory, lambda text, candidates: [], worker=False, company_capture_enabled=True)
+
+    with TestClient(app) as client:
+        response = client.post("/v1/company/users", headers=owner_headers, json={"handle": "alice", "display_name": "Alice New"})
+
+    assert response.status_code == 200
+    assert response.json()["state"] == "disabled"
+    assert memory.users()[0]["state"] == "disabled"
 
 
 def test_company_capture_pause_blocks_storage_before_text_is_written(tmp_path):
