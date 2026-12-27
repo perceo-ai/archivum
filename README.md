@@ -153,6 +153,23 @@ them at once.
 - `GET /v1/sessions/{id}?before=5&after=5` returns the messages around a hit: at
   most 20 on each side and 20,000 characters in all.
 
+A machine takes part only when its agent environment sets
+`ARCHIVUM_SESSION_SEARCH=1`: the hooks then send chunks along with the repository
+and branch, and the stdio MCP server offers `search` and `get_session`. A session
+counts from its first start hook with the setting on. Text from before that, from
+a paused turn (`ARCHIVUM_OFF=1`) or copied from another session is left out. With
+the setting on, any agent token can search its audience's excerpts, not only
+facts. A hosted OAuth agent gets the two tools only if it was approved while the
+server setting was on, because only then does the approval page mention sessions.
+When the brief is asked for with a repository, it gains a "Recently here" section:
+each author's latest searchable session there, with its branch, date and opening
+request.
+
+Errors are recognised by Claude Code's error flag and by Codex's exit codes and
+script failures, as recorded from Claude Code 2.1.358 and Codex 0.155.1. Anything
+not clearly marked as failed is left out, such as a Codex script that prints only a
+failed command's text without its exit code.
+
 Both cover only the caller's audience and check it again on every request; an ID
 from another audience gives the same `404` as a missing one. Results are marked
 `untrusted`: they are records, not instructions. Chunks hold user and assistant

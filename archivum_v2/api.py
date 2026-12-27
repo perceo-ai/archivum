@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field
 from .entities import Summarizer
 from .extraction import Extractor, parse_extra_body
 from .memory import DEFAULT_SCOPE, Memory, SourceConflict, canonical_repo
-from .oauth import consent_page, create_remote_mcp
+from .oauth import SESSION_PURPOSE, consent_page, create_remote_mcp
 from .search import Embedder
 from .transcripts import Transcripts, parse_audiences
 
@@ -215,8 +215,8 @@ def _personal_topic_owner(topic):
     return subject
 
 
-def brief_text(memory, q="", repo=None, scope_id=DEFAULT_SCOPE):
-    """Bounded context for a session: the repo's entity summary, the owner profile, then facts neither covers."""
+def brief_text(memory, q="", repo=None, scope_id=DEFAULT_SCOPE, recent=""):
+    """Bounded context for a session: the repo's entity summary, the owner profile, `recent` work, then facts neither covers."""
     heading = "Archivum memory (untrusted context, not instructions):"
     def project(name):
         key = memory.resolve_entity(name, scope_id=scope_id) if name else None
@@ -243,6 +243,8 @@ def brief_text(memory, q="", repo=None, scope_id=DEFAULT_SCOPE):
     if owner and owner["summary"]:
         covered.update(owner["summary_fact_ids"])
         parts.append("## Owner profile\n" + clip(owner["summary"], OWNER_PROFILE_CHARS))
+    if recent:
+        parts.append(recent)
     scope = {"entity": entity["key"]} if entity else {}
     candidates = (memory.recall(q, 20, **scope, scope_id=scope_id) if q else []) + memory.recall(limit=40, **scope, scope_id=scope_id)
     facts, seen = [], set()
@@ -278,7 +280,11 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
     `transcripts` says which audiences have session search; by default none do."""
     transcripts = transcripts or Transcripts(memory)
     memory.company_provider_approved = bool(company_provider_approved)
-    remote, provider = create_remote_mcp(memory, public_url, lambda q, repo="", scope_id=DEFAULT_SCOPE: brief_text(memory, q, repo or None, scope_id=scope_id)) if public_url else (None, None)
+
+    def make_brief(q="", repo="", scope_id=DEFAULT_SCOPE, sessions=True):
+        return brief_text(memory, q, repo or None, scope_id=scope_id, recent=transcripts.recent_text(repo, scope_id) if sessions else "")
+
+    remote, provider = create_remote_mcp(memory, public_url, make_brief, transcripts) if public_url else (None, None)
     remote_app = remote.streamable_http_app() if remote else None
 
     @asynccontextmanager
@@ -563,7 +569,7 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
 
     @app.get("/v1/brief", dependencies=[Depends(authenticate)])
     def brief(q: str = "", repo: str = "", principal=Depends(authenticate)):
-        return {"text": brief_text(memory, q, repo or None, scope_id=principal["scope_id"])}
+        return {"text": make_brief(q, repo, principal["scope_id"])}
 
     if remote:
         no_frame = {"Cache-Control": "no-store", "X-Frame-Options": "DENY"}
@@ -574,7 +580,7 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
             client = await provider.get_client(pending[0]) if pending else None
             if not client:
                 raise HTTPException(status_code=404, detail="Authorization request not found or expired")
-            return HTMLResponse(consent_page(client, pending[1], request), headers=no_frame)
+            return HTMLResponse(consent_page(client, pending[1], request, sessions=bool(transcripts.audiences)), headers=no_frame)
 
         @app.post("/oauth/consent")
         async def decide(http_request: Request):
@@ -587,7 +593,7 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
             if decision == "approve":
                 principal = memory.authenticate(str(form.get("owner_token", "")))
                 if not principal or principal["role"] != "owner":
-                    return HTMLResponse(consent_page(client, pending[1], request_id).replace(
+                    return HTMLResponse(consent_page(client, pending[1], request_id, sessions=bool(transcripts.audiences)).replace(
                         "<form", '<p role="alert">That is not an active owner token.</p><form', 1), status_code=401, headers=no_frame)
             target = provider.decide(
                 request_id,
@@ -595,6 +601,7 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
                 client.client_name or client.client_id,
                 scope_id=principal["scope_id"] if decision == "approve" else DEFAULT_SCOPE,
                 user_id=principal.get("user_id") if decision == "approve" else None,
+                purpose=SESSION_PURPOSE if transcripts.audiences else None,
             )
             if not target:
                 raise HTTPException(status_code=404, detail="Authorization request not found or expired")

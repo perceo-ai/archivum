@@ -25,6 +25,8 @@ MAX_WINDOW = 20  # chunks on each side of a hit
 WINDOW_CHARS = 20000
 CURRENT_PROJECT_WEIGHT = 1.5
 EXCERPT_TOKENS = 40
+RECENT_AUTHORS = 4
+LABEL_CHARS = 120
 SOURCE_FIELDS = "t.author_id, t.agent, t.session_id, t.project_id, t.repo_id, t.branch, t.started_at, t.rowid AS source_order"
 
 
@@ -66,6 +68,12 @@ def ensure_index(database, scope_id):
                      f"BEGIN INSERT INTO {name}(rowid, text) VALUES (new.id, new.text); END")
     database.execute(f"CREATE TRIGGER {name}_remove AFTER DELETE ON source_chunks WHEN old.scope_id = {scope} "
                      f"BEGIN INSERT INTO {name}({name}, rowid, text) VALUES ('delete', old.id, old.text); END")
+
+
+def one_line(text, limit):
+    """Untrusted text as a single short line, so it cannot add lines or headings to a brief."""
+    text = " ".join((text or "").split())
+    return text if len(text) <= limit else text[:limit - 1].rstrip() + "…"
 
 
 class Transcripts:
@@ -284,3 +292,29 @@ class Transcripts:
         return {**origin, "chunks": [{**self._message(row), "text": row["text"]} for row in window],
                 "more_before": len(earlier) > taken[0], "more_after": len(later) > taken[1], "trust": "untrusted"}
 
+
+    def recent_text(self, repo, scope_id=DEFAULT_SCOPE):
+        """The brief's "Recently here": each author's latest searchable session in this project."""
+        if not repo or not self.enabled(scope_id):
+            return ""
+        visible, values = self._visible(scope_id)
+        with self.memory.connect() as database:
+            project, project_values = self.project_clause(database, repo, scope_id)
+            # With a single MAX(), SQLite takes the other columns from the row that holds it.
+            latest = database.execute(
+                f"SELECT t.author_id, t.agent, t.session_id, t.source_id, t.branch, MAX(t.started_at) AS at FROM transcript_sources t "
+                f"WHERE t.scope_id = ? AND {project} AND EXISTS (SELECT 1 FROM source_chunks k WHERE k.source_id = t.source_id AND {visible}) "
+                "GROUP BY t.author_id ORDER BY at DESC LIMIT ?", [scope_id, *project_values, *values, RECENT_AUTHORS]).fetchall()
+            lines = []
+            for row in latest:
+                same, same_values = "t.source_id = ?", [row["source_id"]]
+                if row["session_id"]:
+                    same, same_values = "t.session_id = ? AND t.author_id = ? AND t.agent = ?", [row["session_id"], row["author_id"], row["agent"]]
+                opening = database.execute(
+                    "SELECT k.text FROM transcript_sources t CROSS JOIN source_chunks k ON k.source_id = t.source_id "
+                    f"WHERE {visible} AND {same} AND k.role = 'user' AND substr(ltrim(k.text), 1, 1) != '<' "  # skip agent-inserted tags
+                    "ORDER BY t.started_at, t.rowid, k.seq LIMIT 1", [*values, *same_values]).fetchone()
+                author = self._origin(database, {**row, "project_id": None, "repo_id": None})["author"]
+                detail = ", ".join(part for part in (one_line(row["agent"], 20), one_line(row["branch"], 40), row["at"][:10]) if part)
+                lines.append(f"- {author} ({detail}): {one_line(opening[0], LABEL_CHARS) if opening else 'no description'}")
+        return "## Recently here\n" + "\n".join(lines) if lines else ""

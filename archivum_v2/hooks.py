@@ -8,6 +8,7 @@ import sys
 import threading
 import time
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 
 import httpx
@@ -79,6 +80,11 @@ class Spool:
                     branch TEXT, kind TEXT NOT NULL DEFAULT 'session'
                 );
                 CREATE TABLE IF NOT EXISTS queue_destinations (external_id TEXT PRIMARY KEY, destination TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS queue_chunks (external_id TEXT PRIMARY KEY, chunks TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS search_sessions (
+                    agent TEXT NOT NULL, session_id TEXT NOT NULL, scope_id TEXT NOT NULL, since TEXT,
+                    PRIMARY KEY (agent, session_id, scope_id)
+                );
                 CREATE TABLE IF NOT EXISTS paused_sessions (
                     key TEXT PRIMARY KEY, offset INTEGER NOT NULL,
                     scope_id TEXT NOT NULL DEFAULT 'private:owner',
@@ -209,6 +215,20 @@ class Spool:
                 (key, stat.st_size, scope_id, destination, session_id),
             )
 
+    def mark_searchable(self, agent, session_id, scope_id, on):
+        """Record whether a session's text may become searchable, and since when.
+
+        Turning it on again after a pause starts from now, so nothing said meanwhile is picked up.
+        """
+        with sqlite3.connect(self.path, timeout=5) as database:
+            if on:
+                database.execute(
+                    "INSERT INTO search_sessions(agent, session_id, scope_id, since) VALUES (?, ?, ?, ?) "
+                    "ON CONFLICT(agent, session_id, scope_id) DO UPDATE SET since = COALESCE(since, excluded.since)",
+                    (agent, session_id, scope_id, datetime.now(timezone.utc).isoformat()))
+            else:
+                database.execute("UPDATE search_sessions SET since = NULL WHERE agent = ? AND session_id = ?", (agent, session_id))
+
     def capture(
         self,
         agent,
@@ -224,6 +244,7 @@ class Spool:
         kind="session",
         enabled=True,
         company_enabled=False,
+        search=False,
     ):
         scope_id = require_capture_scope(scope_id)
         if kind not in ("session", "manual", "page"):
@@ -258,6 +279,10 @@ class Spool:
                 raise ValueError("session scope changed; cursor not advanced")
             if stat.st_size < offset:
                 raise ValueError("transcript shrank; cursor not advanced")
+            collector = None
+            if search:  # imported only when used, so ordinary capture depends on nothing new
+                from .session_chunks import Collector
+                collector = Collector(database, agent, session_id, scope_id)
             with path.open("rb") as transcript:
                 transcript.seek(offset)
                 texts = []
@@ -279,6 +304,8 @@ class Spool:
                         if text:
                             texts.append(text)
                             size += len(text.encode())
+                    if collector:
+                        collector.add(line, text, private_key_open)
                     if size >= 200000:
                         limited = True
                         break
@@ -302,6 +329,8 @@ class Spool:
                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                     (external_id, scope_id, project_id, repo_id, credential_id, session_id, branch, kind),
                 )
+                if collector:
+                    collector.store(database, external_id)
                 if destination:
                     database.execute("INSERT OR IGNORE INTO queue_destinations VALUES (?, ?)", (external_id, destination))
             if scope_id == DEFAULT_SCOPE and not enabled:
@@ -338,14 +367,20 @@ class Spool:
             values = (destination, scope_id, limit)
         with sqlite3.connect(self.path) as database:
             database.row_factory = sqlite3.Row
-            return [dict(row) for row in database.execute(
+            rows = [dict(row) for row in database.execute(
                 "SELECT q.external_id, q.agent, q.text, COALESCE(m.scope_id, 'private:owner') AS scope_id, "
-                "m.project_id, m.repo_id, m.client_id, m.session_id, m.branch, COALESCE(m.kind, 'session') AS kind "
+                "m.project_id, m.repo_id, m.client_id, m.session_id, m.branch, COALESCE(m.kind, 'session') AS kind, c.chunks "
                 f"FROM {queue_table} q LEFT JOIN queue_destinations d ON d.external_id = q.external_id "
                 "LEFT JOIN queue_metadata m ON m.external_id = q.external_id "
+                "LEFT JOIN queue_chunks c ON c.external_id = q.external_id "
                 f"WHERE {where} ORDER BY q.rowid LIMIT ?",
                 values,
             )]
+        for row in rows:
+            chunks = row.pop("chunks")
+            if chunks:
+                row["chunks"] = json.loads(chunks)
+        return rows
 
     def ack(self, external_id):
         with sqlite3.connect(self.path) as database:
@@ -353,6 +388,8 @@ class Spool:
             database.execute("DELETE FROM company_queue WHERE external_id = ?", (external_id,))
             database.execute("DELETE FROM queue_metadata WHERE external_id = ?", (external_id,))
             database.execute("DELETE FROM queue_destinations WHERE external_id = ?", (external_id,))
+            # Also clears chunks whose queue row an older hook version acknowledged.
+            database.execute("DELETE FROM queue_chunks WHERE external_id NOT IN (SELECT external_id FROM queue UNION ALL SELECT external_id FROM company_queue)")
 
 
 def send_pending(spool, base_url, token, scope_id=DEFAULT_SCOPE, credential_id=None):
@@ -452,6 +489,7 @@ def main():
     scope_id = os.environ.get("ARCHIVUM_SCOPE", DEFAULT_SCOPE)
     paused = os.environ.get("ARCHIVUM_OFF") == "1"
     company_enabled = os.environ.get("ARCHIVUM_COMPANY_CAPTURE") == "1"
+    search = os.environ.get("ARCHIVUM_SESSION_SEARCH") == "1"
     spool = Spool(Path(os.environ.get("ARCHIVUM_SPOOL", "~/.local/share/archivum-v2/spool.sqlite")).expanduser())
     policy = {
         "scope_id": scope_id,
@@ -462,6 +500,11 @@ def main():
         "company_enabled": company_enabled,
     }
     try:
+        if event.get("session_id") and (operation == "start" or paused or not search):
+            try:
+                spool.mark_searchable(agent, event["session_id"], scope_id, search and not paused)
+            except sqlite3.Error:
+                search = False  # never let search get in the way of capture or the brief
         if scope_id == "company" and company_enabled:
             require_company_checkout(event.get("cwd") or "", policy["repo_id"])
         if operation == "start" and event.get("transcript_path") and event.get("session_id"):
@@ -482,6 +525,11 @@ def main():
         if operation == "stop":
             if not event.get("transcript_path") or not event.get("session_id"):
                 raise ValueError("missing transcript path or session id")
+            if search and scope_id == DEFAULT_SCOPE:
+                from .session_chunks import git_branch, repo_identity
+                cwd = event.get("cwd") or ""
+                policy["repo_id"] = policy["repo_id"] or repo_identity(git_files(Path(cwd))[1] if cwd else None)
+                policy["branch"] = policy["branch"] or (git_branch(cwd) if cwd else None)
             capture_all(
                 spool,
                 agent,
@@ -490,6 +538,7 @@ def main():
                 base_url or None,
                 **policy,
                 enabled=not paused,
+                search=search,
             )
         if paused:
             print("{}")
