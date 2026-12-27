@@ -83,6 +83,14 @@ def require_scope(scope_id):
     return scope_id
 
 
+def canonical_repo(value):
+    canonical = (value or "").strip().lower().rstrip("/").removesuffix(".git")
+    canonical = canonical.removeprefix("https://").removeprefix("http://").removeprefix("ssh://").removeprefix("git@")
+    if ":" in canonical and "/" in canonical:
+        canonical = canonical.replace(":", "/", 1)
+    return canonical
+
+
 class Memory:
     def __init__(self, path):
         self.path = Path(path)
@@ -383,7 +391,7 @@ class Memory:
         project = self.project(project_slug_or_id)
         if not project:
             raise ValueError("unknown project")
-        canonical = canonical_host_owner_repo.strip().lower().removeprefix("https://").removeprefix("git@").removesuffix(".git")
+        canonical = canonical_repo(canonical_host_owner_repo)
         with self.connect() as database:
             database.execute(
                 "INSERT INTO repo_mappings(canonical_host_owner_repo, project_id, created_at) VALUES (?, ?, ?) "
@@ -394,9 +402,13 @@ class Memory:
         return dict(row)
 
     def repo_mapping(self, canonical_host_owner_repo):
-        canonical = (canonical_host_owner_repo or "").strip().lower().removeprefix("https://").removesuffix(".git")
+        canonical = canonical_repo(canonical_host_owner_repo)
         with self.connect() as database:
             row = database.execute("SELECT * FROM repo_mappings WHERE canonical_host_owner_repo = ?", (canonical,)).fetchone()
+            if not row and canonical and "/" not in canonical:
+                matches = [candidate for candidate in database.execute("SELECT * FROM repo_mappings")
+                           if normalize_name(candidate["canonical_host_owner_repo"]) == normalize_name(canonical)]
+                row = matches[0] if len(matches) == 1 else None
         return dict(row) if row else None
 
     def capture(

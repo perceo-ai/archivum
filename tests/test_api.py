@@ -265,7 +265,7 @@ def test_company_project_brief_and_project_filter_include_attribution(tmp_path):
     project_a = memory.upsert_project("project-a", "Project A")
     project_b = memory.upsert_project("project-b", "Project B")
     memory.map_repo("github.com/hexera/project-a", "project-a")
-    memory.map_repo("github.com/hexera/project-b", "project-b")
+    memory.map_repo("git@github.com:hexera/project-b.git", "project-b")
     company = memory.issue_client("company", "agent", scope_id="company", user_id="bob")
     headers = {"Authorization": f"Bearer {company['token']}"}
 
@@ -277,8 +277,9 @@ def test_company_project_brief_and_project_filter_include_attribution(tmp_path):
     app = create_app(memory, lambda text, candidates: [], worker=False)
     with TestClient(app) as client:
         narrowed = client.get(f"/v1/facts?q=retry&project={project_b['slug']}", headers=headers).json()
-        text = client.get("/v1/brief?q=retry&repo=github.com/hexera/project-b", headers=headers).json()["text"]
+        text = client.get("/v1/brief?q=retry&repo=project-b", headers=headers).json()["text"]
 
+    assert memory.repo_mapping("github.com/hexera/project-b")["project_id"] == project_b["id"]
     assert [fact["project_id"] for fact in narrowed] == [project_b["id"]]
     assert "Project B has an open retry timeout problem" in text
     assert "Project A fix: queue retries use capped jitter" in text
