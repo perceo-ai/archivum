@@ -95,6 +95,45 @@ class Spool:
             database.execute("INSERT OR IGNORE INTO settings VALUES ('machine', ?)", (uuid.uuid4().hex,))
         self.path.chmod(0o600)
 
+    @staticmethod
+    def _cursor_key(agent, session_id, path):
+        path = Path(path)
+        stat = path.stat()
+        key = hashlib.sha256(f"{agent}:{session_id}:{path.resolve()}:{stat.st_dev}:{stat.st_ino}".encode()).hexdigest()
+        return key, stat
+
+    def mark_session(
+        self,
+        agent,
+        session_id,
+        path,
+        destination=None,
+        *,
+        scope_id=DEFAULT_SCOPE,
+        project_id=None,
+        repo_id=None,
+        credential_id=None,
+        branch=None,
+        company_enabled=False,
+    ):
+        scope_id = require_capture_scope(scope_id)
+        if scope_id == "company" and (not destination or not project_id or not repo_id or not credential_id):
+            raise ValueError("company capture requires destination, project, repo and credential policy")
+        if scope_id == "company" and not company_enabled:
+            raise ValueError("company capture is disabled")
+        key, stat = self._cursor_key(agent, session_id, path)
+        with sqlite3.connect(self.path, timeout=5) as database:
+            database.execute("BEGIN IMMEDIATE")
+            row = database.execute("SELECT scope_id, destination, session_id FROM cursors WHERE key = ?", (key,)).fetchone()
+            legacy_private_cursor = row and row[0] == DEFAULT_SCOPE and row[1] is None and row[2] is None and scope_id == DEFAULT_SCOPE and destination is None
+            if row and not legacy_private_cursor and (row[0] != scope_id or row[1] != destination or row[2] != session_id):
+                raise ValueError("session scope changed; cursor not advanced")
+            database.execute(
+                "INSERT INTO cursors(key, offset, scope_id, destination, session_id, private_key_open) VALUES (?, ?, ?, ?, ?, 0) "
+                "ON CONFLICT(key) DO UPDATE SET offset = excluded.offset, scope_id = excluded.scope_id, destination = excluded.destination, session_id = excluded.session_id",
+                (key, stat.st_size, scope_id, destination, session_id),
+            )
+
     def capture(
         self,
         agent,
@@ -109,19 +148,23 @@ class Spool:
         branch=None,
         kind="session",
         enabled=True,
+        company_enabled=False,
     ):
         scope_id = require_capture_scope(scope_id)
         if kind not in ("session", "manual", "page"):
             raise ValueError("source kind must be session, manual or page")
         if scope_id == "company" and (not destination or not project_id or not repo_id or not credential_id):
             raise ValueError("company capture requires destination, project, repo and credential policy")
+        if scope_id == "company" and not company_enabled:
+            raise ValueError("company capture is disabled")
         path = Path(path)
-        stat = path.stat()
-        key = hashlib.sha256(f"{agent}:{session_id}:{path.resolve()}:{stat.st_dev}:{stat.st_ino}".encode()).hexdigest()
+        key, stat = self._cursor_key(agent, session_id, path)
         with sqlite3.connect(self.path, timeout=5) as database:
             database.execute("BEGIN IMMEDIATE")
             machine = database.execute("SELECT value FROM settings WHERE key = 'machine'").fetchone()[0]
             row = database.execute("SELECT offset, private_key_open, scope_id, destination, session_id FROM cursors WHERE key = ?", (key,)).fetchone()
+            if scope_id == "company" and row is None:
+                raise ValueError("company capture requires start marker; cursor not advanced")
             offset = row[0] if row else 0
             private_key_open = bool(row[1]) if row else False
             legacy_private_cursor = row and row[2] == DEFAULT_SCOPE and row[3] is None and row[4] is None and scope_id == DEFAULT_SCOPE and destination is None
@@ -180,17 +223,17 @@ class Spool:
             )
             return limited and end < stat.st_size
 
-    def pending(self, destination=None, limit=-1, scope_id=DEFAULT_SCOPE):
+    def pending(self, destination=None, limit=-1, scope_id=DEFAULT_SCOPE, credential_id=None):
         """Queued chunks bound to this destination.
 
         Private replay may include legacy destination-less chunks. Company replay requires an
-        explicit company queue row and matching destination so old private rows cannot be
-        uploaded with a company credential.
+        explicit company queue row, matching destination and matching credential so old private
+        rows or another company user's rows cannot be uploaded with a company credential.
         """
         scope_id = require_capture_scope(scope_id)
         if scope_id == "company":
-            where = "d.destination = ? AND COALESCE(m.scope_id, 'private:owner') = ?"
-            values = (destination, scope_id, limit)
+            where = "d.destination = ? AND COALESCE(m.scope_id, 'private:owner') = ? AND m.client_id = ?"
+            values = (destination, scope_id, credential_id, limit)
         else:
             where = "(d.destination IS NULL OR d.destination = ?) AND COALESCE(m.scope_id, 'private:owner') = ?"
             values = (destination, scope_id, limit)
@@ -212,9 +255,9 @@ class Spool:
             database.execute("DELETE FROM queue_destinations WHERE external_id = ?", (external_id,))
 
 
-def send_pending(spool, base_url, token, scope_id=DEFAULT_SCOPE):
+def send_pending(spool, base_url, token, scope_id=DEFAULT_SCOPE, credential_id=None):
     with httpx.Client(timeout=2) as client:
-        for item in spool.pending(base_url, limit=5, scope_id=scope_id):
+        for item in spool.pending(base_url, limit=5, scope_id=scope_id, credential_id=credential_id):
             response = client.post(f"{base_url}/v1/sources", headers={"Authorization": f"Bearer {token}"}, json=item)
             response.raise_for_status()
             spool.ack(item["external_id"])
@@ -285,8 +328,19 @@ def main():
     token = os.environ.get("ARCHIVUM_TOKEN", "")
     scope_id = os.environ.get("ARCHIVUM_SCOPE", DEFAULT_SCOPE)
     paused = os.environ.get("ARCHIVUM_OFF") == "1"
+    company_enabled = os.environ.get("ARCHIVUM_COMPANY_CAPTURE") == "1"
     spool = Spool(Path(os.environ.get("ARCHIVUM_SPOOL", "~/.local/share/archivum-v2/spool.sqlite")).expanduser())
+    policy = {
+        "scope_id": scope_id,
+        "project_id": os.environ.get("ARCHIVUM_PROJECT_ID") or None,
+        "repo_id": os.environ.get("ARCHIVUM_REPO_ID") or None,
+        "credential_id": os.environ.get("ARCHIVUM_CLIENT_ID") or None,
+        "branch": os.environ.get("ARCHIVUM_BRANCH") or None,
+        "company_enabled": company_enabled,
+    }
     try:
+        if operation == "start" and scope_id == "company" and company_enabled and event.get("transcript_path") and event.get("session_id"):
+            spool.mark_session(agent, event["session_id"], event["transcript_path"], base_url or None, **policy)
         if operation == "stop":
             if not event.get("transcript_path") or not event.get("session_id"):
                 raise ValueError("missing transcript path or session id")
@@ -296,11 +350,7 @@ def main():
                 event["session_id"],
                 event["transcript_path"],
                 base_url or None,
-                scope_id=scope_id,
-                project_id=os.environ.get("ARCHIVUM_PROJECT_ID") or None,
-                repo_id=os.environ.get("ARCHIVUM_REPO_ID") or None,
-                credential_id=os.environ.get("ARCHIVUM_CLIENT_ID") or None,
-                branch=os.environ.get("ARCHIVUM_BRANCH") or None,
+                **policy,
                 enabled=not paused,
             )
         if paused:
@@ -315,7 +365,7 @@ def main():
             lookup = threading.Thread(target=lambda: found.append(repo_name(cwd)), daemon=True)
             lookup.start()
             deadline = time.monotonic() + REPO_LOOKUP_SECONDS
-        send_pending(spool, base_url, token, scope_id=scope_id)
+        send_pending(spool, base_url, token, scope_id=scope_id, credential_id=policy["credential_id"])
         if operation == "start":
             params = {"q": Path(cwd).name}
             lookup.join(max(0.0, deadline - time.monotonic()))
