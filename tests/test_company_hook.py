@@ -261,6 +261,42 @@ def test_text_the_editor_adds_to_a_typed_message_is_not_shared(company, added):
     assert shared(company) == ["user: why is <b> bold?", "assistant: answer"]
 
 
+REMINDER = "<system-reminder>\ndear diary\n</system-reminder>"
+SELECTION = "<ide_selection>dear diary</ide_selection>"
+
+
+@pytest.mark.parametrize("content", [
+    [{"type": "text", "text": REMINDER}, {"type": "text", "text": "work two"}],
+    [{"type": "text", "text": f"work two\n{REMINDER}"}],
+    f"work two\n{REMINDER}",
+    f"{REMINDER}\nwork two",
+    f"{SELECTION}\nwork two\n{REMINDER}",
+    f"work{SELECTION} two",
+    f"work two\n<ide_selection>dear <system-reminder>x</system-reminder> diary</ide_selection>",
+    f"work two\n<SYSTEM-REMINDER>dear diary</SYSTEM-REMINDER>",
+])
+def test_added_blocks_inside_a_typed_message_are_not_shared(company, content):
+    session = Session(company).open()
+    session.hook("prompt")
+    session.write(content)
+    session.write("answer", role="assistant")
+    session.hook("stop")
+    assert [" ".join(text.split()) for text in shared(company)] == ["user: work two", "assistant: answer"]
+
+
+@pytest.mark.parametrize("content", [
+    "work two\n<system-reminder>dear diary",
+    "work two\n<ide_selection>dear</ide_selection> diary</ide_selection>",
+    "work two\n<ide_selection>dear <ide_selection>x</ide_selection> diary</ide_selection>",
+])
+def test_an_added_block_without_a_clear_end_skips_its_turn(company, content):
+    session = Session(company).open()
+    session.turn(content, reply="answer")
+    assert shared(company) == []
+    session.turn("work three")
+    assert shared(company) == ["user: work three"]
+
+
 def test_a_codex_message_mixed_with_editor_context_skips_its_turn(company):
     session = Session(company, agent="codex").open()
     session.turn("# Context from my IDE setup:\n\n## Active selection of the file:\ndear diary\n\n## My request for Codex:\nhelp")

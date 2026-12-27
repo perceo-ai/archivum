@@ -31,7 +31,8 @@ CLOCK_SLACK = 10.0  # seconds a record may predate the hook that ran for it
 REPLY_WAIT = 2.0  # seconds Stop waits for the last reply, which Claude Code may write just after it
 NEW_SESSION = ("startup", "clear")
 COMMAND_TEXT = ("<command-", "<local-command-", "[Request interrupted by user")
-EDITOR_TEXT = ("<ide_", "<terminal ", "<browser ")  # blocks the Claude Code editor extension puts before the typed text
+# Blocks that Claude Code and its editor extension add to what the person typed.
+ADDED_TAG = re.compile(r"<(/?)(system-reminder|ide_\w+|(?:terminal|browser)(?=[\s>]))", re.IGNORECASE)
 CODEX_EDITOR_TEXT = ("# Context from my IDE setup:", "## My request for Codex:")  # headings within the typed text
 OWN_ORIGINS = (None, "human", "auto-continuation")  # anything else came from outside the conversation
 
@@ -99,6 +100,25 @@ def record_time(record):
         return None
 
 
+def without_added(text):
+    """The text without added blocks, or None when it is not certain where one ends."""
+    kept, position, inside, seen = [], 0, None, set()
+    for tag in ADDED_TAG.finditer(text):
+        name = tag[2].lower()
+        if inside is None:
+            if tag[1] or name in seen:  # the end of a block may have been part of its content
+                return None
+            kept.append(text[position:tag.start()])
+            inside = name
+            seen.add(name)
+        elif name == inside:
+            end = text.find(">", tag.end())
+            if not tag[1] or end < 0:
+                return None
+            inside, position = None, end + 1
+    return None if inside else "".join((*kept, text[position:]))
+
+
 def typed(record):
     """The record without text the agent added in the user's name, or None if it does not say who wrote it.
 
@@ -123,8 +143,11 @@ def typed(record):
     if origin or source:
         content = record["message"].get("content")
         blocks = content if isinstance(content, list) else [{"type": "text", "text": content}]
-        return {**record, "message": {**record["message"], "content": [
-            block for block in blocks if not (isinstance(block, dict) and str(block.get("text")).lstrip().startswith(EDITOR_TEXT))]}}
+        blocks = [{**block, "text": without_added(block["text"])} if isinstance(block, dict) and isinstance(block.get("text"), str) else block
+                  for block in blocks]
+        if any(isinstance(block, dict) and block.get("text", "") is None for block in blocks):
+            return None
+        return {**record, "message": {**record["message"], "content": blocks}}
     return {} if message_text(record).startswith(COMMAND_TEXT) else None
 
 
