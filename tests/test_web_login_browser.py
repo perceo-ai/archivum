@@ -1,0 +1,195 @@
+from types import SimpleNamespace
+
+import pytest
+
+from browser import Device, chromium, new_memory, serve
+from test_oauth import REDIRECT
+
+SIGN_IN = "Sign in with"
+
+
+@pytest.fixture
+def web(tmp_path):
+    memory, token = new_memory(tmp_path / "brain.sqlite")
+    source = memory.capture("claude", "s1", "Synthetic session about the lighthouse project")
+    memory.apply(source, [{"text": "Lighthouse deploys to walnut", "topic": "project:lighthouse:deployment"},
+                          {"text": "<img src=x onerror=window.hacked=1> is stored text", "topic": "owner:note"}])
+    with serve(memory) as origin, chromium() as browser:
+        yield SimpleNamespace(memory=memory, token=token, origin=origin, browser=browser, device=lambda size="phone", **options: Device(browser, size, **options))
+
+
+def use_token(web, device):
+    page = device.page
+    page.goto(web.origin)
+    page.get_by_text("Use owner token").wait_for()
+    if not page.get_by_label("Owner token").is_visible():
+        page.get_by_text("Use owner token").click()
+    page.get_by_label("Owner token").fill(web.token)
+    page.get_by_role("button", name="Open memory").click()
+    page.get_by_role("heading", name="Good to see you").wait_for()
+
+
+def add_passkey(device):
+    device.page.get_by_role("button", name="Add Face ID or Touch ID").click()
+    device.page.get_by_text("Passkey added").first.wait_for()
+
+
+def open_menu(page, size, name):
+    if size == "phone":
+        page.get_by_role("button", name="Menu").click()
+    page.get_by_role("link", name=name, exact=True).click()
+
+
+def clean(device):
+    assert device.errors == []
+    page = device.page
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), "page scrolls sideways"
+    assert page.evaluate("window.hacked === undefined")
+    if page.viewport_size["width"] > 860 and page.locator("#main").is_visible():
+        menu, main = page.locator("#sidebar").bounding_box(), page.locator("#main").bounding_box()
+        assert menu["x"] == 0 and main["y"] == 0 and main["x"] == menu["width"] == 264
+
+
+@pytest.mark.parametrize("size", ["phone", "desktop"])
+def test_token_once_then_face_id(web, size):
+    first = web.device(size)
+    first.page.goto(web.origin)
+    first.shot(f"login-1-first-time-{size}")
+    use_token(web, first)
+    first.shot(f"login-2-add-passkey-{size}")
+    add_passkey(first)
+    first.page.reload()
+    first.page.get_by_role("heading", name="Good to see you").wait_for()  # still signed in
+    clean(first)
+
+    second = web.device(size)
+    second.sync_passkeys_from(first)
+    second.page.goto(web.origin)
+    second.page.get_by_role("button", name=SIGN_IN).wait_for()
+    assert not second.page.get_by_label("Owner token").is_visible()
+    second.shot(f"login-3-sign-in-{size}")
+    second.page.get_by_role("button", name=SIGN_IN).click()
+    second.page.get_by_role("heading", name="Good to see you").wait_for()
+    clean(second)
+    for device in (first, second):
+        assert not any(web.token in url for url in device.urls)
+        stored = device.page.evaluate("JSON.stringify([{...localStorage}, {...sessionStorage}, document.cookie])")
+        assert web.token not in stored and "archivum=" not in stored
+
+
+@pytest.mark.parametrize("size", ["phone", "desktop"])
+def test_link_signs_in_a_new_device_once(web, size):
+    owner = web.device("desktop" if size == "phone" else "phone")
+    use_token(web, owner)
+    open_menu(owner.page, "phone" if size == "desktop" else "desktop", "Devices")
+    owner.page.get_by_role("button", name="Sign in another device").click()
+    link = owner.page.get_by_label("One-time link").input_value()
+    assert owner.page.get_by_alt_text("QR code").evaluate("image => image.complete && image.naturalWidth > 0")
+    owner.shot(f"login-4-new-device-link-{'desktop' if size == 'phone' else 'phone'}")
+
+    new = web.device(size)
+    new.page.goto(link)
+    new.page.get_by_role("button", name="Sign in on this device").wait_for()
+    assert "link=" not in new.page.url and new.page.evaluate("history.length") <= 2
+    new.shot(f"login-5-open-link-{size}")
+    new.page.get_by_role("button", name="Sign in on this device").click()
+    new.page.get_by_role("heading", name="Good to see you").wait_for()
+    owner.page.get_by_text("New device signed in").first.wait_for()
+    add_passkey(new)
+    code = link.split("link=")[1]
+    assert not any(code in url for url in new.urls if "#" not in url)
+    clean(new)
+
+    late = web.device(size)
+    late.page.goto(link)
+    late.page.get_by_role("button", name="Sign in on this device").click()
+    late.page.get_by_text("expired or was already used").wait_for()
+
+
+@pytest.mark.parametrize("size", ["phone", "desktop"])
+def test_devices_can_be_seen_and_signed_out(web, size):
+    first, second = web.device(size), web.device("desktop")
+    use_token(web, first)
+    add_passkey(first)
+    use_token(web, second)
+    page = first.page
+    open_menu(page, size, "Devices")
+    page.get_by_text("This device", exact=True).wait_for()
+    first.shot(f"login-6-devices-{size}")
+    page.on("dialog", lambda dialog: dialog.accept())
+    page.get_by_role("button", name="Sign out everywhere else").click()
+    page.get_by_text("Signed out everywhere else").first.wait_for()
+    second.page.reload()
+    second.page.get_by_role("button", name=SIGN_IN).wait_for()
+    clean(first)
+
+
+@pytest.mark.parametrize("size", ["phone", "desktop"])
+def test_sensitive_actions_ask_for_a_fresh_check(web, size):
+    device = web.device(size)
+    use_token(web, device)
+    add_passkey(device)
+    with web.memory.connect() as database:
+        database.execute("UPDATE web_sessions SET verified_at = 0")
+    page = device.page
+    open_menu(page, size, "Agents")
+    page.get_by_role("button", name="New agent token").click()
+    page.get_by_label("Name").fill("laptop")
+    page.get_by_role("button", name="Create token").click()
+    page.get_by_role("heading", name="Confirm it's you").wait_for()
+    device.shot(f"login-7-confirm-{size}")
+    page.get_by_role("dialog", name="Confirm it's you").get_by_role("button", name="Use Face ID or Touch ID").click()
+    page.get_by_text("Copy this token").wait_for()
+    clean(device)
+
+
+@pytest.mark.parametrize("size", ["phone", "desktop"])
+def test_agent_approval_uses_face_id_even_when_signed_in(web, size):
+    import httpx
+    device = web.device(size)
+    use_token(web, device)
+    add_passkey(device)
+    client = httpx.post(f"{web.origin}/register", json={"client_name": "Example Agent", "redirect_uris": [REDIRECT], "token_endpoint_auth_method": "none",
+                                                      "grant_types": ["authorization_code", "refresh_token"]}).json()["client_id"]
+    query = httpx.QueryParams(response_type="code", client_id=client, redirect_uri=REDIRECT, code_challenge="x" * 43, code_challenge_method="S256", state="s", resource=f"{web.origin}/mcp")
+    page = device.page
+    page.goto(f"{web.origin}/authorize?{query}")
+    page.get_by_text("agent.example").wait_for()
+    device.shot(f"login-8-approve-agent-{size}")
+    clean(device)
+    device.cdp.send("WebAuthn.setUserVerified", {"authenticatorId": device.authenticator, "isUserVerified": False})
+    page.get_by_role("button", name="Approve with your passkey").click()
+    page.get_by_text("Cancelled").wait_for()
+    assert not any(url.startswith(REDIRECT) for url in device.urls)
+    device.cdp.send("WebAuthn.setUserVerified", {"authenticatorId": device.authenticator, "isUserVerified": True})
+    with page.expect_request(lambda request: request.url.startswith(REDIRECT)) as back:  # .example never resolves
+        page.get_by_role("button", name="Approve with your passkey").click()
+    assert "code=" in back.value.url
+
+
+def test_every_page_is_reachable_on_a_phone(web):
+    device = web.device("phone")
+    use_token(web, device)
+    page = device.page
+    device.shot("menu-closed-phone")
+    page.get_by_role("button", name="Menu").click()
+    device.shot("menu-open-phone")
+    page.keyboard.press("Escape")
+    page.get_by_role("link", name="Sources", exact=True).wait_for(state="hidden")
+    for name in ("Search", "Sources", "History", "Agents", "Devices", "Overview"):
+        open_menu(page, "phone", name)
+        page.get_by_role("heading", level=1).wait_for()
+        clean(device)
+
+
+def test_signing_out_and_ending_a_session_elsewhere_return_to_the_login(web):
+    device = web.device("desktop")
+    use_token(web, device)
+    device.page.get_by_role("button", name="Sign out").click()
+    device.page.get_by_label("Owner token").wait_for()
+    use_token(web, device)
+    with web.memory.connect() as database:
+        database.execute("DELETE FROM web_sessions")
+    open_menu(device.page, "desktop", "Agents")
+    device.page.get_by_text("You were signed out").wait_for()
+    clean(device)

@@ -67,8 +67,9 @@ Set `ARCHIVUM_DB` to choose the database; the default is
 It refuses to create another owner while one is active. Open
 `http://127.0.0.1:8474/`, enter the owner token, and browse current
 facts, source status and history. The console has a page per entity with its summary and dated facts, search with date and entity filters (⌘K jumps anywhere), sources with their extraction status, fact history, and the agents that hold tokens, which you can revoke. Corrections preserve history; deleting a source
-removes facts with no other supporting source. The token stays in the page's memory, not browser
-storage. The service processes pending sources on a 30-second cycle. Long
+removes facts with no other supporting source. Opened this way, the token stays in the page's
+memory, not browser storage; to stay signed in, see
+[Signing in with a passkey](#signing-in-with-a-passkey). The service processes pending sources on a 30-second cycle. Long
 sources are extracted in pieces of up to 50,000 characters, saving progress after each,
 while the stored source stays whole. Failures remain visible and are retried: once
 on the next cycle, then after waits that double up to an hour. An unreachable provider
@@ -96,6 +97,39 @@ lowercased and trimmed, spaces become hyphens, and common aliases (`user:` to
 `owner:`, `server:` to `machine:`, `repo:` to `project:`) are mapped. A vague or
 malformed topic such as `general` or `infrastructure` is stored as null; the fact
 itself is kept.
+
+### Signing in with a passkey
+
+With `ARCHIVUM_PUBLIC_URL` set (see [Remote MCP with OAuth](#remote-mcp-with-oauth-for-instinct-and-other-hosted-agents)),
+the console at that address signs you in with Face ID, Touch ID or another passkey:
+
+1. Once, on any device: open the address, paste the owner token and choose **Add Face ID or Touch ID**.
+   A passkey saved in iCloud Keychain also works on your other Apple devices.
+2. From then on: **Sign in with Face ID or Touch ID**. The browser stays signed in until it has not
+   been used for 30 days, or for 180 days in total.
+3. A device without the passkey: on a signed-in browser open **Devices**, then **Sign in another
+   device**, and scan the code. It works once, for 3 minutes. The new device can then add its own passkey.
+
+**Devices** lists every signed-in browser and passkey. You can sign out one or all others, and removing a
+passkey signs out every browser it opened. If all passkeys are lost, sign in with the owner token. If that is
+lost too, someone with access to the server has to revoke the old owner and run bootstrap again.
+
+Adding or removing a passkey, making a link, issuing a token, revoking an owner token and deleting a source
+ask for the passkey or owner token again if the last check is over 5 minutes old. Approving an OAuth agent
+always asks, for that one request; being signed in is not enough.
+
+The cookie is `HttpOnly`, `Secure` and `SameSite=Strict`, and only a hash of it is stored. Changes made with it
+must come from the `ARCHIVUM_PUBLIC_URL` origin; `Host` and forwarded headers are not trusted for this. Ten wrong
+owner tokens or links from one address within 5 minutes block further tries from it; passkeys keep working, so
+nobody can lock you out by guessing. If the TLS proxy or tunnel runs on another machine, set `FORWARDED_ALLOW_IPS`
+to its address so uvicorn sees real client addresses; otherwise all visitors share one limit.
+
+Changing the public host name makes existing passkeys unusable: sign in with the owner token and add new ones.
+Passkeys (public keys only), session hashes and link hashes are in the tables `web_passkeys`, `web_sessions` and
+`web_links`. They are created when missing and do not change the schema version. Older code that supports the
+database's version ignores them, so after a rollback the owner token is the way in, and upgrading again brings back
+passkeys and unexpired sessions. To drop all sessions while rolled back, run `DELETE FROM web_sessions` on the
+stopped database. Restoring a backup also restores the passkeys and sessions it held; review **Devices** afterwards.
 
 ### Recall, entities and summaries
 
@@ -235,7 +269,7 @@ then restart. The server then also serves OAuth discovery
 
 To connect an agent, give it `https://<your address>/mcp` as the MCP server URL.
 It registers itself and opens Archivum's consent page, which names the agent and
-the host it will return to. Paste your **owner token** there and approve. Check
+the host it will return to. Approve with your **passkey** or **owner token**. Check
 that host before approving: anyone can register a client, and approval is what
 grants access. Approval creates an agent client listed in the owner console as
 `oauth: <agent name>`; revoking it there immediately ends that agent's access

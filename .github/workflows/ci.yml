@@ -22,4 +22,5 @@ jobs:
           python-version: "3.12"
       - uses: astral-sh/setup-uv@v5
       - run: uv sync --locked --group dev
+      - run: uv run --locked --group dev playwright install --with-deps --only-shell chromium
       - run: uv run --locked --group dev python -m pytest -c pyproject.toml tests -q

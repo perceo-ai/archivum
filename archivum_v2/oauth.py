@@ -2,8 +2,8 @@
 
 The MCP SDK provides the OAuth routes (metadata, dynamic registration, authorize,
 token, revoke). This module supplies the storage behind them and the one page
-the SDK leaves to the server: the owner approving a client. The owner approves
-by entering their owner token, since there are no passwords. Each approval
+the SDK leaves to the server: the owner approving a client, with a passkey used
+for that request or with their owner token (being signed in is not enough). Each approval
 creates an ordinary agent client, so it appears in the owner console and
 revoking it there revokes every token issued through it.
 """
@@ -184,20 +184,41 @@ class MemoryOAuthProvider:
             database.execute("DELETE FROM oauth_tokens WHERE token_hash = ?", (digest(token.token),))
 
 
-def consent_page(client, params, request_id):
+CONSENT_STYLE = """
+:root { color-scheme: light dark; --bg: #fbfaf8; --panel: #fff; --text: #1d1b18; --muted: #6a655d; --border: #d6d0c6; --accent: #7f6033; --ink: #fff; --bad: #b3261e; }
+@media (prefers-color-scheme: dark) { :root { --bg: #0b0b0c; --panel: #111113; --text: #ececef; --muted: #9b9ba4; --border: #34343b; --accent: #d9c3a0; --ink: #1a150d; --bad: #f07a7a; } }
+* { box-sizing: border-box; } body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 20px; background: var(--bg); color: var(--text); font: 16px/1.5 system-ui, sans-serif; }
+main { width: min(440px, 100%); background: var(--panel); border: 1px solid var(--border); border-radius: 16px; padding: 28px; overflow-wrap: anywhere; }
+h1 { margin: 0 0 12px; font-size: 22px; line-height: 1.25; } p, ul { margin: 0 0 14px; } ul { padding-left: 20px; } .muted { color: var(--muted); font-size: 14px; }
+.host { display: block; padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; font-weight: 600; margin-top: 6px; }
+button, input { width: 100%; min-height: 46px; border-radius: 10px; border: 1px solid var(--border); font: inherit; color: inherit; background: transparent; padding: 0 12px; }
+button { cursor: pointer; margin-top: 10px; } button.primary { background: var(--accent); border-color: var(--accent); color: var(--ink); font-weight: 600; }
+summary { cursor: pointer; padding: 12px 0; } [role=alert] { color: var(--bad); }
+"""
+
+
+def consent_page(client, params, request_id, passkeys=False, error=""):
     name = html.escape(client.client_name or client.client_id)
     target = html.escape(urlparse(str(params.redirect_uri)).netloc or str(params.redirect_uri))
-    return f"""<!doctype html><meta charset="utf-8"><title>Connect to Archivum</title>
-<body style="font-family: system-ui; max-width: 32rem; margin: 4rem auto">
-<h1>Connect {name}?</h1>
-<p><strong>{name}</strong> wants to read and add to your memory. After you approve, it is sent back to <code>{target}</code>.</p>
-<p>It will be able to read every current fact and submit new sources. It cannot correct or delete anything.
-You can revoke it later from the owner console, where it is listed as <code>oauth: {name}</code>.</p>
-<form method="post" action="/oauth/consent">
+    token_form = """<label class="muted">Owner token <input type="password" name="owner_token" autocomplete="off" required></label>
+<button name="decision" value="approve" class="{}">Approve with owner token</button>"""
+    if passkeys:
+        approve = ("""<button type="button" id="approve-passkey" class="primary">Approve with your passkey</button>
+<details><summary class="muted">Use the owner token instead</summary>""" + token_form.format("") + "</details>")
+    else:
+        approve = token_form.format("primary")
+    return f"""<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Connect to Archivum</title><style>{CONSENT_STYLE}</style>
+<body><main><h1>Connect {name}?</h1>
+<p>Something calling itself <strong>{name}</strong> wants to use your memory. If you approve, it is sent back to:<span class="host">{target}</span></p>
+<ul><li>It can read every current fact and add new sources.</li><li>It cannot correct or delete anything.</li></ul>
+<p class="muted">Deny it if you did not just start this yourself, or do not know that address. You can revoke it later under Agents, as <code>oauth: {name}</code>.</p>
+<p role="alert" id="consent-error">{html.escape(error)}</p>
+<form method="post" action="/oauth/consent" id="consent">
 <input type="hidden" name="request" value="{html.escape(request_id)}">
-<label>Owner token <input type="password" name="owner_token" autocomplete="off" required></label>
-<p><button name="decision" value="approve">Approve</button> <button name="decision" value="deny" formnovalidate>Deny</button></p>
-</form></body>"""
+{approve}
+<button name="decision" value="deny" formnovalidate>Deny</button>
+</form></main><script src="/assets/passkey.js"></script></body></html>"""
 
 
 def create_remote_mcp(memory, public_url, make_brief):
