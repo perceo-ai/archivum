@@ -57,7 +57,9 @@ HELD_BYTES = 64000000  # a record beyond this is passed without being read
 MAX_TEXT = 1000000  # characters the server takes in one source
 CUT = " …[cut]"
 # Encoded data: one long run, or many full lines of it.
-DATA_RUN = re.compile(r"(?:data:[\w.+/-]+;base64,)?(?<![A-Za-z0-9+/_=-])[A-Za-z0-9+/_=-]{1000,}")
+# A run stops at five dashes and may follow them: they mark where a private key begins and ends.
+DATA_RUN = re.compile(r"(?:data:[\w.+/-]+;base64,)?(?:(?<![A-Za-z0-9+/_=-])|(?<=-----))"
+                      r"(?=(?:(?!-----)[A-Za-z0-9+/_=-]){1000})(?:[A-Za-z0-9+/_=]++|-(?!----))++")
 DATA_LINES = re.compile(r"(?:data:[\w.+/-]+;base64,\s*)?(?<![A-Za-z0-9+/=])(?:[A-Za-z0-9+/]{60,200}={0,2}\r?\n){10,}(?:[A-Za-z0-9+/]+={0,2})?")
 
 
