@@ -159,6 +159,11 @@ def test_agent_approval_uses_face_id_even_when_signed_in(web, size):
     page = device.page
     page.goto(f"{web.origin}/authorize?{query}")
     page.get_by_text("agent.example").wait_for()
+    box = page.get_by_role("checkbox", name="Also let it read")
+    assert not box.is_checked()
+    tick, words = box.bounding_box(), page.locator(".choice span").bounding_box()
+    assert tick["width"] <= 24 and tick["height"] <= 24 and tick["x"] + tick["width"] <= words["x"] and tick["y"] < words["y"] + 24  # beside its text
+    box.check()
     device.shot(f"login-8-approve-agent-{size}")
     clean(device)
     device.cdp.send("WebAuthn.setUserVerified", {"authenticatorId": device.authenticator, "isUserVerified": False})
@@ -169,6 +174,51 @@ def test_agent_approval_uses_face_id_even_when_signed_in(web, size):
     with page.expect_request(lambda request: request.url.startswith(REDIRECT)) as back:  # .example never resolves
         page.get_by_role("button", name="Approve with your passkey").click()
     assert "code=" in back.value.url
+    assert [client["permissions"] for client in web.memory.clients() if client["role"] == "agent"] == [["sessions"]]
+
+
+def test_a_signed_in_browser_can_open_everything(web):
+    """Git merges the login and session search without a conflict, yet a cookie sign-in once lacked what the pages ask for."""
+    device = web.device("desktop")
+    use_token(web, device)
+    page, failed = device.page, []
+    page.on("response", lambda response: response.status >= 400 and failed.append((response.status, response.url)))
+    page.on("requestfailed", lambda request: failed.append((request.failure, request.url)))
+    for hash_, text in (("#/", "Lighthouse deploys to walnut"), ("#/search?q=lighthouse", "Lighthouse deploys to walnut"), ("#/entity/project%3Alighthouse", "Lighthouse deploys to walnut"),
+                        ("#/sources", "claude"), ("#/history", "No fact has been updated yet"), ("#/agents", "owner"), ("#/devices", "This device")):
+        page.goto(f"{web.origin}/{hash_}")
+        page.locator("#main").get_by_text(text).first.wait_for()
+    page.goto(f"{web.origin}/#/")
+    page.get_by_text("Lighthouse deploys to walnut").first.click()
+    page.locator(".drawer").get_by_text("Never updated.").wait_for()
+    clean(device)
+    assert failed == []
+
+
+@pytest.mark.parametrize("size", ["phone", "desktop"])
+def test_allowing_sessions_asks_for_face_id_and_stopping_does_not(web, size):
+    agent = web.memory.issue_client("laptop", "agent")["id"]
+    device = web.device(size)
+    use_token(web, device)
+    add_passkey(device)
+    with web.memory.connect() as database:
+        database.execute("UPDATE web_sessions SET verified_at = 0")
+    page = device.page
+    page.on("dialog", lambda dialog: dialog.accept())
+    open_menu(page, size, "Agents")
+    page.get_by_role("button", name="Allow sessions").click()
+    page.get_by_role("heading", name="Confirm it's you").wait_for()
+    assert web.memory.client(agent)["permissions"] == []
+    page.get_by_role("dialog", name="Confirm it's you").get_by_role("button", name="Use Face ID or Touch ID").click()
+    page.get_by_role("button", name="Stop sessions").wait_for()
+    assert web.memory.client(agent)["permissions"] == ["sessions"]
+    device.shot(f"login-10-agents-{size}")
+    with web.memory.connect() as database:
+        database.execute("UPDATE web_sessions SET verified_at = 0")
+    page.get_by_role("button", name="Stop sessions").click()
+    page.get_by_role("button", name="Allow sessions").wait_for()
+    assert web.memory.client(agent)["permissions"] == []
+    clean(device)
 
 
 def test_every_page_is_reachable_on_a_phone(web):

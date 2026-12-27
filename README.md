@@ -120,7 +120,7 @@ the old one is revoked and, unless you untick it, all passkeys are removed and e
 whoever had the token could have added a passkey. Then check the agents list for tokens you do not know. The API does
 the same: `POST /v1/clients/{id}/revoke` on a private owner token clears all logins unless you add `?keep_logins=true`.
 
-Adding or removing a passkey, making a link, issuing a token, revoking an owner token and deleting a source
+Adding or removing a passkey, making a link, issuing a token, letting an agent read sessions, revoking an owner token and deleting a source
 ask for the passkey or owner token again if the last check is over 5 minutes old. Approving an OAuth agent
 always asks, for that one request; being signed in is not enough.
 

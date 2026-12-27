@@ -428,6 +428,8 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
     @app.post("/v1/clients/{client_id}/permissions")
     def change_permission(client_id: str, payload: PermissionChange, principal=Depends(owner)):
         """Grant or withdraw one named permission. Agents start with none; the owner role always has all."""
+        if payload.granted:  # taking it away is always allowed
+            require_verified(principal)
         try:
             held = memory.set_permission(client_id, payload.permission, payload.granted, scope_id=principal["scope_id"])
         except ValueError as error:

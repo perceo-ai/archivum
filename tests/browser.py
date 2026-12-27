@@ -10,6 +10,7 @@ import uvicorn
 
 from archivum_v2.api import create_app
 from archivum_v2.memory import Memory
+from archivum_v2.transcripts import Transcripts
 
 PHONE = {"viewport": {"width": 390, "height": 844}, "device_scale_factor": 2, "is_mobile": True, "has_touch": True,
          "user_agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1"}
@@ -27,7 +28,7 @@ def serve(memory):
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
     origin = f"http://localhost:{port}"
-    app = create_app(memory, lambda text, candidates: [], worker=False, public_url=origin)
+    app = create_app(memory, lambda text, candidates: [], worker=False, public_url=origin, transcripts=Transcripts(memory, {"private"}))
     server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
     thread = threading.Thread(target=server.run, daemon=True)
     thread.start()

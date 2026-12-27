@@ -7,6 +7,8 @@ from fastapi.testclient import TestClient
 from archivum_v2 import web_login
 from archivum_v2.api import create_app
 from archivum_v2.memory import Memory
+from archivum_v2.sign_out import sign_out
+from archivum_v2.transcripts import Transcripts
 from archivum_v2.web_login import device_label
 
 from passkeys import ORIGIN, Passkey
@@ -24,7 +26,7 @@ class Site:
         self.memory = Memory(self.path)
         client = self.memory.issue_client("owner", "owner")
         self.token, self.token_id = client["token"], client["id"]
-        self.app = create_app(self.memory, lambda text, candidates: [], worker=False, public_url=ORIGIN)
+        self.app = create_app(self.memory, lambda text, candidates: [], worker=False, public_url=ORIGIN, transcripts=Transcripts(self.memory, {"private"}))
 
     def browser(self, **headers):
         return TestClient(self.app, base_url=ORIGIN, headers={**SAME, **headers}, follow_redirects=False)
@@ -459,6 +461,30 @@ def test_being_signed_in_never_approves_an_agent(site):
     assert not any(client["label"].startswith("oauth") for client in site.memory.clients())
 
 
+def permissions(site):
+    return {client["label"]: client["permissions"] for client in site.memory.clients() if client["role"] == "agent"}
+
+
+def test_an_agent_reads_sessions_only_if_the_box_was_ticked(site):
+    import json
+    _, passkey = site.with_passkey()
+    browser = site.browser()
+    for ticked in ({}, {"permission": "sessions"}):
+        request_id = register_as(browser, f"Agent {len(ticked)}", "https://agent.example/cb")
+        assert 'value="sessions">' in browser.get("/oauth/consent", params={"request": request_id}).text  # offered, unticked
+        answer = json.dumps(passkey.get(options(browser, purpose="consent", request=request_id)))
+        assert consent(browser, request_id, passkey=answer, **ticked).status_code == 302
+    assert permissions(site) == {"oauth: Agent 0": [], "oauth: Agent 1": ["sessions"]}
+
+
+def test_a_wrong_answer_keeps_the_box_as_it_was(site):
+    browser = site.browser()
+    request_id = register_as(browser, "Agent", "https://agent.example/cb")
+    for wrong in ({"owner_token": "wrong"}, {"passkey": "{}"}):
+        assert 'value="sessions" checked>' in consent(browser, request_id, permission="sessions", **wrong).text
+        assert 'value="sessions">' in consent(browser, request_id, **wrong).text
+
+
 def test_consent_refuses_other_origins_and_limits_guesses(site):
     browser = site.browser()
     request_id = start_authorization(browser, register(browser))[0]
@@ -543,6 +569,56 @@ def test_an_approved_agent_is_listed_under_the_cleaned_name(site):
     assert label.startswith("oauth: Claudexxx") and len(label) <= 100
 
 
+# Together with session search
+
+def test_a_signed_in_browser_reads_and_writes_like_the_owner_token(site):
+    source = site.memory.capture("claude", "one", "x")
+    site.memory.apply(source, [{"text": "Lighthouse is blue", "topic": "project:lighthouse:color"}])
+    browser, token = site.signed_in(), {"Authorization": f"Bearer {site.token}"}
+    problem = browser.post("/v1/problems", json={"text": "The lamp flickers", "project": "lighthouse"})
+    assert problem.status_code == 201, problem.text
+    assert browser.post(f"/v1/problems/{problem.json()['id']}/status", json={"status": "resolved"}).status_code == 200
+    for path in ("/v1/facts", "/v1/facts?q=lighthouse", "/v1/entities", "/v1/entities/project:lighthouse", "/v1/history", "/v1/sources", "/v1/clients",
+                 "/v1/brief?repo=lighthouse", "/v1/problems", "/v1/search?q=lamp"):
+        mine, theirs = browser.get(path), site.browser().get(path, headers=token)
+        assert mine.status_code == theirs.status_code == 200, path
+        assert mine.json() == theirs.json(), path
+
+
+def test_letting_an_agent_read_sessions_needs_a_recent_check(site):
+    browser, agent = site.signed_in(), site.memory.issue_client("laptop", "agent")
+    path = f"/v1/clients/{agent['id']}/permissions"
+    with site.memory.connect() as database:
+        database.execute("UPDATE web_sessions SET verified_at = 0")
+    refused = browser.post(path, json={"permission": "sessions", "granted": True})
+    assert refused.status_code == 403 and refused.headers["x-archivum-verify"] == "1"
+    assert permissions(site) == {"laptop": []}
+    assert browser.post(path, json={"permission": "sessions", "granted": False}).status_code == 200  # taking away is always allowed
+    assert browser.post("/v1/session/verify", json={"token": site.token}).status_code == 200
+    assert browser.post(path, json={"permission": "sessions", "granted": True}).json()["permissions"] == ["sessions"]
+
+
+def test_a_passkey_being_added_while_logins_are_cleared_is_not_kept(site, monkeypatch):
+    browser, check = site.signed_in(), web_login.webauthn.verify_registration_response
+
+    def cleared_meanwhile(**arguments):
+        result = check(**arguments)
+        with site.memory.connect() as database:
+            sign_out(database, passkeys=True)
+        return result
+
+    monkeypatch.setattr(web_login.webauthn, "verify_registration_response", cleared_meanwhile)
+    assert add_passkey(browser, Passkey()).status_code == 400
+    assert site.browser().get("/v1/session").json()["passkeys"] is False
+
+
+def test_a_passkey_is_not_kept_when_the_token_behind_the_session_is_revoked_meanwhile(site, monkeypatch):
+    browser, check = site.signed_in(), web_login.webauthn.verify_registration_response
+    monkeypatch.setattr(web_login.webauthn, "verify_registration_response", lambda **arguments: (check(**arguments), site.memory.revoke_client(site.token_id))[0])
+    assert add_passkey(browser, Passkey()).status_code == 400
+    assert site.browser().get("/v1/session").json()["passkeys"] is False
+
+
 # Pages and headers
 
 def test_pages_run_only_their_own_scripts_and_private_answers_are_not_cached(site):
@@ -569,8 +645,9 @@ def test_without_a_public_url_the_token_works_as_before(tmp_path):
 
 
 def test_login_tables_leave_the_schema_version_alone(site):
-    database = sqlite3.connect(site.path)
-    assert database.execute("PRAGMA user_version").fetchone()[0] == 4
+    Memory(site.path.with_name("without.sqlite"))
+    versions = [sqlite3.connect(path).execute("PRAGMA user_version").fetchone()[0] for path in (site.path, site.path.with_name("without.sqlite"))]
+    assert versions[0] == versions[1]
     Memory(site.path)  # opens again without the login module
 
 

@@ -30,7 +30,7 @@ from webauthn.helpers.structs import (
     UserVerificationRequirement,
 )
 
-from .memory import DEFAULT_SCOPE, DEFAULT_USER
+from .memory import DEFAULT_SCOPE, DEFAULT_USER, PERMISSIONS
 
 DAY = 24 * 3600
 SESSION_SECONDS = 180 * DAY
@@ -196,6 +196,9 @@ class WebLogin:
             return None
         passkey_id, now = bytes_to_base64url(verified.credential_id), time.time()
         with self.memory.connect() as database:
+            database.execute("BEGIN IMMEDIATE")
+            if not self._live(database, "id", session_id):  # signed out or revoked since the request came in
+                return None
             added = database.execute("INSERT OR IGNORE INTO web_passkeys VALUES (?, ?, ?, ?, ?, NULL)",
                                      (passkey_id, verified.credential_public_key, verified.sign_count, label, now)).rowcount
             if added:
@@ -224,6 +227,7 @@ class WebLogin:
         """A new session that lives only as long as the passkey or owner token behind it. None if that has just gone."""
         token, now = secrets.token_urlsafe(32), time.time()
         with self.memory.connect() as database:
+            database.execute("BEGIN IMMEDIATE")
             if passkey_id and not database.execute("SELECT 1 FROM web_passkeys WHERE id = ?", (passkey_id,)).fetchone():
                 return None
             database.execute("DELETE FROM web_sessions WHERE created_at < ? OR seen_at < ? OR token_hash = ?",
@@ -259,7 +263,7 @@ class WebLogin:
         if request.method not in SAFE_METHODS:
             self.require_origin(request)
         return {"id": f"web:{session['id']}", "label": session["label"], "role": "owner", "scope_id": DEFAULT_SCOPE, "user_id": DEFAULT_USER,
-                "session": session, "verified": (session["verified_at"] or 0) > time.time() - VERIFIED_SECONDS}
+                "permissions": list(PERMISSIONS), "session": session, "verified": (session["verified_at"] or 0) > time.time() - VERIFIED_SECONDS}
 
     def require_origin(self, request):
         if request.headers.get("origin", "").lower() != self.origin:
@@ -496,7 +500,7 @@ class PrivateResponses:
         async def sending(message):
             if message["type"] == "http.response.start":
                 added = [(b"x-content-type-options", b"nosniff")]
-                if path.startswith("/v1/"):
+                if path.startswith("/v1/") and b"cache-control" not in {name.lower() for name, _ in message.get("headers", [])}:
                     added.append((b"cache-control", b"no-store"))
                 message = {**message, "headers": [*message.get("headers", []), *added]}
             await send(message)

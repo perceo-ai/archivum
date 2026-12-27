@@ -196,6 +196,7 @@ h1 { margin: 0 0 12px; font-size: 22px; line-height: 1.25; } p, ul { margin: 0 0
 .host { display: block; padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; font-weight: 600; margin-top: 6px; }
 button, input { width: 100%; min-height: 46px; border-radius: 10px; border: 1px solid var(--border); font: inherit; color: inherit; background: transparent; padding: 0 12px; }
 button { cursor: pointer; margin-top: 10px; } button.primary { background: var(--accent); border-color: var(--accent); color: var(--ink); font-weight: 600; }
+.choice { display: flex; gap: 10px; align-items: flex-start; margin: 0 0 14px; cursor: pointer; } .choice input { flex: none; width: 20px; min-height: 0; height: 20px; margin: 2px 0 0; accent-color: var(--accent); }
 .warning { color: var(--bad); font-weight: 600; } summary { cursor: pointer; padding: 12px 0; } [role=alert] { color: var(--bad); }
 """
 
