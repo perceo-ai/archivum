@@ -164,6 +164,9 @@ class Memory:
                     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
                     created_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS company_settings (
+                    key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL
+                );
             """)
             database.execute("BEGIN EXCLUSIVE")
             self._run_migrations(database)
@@ -201,6 +204,7 @@ class Memory:
             (1, self._ensure_scope_columns),
             (2, self._ensure_metadata_columns),
             (3, self._review_legacy_state),
+            (4, self._ensure_company_settings),
         ))
         database.execute(
             "INSERT OR IGNORE INTO users(id, handle, display_name, state, workspace_role) VALUES (?, ?, ?, 'active', 'admin')",
@@ -346,6 +350,13 @@ class Memory:
             database.execute("ALTER TABLE fact_sources_new RENAME TO fact_sources")
             database.execute("PRAGMA foreign_keys = ON")
 
+    def _ensure_company_settings(self, database):
+        database.execute("""
+            CREATE TABLE IF NOT EXISTS company_settings (
+                key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL
+            )
+        """)
+
     @contextmanager
     def connect(self):
         database = sqlite3.connect(self.path, timeout=30)
@@ -380,6 +391,10 @@ class Memory:
     def users(self):
         with self.connect() as database:
             return [dict(row) for row in database.execute("SELECT * FROM users ORDER BY handle")]
+
+    def projects(self):
+        with self.connect() as database:
+            return [dict(row) for row in database.execute("SELECT * FROM projects ORDER BY slug")]
 
     def upsert_project(self, slug, label):
         if not isinstance(slug, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", slug):
@@ -427,6 +442,25 @@ class Memory:
                            if normalize_name(candidate["canonical_host_owner_repo"]) == normalize_name(canonical)]
                 row = matches[0] if len(matches) == 1 else None
         return dict(row) if row else None
+
+    def repo_mappings(self):
+        with self.connect() as database:
+            return [dict(row) for row in database.execute("SELECT * FROM repo_mappings ORDER BY canonical_host_owner_repo")]
+
+    def set_company_capture_paused(self, paused):
+        value = "1" if paused else "0"
+        with self.connect() as database:
+            database.execute(
+                "INSERT INTO company_settings(key, value, updated_at) VALUES ('capture_paused', ?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                (value, timestamp()),
+            )
+        return {"paused": paused}
+
+    def company_capture_paused(self):
+        with self.connect() as database:
+            row = database.execute("SELECT value FROM company_settings WHERE key = 'capture_paused'").fetchone()
+        return bool(row and row["value"] == "1")
 
     def capture(
         self,

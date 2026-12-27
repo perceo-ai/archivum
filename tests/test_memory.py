@@ -341,6 +341,20 @@ def test_legacy_migration_links_clients_and_clears_reviewed_state(tmp_path):
         assert database.execute("PRAGMA user_version").fetchone()[0] == CURRENT_SCHEMA_VERSION
 
 
+def test_schema_version_four_adds_restartable_company_settings(tmp_path):
+    path = tmp_path / "settings.sqlite"
+    memory = Memory(path)
+    memory.set_company_capture_paused(True)
+    assert memory.company_capture_paused()
+
+    restarted = Memory(path)
+
+    assert restarted.company_capture_paused()
+    with sqlite3.connect(path) as database:
+        assert database.execute("PRAGMA user_version").fetchone()[0] == CURRENT_SCHEMA_VERSION
+        assert database.execute("SELECT value FROM company_settings WHERE key = 'capture_paused'").fetchone()[0] == "1"
+
+
 def test_interrupted_source_rebuild_can_restart_from_leftover_temp_table(tmp_path):
     path = tmp_path / "interrupted.sqlite"
     with sqlite3.connect(path) as database:

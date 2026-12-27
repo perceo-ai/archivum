@@ -267,6 +267,69 @@ def test_company_owner_cannot_manage_private_clients(tmp_path):
     assert memory.authenticate(private_owner["token"]) is not None
 
 
+def test_owner_administers_company_members_projects_and_repo_mappings(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    owner_token = memory.issue_client("owner", "owner")["token"]
+    company_token = memory.issue_client("company", "agent", scope_id="company")["token"]
+    owner_headers = {"Authorization": f"Bearer {owner_token}"}
+    company_headers = {"Authorization": f"Bearer {company_token}"}
+
+    app = create_app(memory, lambda text, candidates: [], worker=False)
+    with TestClient(app) as client:
+        assert client.post("/v1/company/users", headers=company_headers, json={"handle": "alice", "display_name": "Alice"}).status_code == 403
+        user = client.post("/v1/company/users", headers=owner_headers, json={"handle": "alice", "display_name": "Alice"}).json()
+        project = client.post("/v1/company/projects", headers=owner_headers, json={"slug": "project-a", "label": "Project A"}).json()
+        mapping = client.post(
+            "/v1/company/repo-mappings",
+            headers=owner_headers,
+            json={"repo": "git@github.com:hexera/project-a.git", "project": "project-a"},
+        ).json()
+        users = client.get("/v1/company/users", headers=owner_headers).json()
+        projects = client.get("/v1/company/projects", headers=owner_headers).json()
+        mappings = client.get("/v1/company/repo-mappings", headers=owner_headers).json()
+
+    assert user["id"] == "alice"
+    assert project["slug"] == "project-a"
+    assert mapping["canonical_host_owner_repo"] == "github.com/hexera/project-a"
+    assert mapping["project_id"] == project["id"]
+    assert [row["id"] for row in users] == ["alice", "owner"]
+    assert [row["slug"] for row in projects] == ["project-a"]
+    assert mappings == [mapping]
+
+
+def test_company_capture_pause_blocks_storage_before_text_is_written(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    owner_token = memory.issue_client("owner", "owner")["token"]
+    memory.upsert_user("alice", "Alice")
+    project = memory.upsert_project("project-a", "Project A")
+    memory.map_repo("github.com/hexera/project-a", project["id"])
+    company = memory.issue_client("company", "agent", scope_id="company", user_id="alice")
+    owner_headers = {"Authorization": f"Bearer {owner_token}"}
+    company_headers = {"Authorization": f"Bearer {company['token']}"}
+    payload = {
+        "agent": "codex",
+        "external_id": "session",
+        "text": "Company paused capture text",
+        "scope_id": "company",
+        "project_id": project["id"],
+        "repo_id": "github.com/hexera/project-a",
+    }
+
+    app = create_app(memory, lambda text, candidates: [], worker=False, company_capture_enabled=True)
+    with TestClient(app) as client:
+        paused = client.post("/v1/company/capture-pause", headers=owner_headers, json={"paused": True}).json()
+        blocked = client.post("/v1/sources", headers=company_headers, json=payload)
+        resumed = client.post("/v1/company/capture-pause", headers=owner_headers, json={"paused": False}).json()
+        stored = client.post("/v1/sources", headers=company_headers, json=payload)
+
+    assert paused == {"paused": True}
+    assert resumed == {"paused": False}
+    assert blocked.status_code == 403
+    assert stored.status_code == 202
+    sources = memory.sources(scope_id="company")
+    assert [source["text"] for source in sources] == ["Company paused capture text"]
+
+
 def test_corrections_are_attributed_to_the_authenticated_user(tmp_path):
     memory = Memory(tmp_path / "brain.sqlite")
     memory.upsert_user("alice", "Alice", workspace_role="member")
