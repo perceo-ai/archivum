@@ -466,7 +466,7 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
         if payload.chunks and (repeated != payload.text or any(chunk.role not in ("user", "assistant") for chunk in payload.chunks)):
             raise HTTPException(status_code=422, detail="Company search text must repeat the turn's text exactly")
         return {"external_id": f"{principal['id']}/turn/{turn_id}", "project_id": mapping["project_id"],
-                "repo_id": mapping["canonical_host_owner_repo"], "kind": "session"}
+                "repo_id": mapping["canonical_host_owner_repo"], "branch": None, "kind": "session"}
 
     @app.post("/v1/clients", status_code=201, dependencies=[Depends(owner)])
     def issue_client(payload: ClientRequest, principal=Depends(owner)):
@@ -612,7 +612,7 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
             placed = company_source(payload, principal)
         elif principal["scope_id"] == DEFAULT_SCOPE:
             placed = {"external_id": f"{principal['id']}/{payload.external_id}", "project_id": payload.project_id,
-                      "repo_id": payload.repo_id, "kind": payload.kind}
+                      "repo_id": payload.repo_id, "branch": payload.branch, "kind": payload.kind}
         else:
             raise HTTPException(status_code=403, detail="Capture is not enabled for this scope")
         try:
@@ -622,7 +622,6 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
                 scope_id=principal["scope_id"],
                 author_id=principal.get("user_id") or "owner",
                 client_id=principal["id"],
-                branch=payload.branch,
                 session_id=payload.session_id,
                 on_insert=transcripts.recorder([chunk.model_dump() for chunk in payload.chunks], principal["scope_id"]),
                 **placed,
