@@ -129,6 +129,14 @@ def test_handles_that_would_share_topics_are_refused(team):
     assert team.memory.upsert_user("carol_x", "Carol X")["display_name"] == "Carol X"
 
 
+def test_members_whose_handles_were_already_similar_can_still_be_changed(team):
+    with team.memory.connect() as database:  # as an earlier version allowed
+        database.executemany("INSERT OR IGNORE INTO users(id, handle, display_name, state, workspace_role) VALUES (?, ?, 'Carol', 'active', 'member')",
+                             [("carol_x", "carol_x"), ("carol-x", "carol-x")])
+    for handle in ("carol_x", "carol-x"):
+        assert team.memory.upsert_user(handle, "Carol", state="disabled")["state"] == "disabled"
+
+
 def test_a_handle_that_is_a_vague_word_keeps_its_topic(team):
     team.memory.upsert_user("info", "Info")
     team.says("info", "Likes tea", "owner:drink")

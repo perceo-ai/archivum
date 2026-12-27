@@ -377,9 +377,9 @@ class Memory:
             raise ValueError("owner cannot be disabled")
         with self.connect() as database:
             database.execute("BEGIN IMMEDIATE")
-            if any(other != handle and member_key(other) == member_key(handle) for other in self._members(database)):
-                raise ValueError("user handle is too similar to an existing one")
             existing = database.execute("SELECT state FROM users WHERE id = ?", (handle,)).fetchone()
+            if not existing and any(member_key(other) == member_key(handle) for other in self._members(database)):
+                raise ValueError("user handle is too similar to an existing one")
             state = state or (existing["state"] if existing else "active")
             database.execute(
                 "INSERT INTO users(id, handle, display_name, state, workspace_role) VALUES (?, ?, ?, ?, ?) "
