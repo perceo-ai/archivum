@@ -37,6 +37,12 @@ TOKENS = ["ya29." + "a0AfH6SMBx" * 3, "whsec_" + "MfKQ9r8GKYqrTwjU" * 2, "ASIA" 
     (f"curl -u bob:{VALUE} https://host", VALUE),
     (f"curl -s \\\n  --user 'bob:{VALUE} two' https://host", VALUE),
     ("curl -H 'Authorization: Basic Ym9iOmh1bnRlcjI=' https://host", "Ym9iOmh1bnRlcjI"),
+    (f"sshpass -p {VALUE} ssh -p 22 host", VALUE),
+    (f"sshpass -v -p'{VALUE} two' ssh host", VALUE),
+    (f"mysql -u root -p{VALUE} shop", VALUE),
+    (f"mysqldump --single-transaction \\\n  -p\"{VALUE}\" shop > dump.sql", VALUE),
+    (f"http -a bob:{VALUE} example.com/items", VALUE),
+    (f"https --auth='bob:{VALUE}' example.com", VALUE),
     ('{"Authorization": "Basic Ym9iOmh1bnRlcjI="}', "Ym9iOmh1bnRlcjI"),
 ])
 def test_credentials_in_pages_are_cut(text, secret):
@@ -54,7 +60,8 @@ def test_the_rest_of_a_table_row_and_page_survive():
     "max_retries = 5\nbackoff = 2 * base", "timeout=30", "export PATH=/usr/bin", "cache_key = path.name", "for x in y:\n    total = total + x",
     "max_tokens = 4096", "| retries | 5 |", "| author | alice |", "the keyboard = `qwerty`", "We rotate passwords monthly.", "compass = north",
     "deploy --max-tokens 4096 --sort-key id", "deploy --password $DB_PASSWORD", "curl -u \"$USER:$PASS\" https://host", "docker run -u app:staff image",
-    "git push -u origin HEAD:main", "curl -u bob https://host:8080/", "Authorization: Basic authentication is off", "see https://hooks.slack.com/docs",
+    "sshpass -e ssh -p 22 host", "sshpass -p $PASS ssh -p 22 host", "mysql -u root -p shop", "mysql -P 3306 -h db", "mkdir -p/srv/app", "ls -a http",
+    "http -a bob example.com:8080/items", "http://host -a b:c", "git push -u origin HEAD:main", "curl -u bob https://host:8080/", "Authorization: Basic authentication is off", "see https://hooks.slack.com/docs",
     "primary_key = id", "tokenizer: fast", "monkey: banana", "| name | key |\n|---|---|\n| a | b |",
 ])
 def test_ordinary_code_and_prose_are_not_altered(text):
@@ -70,7 +77,7 @@ def test_redacting_twice_changes_nothing_more():
     pick = random.Random(7)
     words = ["password", "token", "secret key", "DB_PASSWORD", " is ", ": ", "=", "\n", "Bearer ", "abc", "://u:", "p@h", "&", "\"", "'", "`", " ", "|", "| --- |",
              "|---|---|\n", "x = 1", "[REDACTED]", "\\", "**", "-----BEGIN PGP PRIVATE KEY BLOCK-----", "ya29." + "a" * 12,
-             "--password ", "curl ", "-u ", "bob:", "Authorization: Basic ", "Ym9iOmh1", "hooks.slack.com/services/"]
+             "--password ", "curl ", "-u ", "bob:", "sshpass ", "mysql ", "-p ", "-p", "http ", "-a ", "Authorization: Basic ", "Ym9iOmh1", "hooks.slack.com/services/"]
     for _ in range(40_000):
         text = "".join(pick.choices(words, k=pick.randint(3, 16)))
         assert redact_page(redact_page(text)) == redact_page(text), repr(text)
@@ -83,6 +90,8 @@ def test_redacting_twice_changes_nothing_more():
                                   *(f"password\n|{unit * (190_000 // len(unit))}x" for unit in ("- ", "-", "|-", "|:-", "--- ")),
                                   "|pwd" * 24_000 + "|\n|-|\n" + "|\n" * 45_000,
                                   "--password " * 17_000, "--a-" * 47_000, "curl " * 38_000, "curl -u " * 23_000, "curl -u a:" * 19_000, "-u" * 95_000,
+                                  "sshpass " * 23_000, "sshpass -p " * 17_000, "mysql " * 31_000, "mysql -p" * 23_000, "http " * 38_000, "http -a a:" * 19_000,
+                                  "sshpass" + " " * 190_000,
                                   "curl " + "\\" * 190_000, "Authorization: Basic " * 9_000, "hooks.slack.com/services/" * 7_600])
 def test_a_hostile_page_is_redacted_quickly(text):
     started = time.perf_counter()

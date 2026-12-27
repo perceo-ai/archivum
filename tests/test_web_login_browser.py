@@ -222,6 +222,26 @@ def test_allowing_sessions_asks_for_face_id_and_stopping_does_not(web, size):
     clean(device)
 
 
+def test_allow_pages_shows_only_while_the_vault_is_on_or_an_agent_has_it(web):
+    agent = web.memory.issue_client("laptop", "agent")["id"]
+    device = web.device("desktop")
+    use_token(web, device)
+    page = device.page
+    page.on("dialog", lambda dialog: dialog.accept())
+    open_menu(page, "desktop", "Agents")
+    page.get_by_role("button", name="Allow sessions").wait_for()
+    assert page.get_by_role("button", name="Allow pages").count() == 0
+    web.memory.set_permission(agent, "pages", True)
+    page.reload()
+    page.get_by_role("button", name="Stop pages").click()
+    page.get_by_role("button", name="Stop pages").wait_for(state="detached")
+    assert web.memory.client(agent)["permissions"] == [] and page.get_by_role("button", name="Allow pages").count() == 0
+    page.route("**/v1/clients", lambda route: route.fulfill(response=(answer := route.fetch()), headers={**answer.headers, "X-Archivum-Pages": "1"}))
+    page.reload()
+    page.get_by_role("button", name="Allow pages").wait_for()
+    clean(device)
+
+
 def test_every_page_is_reachable_on_a_phone(web):
     device = web.device("phone")
     use_token(web, device)

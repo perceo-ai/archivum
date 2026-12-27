@@ -421,7 +421,9 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
             raise HTTPException(status_code=422, detail=str(error)) from error
 
     @app.get("/v1/clients", dependencies=[Depends(owner)])
-    def clients(principal=Depends(owner)):
+    def clients(response: Response, principal=Depends(owner)):
+        if audience(principal["scope_id"]) in vault:
+            response.headers["X-Archivum-Pages"] = "1"  # the console offers page access only then
         return memory.clients(scope_id=principal["scope_id"])
 
     @app.post("/v1/clients/{client_id}/revoke", status_code=204, dependencies=[Depends(owner)])
@@ -451,6 +453,8 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
     def set_permission(client_id, payload, principal, scope_id):
         if payload.granted:  # taking it away is always allowed
             require_verified(principal)
+            if payload.permission == "pages" and audience(scope_id) not in vault:
+                raise HTTPException(status_code=409, detail="Vault pages are switched off, so there is nothing to allow")
         try:
             held = memory.set_permission(client_id, payload.permission, payload.granted, scope_id=scope_id)
         except ValueError as error:
@@ -736,7 +740,7 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
     if remote:
         # Permissions the approval page offers, unticked, with what each lets a hosted agent read.
         offers = {"sessions": "redacted excerpts of your captured sessions, tool errors and problem records"} if transcripts.audiences else {}
-        if vault:
+        if "private" in vault:  # a hosted agent is always private
             offers["pages"] = "your vault pages"
 
         def show_consent(client, params, request_id, error="", status_code=200, chosen=()):

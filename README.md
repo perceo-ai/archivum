@@ -356,7 +356,8 @@ index. Pages are redacted and indexed by heading, and never sent to a model.
   file has uncommitted edits, and that folder is never imported.
 
 `vault-template/` is a ready-made vault, and
-[docs/v2/vault-setup.md](docs/v2/vault-setup.md) has the setup steps.
+[docs/v2/vault-setup.md](docs/v2/vault-setup.md) has the setup steps. For your own private notes, use
+`vault-template-personal/` and [docs/v2/personal-vault-setup.md](docs/v2/personal-vault-setup.md).
 
 ### Importing existing assistant memories
 

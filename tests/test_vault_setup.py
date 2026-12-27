@@ -141,10 +141,9 @@ def test_every_step_works_as_written(guide, tmp_path_factory):
     pushed = subprocess.run(["git", "-C", str(guide.remote), "show", "main:_generated/company.md"], capture_output=True, text=True, check=True).stdout
     assert "The office is in Austin" in pushed
 
-    assert "may sync owner-notes into private:owner" in guide.through("private:owner")
     listed = guide.through("/revoke")
     assert "vault sync: hexera-brain" in listed and "vault export" in listed and '"token"' not in listed
     assert guide.get("/v1/pages?q=project", issued["token"]).status_code == 401
     assert guide.get("/v1/vault/export", exporter["token"]).status_code == 200
     assert not guide.blocks, "every command in the guide was run"
-    assert [client["label"] for client in guide.memory.clients()] == ["owner", "vault sync: owner-notes"], "no private token was issued by mistake"
+    assert [client["label"] for client in guide.memory.clients()] == ["owner"], "no private token was issued by mistake"
