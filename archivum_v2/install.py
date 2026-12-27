@@ -98,10 +98,26 @@ def write_private(path, text, mode):
             os.unlink(temporary)
 
 
-def prepare_launcher(folder, agent, python):
-    """A program that loads this agent's saved address and token and then runs Python. Returns its path."""
+def prepare_launcher(folder, agent, python, company=False):
+    """A program that loads this agent's saved address and token and then runs Python. Returns its path.
+
+    Only a private token is ever saved. A `company` machine without one handles just the sessions that
+    bring company settings, and leaves the others alone."""
     saved, launcher = folder / f"{agent}.env", folder / "bin" / f"python-{agent}"
     url, token = os.environ.get("ARCHIVUM_URL"), os.environ.get("ARCHIVUM_TOKEN")
+    if company or os.environ.get("ARCHIVUM_SCOPE") == "company":
+        url = token = None
+    if company and not saved.exists():
+        write_private(launcher, f"""#!/bin/sh
+# Archivum: only sessions that bring their own address and token; no private memory is set up here.
+if [ -z "$ARCHIVUM_URL" ] || [ -z "$ARCHIVUM_TOKEN" ]; then
+  cat > /dev/null
+  echo '{{}}'
+  exit 0
+fi
+exec {shlex.quote(python)} "$@"
+""", 0o700)
+        return str(launcher)
     if not saved.exists():
         if not url or not token:
             raise ValueError("Set ARCHIVUM_URL and ARCHIVUM_TOKEN, then run this again. Without them the hooks would capture but never upload. Nothing was changed.")
@@ -138,7 +154,7 @@ def main():
             folder = Path.home() / ".local" / "share" / "archivum-v2"
             present = own_launcher(path, args.agent)
             standard = str(folder / "bin" / f"python-{args.agent}")
-            program = present if present and present != standard and knows_settings(present) else prepare_launcher(folder, args.agent, sys.executable)
+            program = present if present and present != standard and knows_settings(present) else prepare_launcher(folder, args.agent, sys.executable, args.company)
         configure(path, args.agent, program, args.action == "install", company=args.company)
     except ValueError as error:
         raise SystemExit(str(error)) from error
