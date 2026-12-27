@@ -1,3 +1,4 @@
+import re
 import sqlite3
 from datetime import datetime, timedelta, timezone
 
@@ -46,11 +47,50 @@ def test_large_source_is_extracted_in_pieces_and_kept_whole(tmp_path):
 
     process_pending(memory, extractor)
     assert "".join(piece for piece, _ in seen) == text
-    assert len(seen) == 5
+    assert len(seen) == 11
     assert "Fact 1" in seen[1][1]  # earlier pieces' facts are offered to later ones
     assert memory.source_status(source) == "done"
     assert memory.sources()[0]["text"] == text
     assert {fact["source_id"] for fact in memory.recall()} == {source}
+
+
+def numbered(count):
+    """A long text with a statement of its own in every part, and one that keeps coming back."""
+    return "".join(f"user: Room {number} is painted.\n" + "user: talk about the garden app\n" * 60 + "user: The owner likes tea.\n" for number in range(count))
+
+
+def slow_model(piece, candidates):
+    """Finds every statement, but only answers in time when it is given little enough."""
+    if len(piece) > 25000:
+        raise httpx.ReadTimeout("slow")
+    return [{"text": text, "topic": "home"} for text in dict.fromkeys(re.findall(r"Room \d+ is painted\.|The owner likes tea\.", piece))]
+
+
+def expected(count):
+    return sorted([f"Room {number} is painted." for number in range(count)] + ["The owner likes tea."])
+
+
+def test_a_long_text_yields_the_facts_of_all_its_parts_once(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    text = numbered(100)
+    assert len(text) > 190000
+    source = memory.capture("claude", "session/1", text)
+    process_pending(memory, slow_model)
+    assert memory.source_status(source) == "done"
+    assert sorted(fact["text"] for fact in memory.history()) == expected(100)
+
+
+def test_a_text_begun_in_larger_pieces_goes_on_without_repeating_facts(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    text = numbered(50)
+    source = memory.capture("claude", "session/1", text)
+    done = next_piece(text, 0, 50000)  # what a server with larger pieces had finished before it failed twice
+    memory.apply(source, [{"text": fact, "topic": "home"} for fact in dict.fromkeys(re.findall(r"Room \d+ is painted\.|The owner likes tea\.", text[:done]))], processed=done)
+    memory.failure(source, "extraction failed: ReadTimeout")
+    seen = []
+    process_pending(memory, lambda piece, candidates: seen.append(piece) or slow_model(piece, candidates))
+    assert "".join(seen) == text[done:]
+    assert sorted(fact["text"] for fact in memory.history()) == expected(50)
 
 
 def test_nul_characters_do_not_end_a_source_early(tmp_path):

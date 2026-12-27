@@ -27,8 +27,8 @@ from .vault_api import vault_routes
 from .web_login import PrivateResponses, WebLogin, consent_purpose, login_router, require_verified, with_policy
 
 
-# About 24K tokens: a local model reads it well within the extractor's request timeout.
-PIECE_CHARS = 50000
+# A local model reads and answers this well within the extractor's request timeout. At 50,000 it did not always.
+PIECE_CHARS = 20000
 BRIEF_CHARS = 4000
 OWNER_PROFILE_CHARS = 600
 BRIEF_FACTS = 10
