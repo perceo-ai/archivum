@@ -91,7 +91,6 @@ class Memory:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.connect() as database:
             database.execute("PRAGMA foreign_keys = OFF")
-            database.execute("BEGIN EXCLUSIVE")
             database.executescript("""
                 CREATE TABLE IF NOT EXISTS sources (
                     id TEXT PRIMARY KEY, scope_id TEXT NOT NULL DEFAULT 'private:owner',
@@ -120,6 +119,7 @@ class Memory:
                     scope_id TEXT NOT NULL DEFAULT 'private:owner'
                 );
             """)
+            database.execute("BEGIN EXCLUSIVE")
             self._ensure_scope_columns(database)
             if "topic" not in {row["name"] for row in database.execute("PRAGMA table_info(facts)")}:
                 database.execute("ALTER TABLE facts ADD COLUMN topic TEXT")
@@ -775,8 +775,10 @@ class Memory:
         if self.embedder and mode != "keyword":
             try:
                 vector = self.embedder([query], timeout=QUERY_EMBED_TIMEOUT)[0]
-                rankings.append(self.vectors.load(self, scope_id=scope_id).search(vector, depth))
-                self.last_recall_mode = "hybrid"
+                vector_ranking = self.vectors.load(self, scope_id=scope_id).search(vector, depth)
+                if vector_ranking:
+                    rankings.append(vector_ranking)
+                    self.last_recall_mode = "hybrid"
             except Exception:
                 pass  # embeddings unavailable: keyword results, reported as such
         rankings.append(self._entity_ranked(query, depth, scope_id=scope_id))

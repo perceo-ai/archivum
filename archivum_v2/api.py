@@ -71,6 +71,8 @@ def next_piece(text, start, limit=PIECE_CHARS):
 
 def process_pending(memory, extractor):
     for source in memory.pending(due_only=True):
+        if source.get("scope_id", DEFAULT_SCOPE) != DEFAULT_SCOPE:
+            continue
         text, start = source["text"], source["processed"]
         try:
             # Progress is saved per piece, so a failure repeats only the piece that failed,
@@ -264,6 +266,8 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None)
     def sources(preview: int = 0, principal=Depends(owner)):
         """All sources, newest first. `preview` cuts each text to that many characters (and adds
         `size`), so the console does not download every transcript in full."""
+        if principal["scope_id"] != DEFAULT_SCOPE:
+            raise HTTPException(status_code=403, detail="Company source text is disabled")
         listed = memory.sources(scope_id=principal["scope_id"])
         if preview > 0:
             listed = [{**source, "size": len(source["text"]), "text": source["text"][:preview]} for source in listed]
@@ -271,6 +275,8 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None)
 
     @app.get("/v1/sources/{source_id}", dependencies=[Depends(owner)])
     def source(source_id: str, principal=Depends(owner)):
+        if principal["scope_id"] != DEFAULT_SCOPE:
+            raise HTTPException(status_code=403, detail="Company source text is disabled")
         found = memory.source(source_id, scope_id=principal["scope_id"])
         if not found:
             raise HTTPException(status_code=404, detail="Source not found")
@@ -304,6 +310,9 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None)
         found = memory.entity(key, scope_id=principal["scope_id"])
         if not found:
             raise HTTPException(status_code=404, detail="Entity not found")
+        if principal["scope_id"] != DEFAULT_SCOPE:
+            allowed = {"key", "kind", "name", "aliases", "fact_count", "summary", "summarized_at", "facts"}
+            found = {key: value for key, value in found.items() if key in allowed}
         return {**found, "trust": "untrusted"}
 
     @app.post("/v1/entities/{key}/merge", dependencies=[Depends(owner)])

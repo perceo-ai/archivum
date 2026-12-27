@@ -186,6 +186,20 @@ def test_vector_backfill_does_not_batch_company_and_private_text(tmp_path):
     assert memory.facts_without_vectors(embedder.model, 10, scope_id="company")[0]["text"] == "Company flight to Osaka"
 
 
+def test_company_recall_reports_keyword_when_no_company_vectors_exist(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    embedder = FakeEmbedder()
+    memory.attach_embedder(embedder)
+    private = memory.capture("manual", "private", "Private trip")
+    memory.apply(private, [{"text": "Private flight to Tokyo", "topic": "owner:trip"}])
+    embed_pending(memory, embedder)
+    company = memory.capture("manual", "company", "Company trip", scope_id="company")
+    memory.apply(company, [{"text": "Company flight to Osaka", "topic": "project:hexera:trip"}], scope_id="company")
+
+    assert texts(memory.recall("Osaka", scope_id="company")) == ["Company flight to Osaka"]
+    assert memory.last_recall_mode == "keyword"
+
+
 def test_named_entity_boosts_but_does_not_filter(tmp_path):
     memory = Memory(tmp_path / "brain.sqlite")
     facts(memory,

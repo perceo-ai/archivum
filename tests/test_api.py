@@ -1,6 +1,6 @@
 from fastapi.testclient import TestClient
 
-from archivum_v2.api import create_app, process_pending
+from archivum_v2.api import create_app, process_pending, worker_cycle
 from archivum_v2.memory import Memory
 
 
@@ -70,6 +70,51 @@ def test_company_brief_does_not_reuse_private_entity_summary(tmp_path):
         text = client.get("/v1/brief?repo=archivum", headers=company_headers).json()["text"]
         assert "falcon" in text
         assert "bluebird" not in text
+
+
+def test_company_entity_detail_hides_private_operational_fields(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    company_token = memory.issue_client("company agent", "agent", scope_id="company")["token"]
+    company_headers = {"Authorization": f"Bearer {company_token}"}
+    private = memory.capture("manual", "private", "Private Archivum note")
+    memory.apply(private, [{"text": "Private Archivum codename is bluebird", "topic": "project:archivum:name"}])
+    memory.summary_failure("project:archivum")
+    company = memory.capture("manual", "company", "Company Archivum note", scope_id="company")
+    memory.apply(company, [{"text": "Company Archivum codename is falcon", "topic": "project:archivum:name"}], scope_id="company")
+
+    app = create_app(memory, lambda text, candidates: [], worker=False)
+    with TestClient(app) as client:
+        detail = client.get("/v1/entities/project:archivum", headers=company_headers).json()
+
+    assert detail["facts"][0]["text"] == "Company Archivum codename is falcon"
+    assert "bluebird" not in str(detail)
+    assert {"dirty", "attempts", "retry_at"} <= set(memory.entity("project:archivum"))
+    assert not ({"dirty", "attempts", "retry_at"} & set(detail))
+
+
+def test_company_sources_do_not_expose_raw_text(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    company_owner = memory.issue_client("company owner", "owner", scope_id="company")["token"]
+    company_headers = {"Authorization": f"Bearer {company_owner}"}
+    memory.capture("manual", "company", "Company raw transcript", scope_id="company")
+
+    app = create_app(memory, lambda text, candidates: [], worker=False)
+    with TestClient(app) as client:
+        assert client.get("/v1/sources", headers=company_headers).status_code == 403
+        assert client.get("/v1/sources/source-id", headers=company_headers).status_code == 403
+
+
+def test_worker_leaves_company_sources_pending_without_provider_approval(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    source_id = memory.capture("manual", "company", "Company pending transcript", scope_id="company")
+
+    def forbidden(text, candidates):
+        raise AssertionError(f"company text reached extractor: {text}")
+
+    worker_cycle(memory, forbidden)
+
+    assert memory.source_status(source_id, scope_id="company") == "pending"
+    assert memory.recall("Company pending", scope_id="company") == []
 
 
 def test_company_scope_cannot_mutate_global_entities(tmp_path):
