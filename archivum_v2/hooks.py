@@ -48,6 +48,14 @@ def require_capture_scope(scope_id):
     return scope_id
 
 
+def canonical_repo(value):
+    canonical = (value or "").strip().lower().rstrip("/").removesuffix(".git")
+    canonical = canonical.removeprefix("https://").removeprefix("http://").removeprefix("ssh://").removeprefix("git@")
+    if ":" in canonical and "/" in canonical:
+        canonical = canonical.replace(":", "/", 1)
+    return canonical
+
+
 class Spool:
     def __init__(self, path):
         self.path = Path(path)
@@ -396,6 +404,29 @@ def repo_name(cwd):
     return name or None
 
 
+def repo_remote(cwd):
+    """Canonical remote for a checkout, or None when the checkout cannot be verified."""
+    def git(*args):
+        try:
+            result = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, timeout=0.5)
+        except (OSError, subprocess.SubprocessError):
+            return ""
+        return result.stdout.strip() if result.returncode == 0 else ""
+
+    if not cwd or not Path(cwd).is_dir():
+        return None
+    _toplevel, origin = git_files(Path(cwd))
+    if origin is None:
+        origin = git("remote", "get-url", "origin")
+    return canonical_repo(origin) or None
+
+
+def require_company_checkout(cwd, repo_id):
+    actual, expected = repo_remote(cwd), canonical_repo(repo_id)
+    if not actual or actual != expected:
+        raise ValueError("company capture requires a registered checkout")
+
+
 def main():
     operation, agent = sys.argv[1:3]
     event = json.load(sys.stdin)
@@ -414,6 +445,8 @@ def main():
         "company_enabled": company_enabled,
     }
     try:
+        if scope_id == "company" and company_enabled:
+            require_company_checkout(event.get("cwd") or "", policy["repo_id"])
         if operation == "start" and event.get("transcript_path") and event.get("session_id"):
             if scope_id == DEFAULT_SCOPE:
                 try:
