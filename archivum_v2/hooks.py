@@ -264,7 +264,8 @@ class Spool:
                 end = transcript.tell()
             if offset == 0 and end > 0 and not texts:
                 raise ValueError("no supported conversation records; cursor not advanced")
-            skip_private_paused = scope_id == DEFAULT_SCOPE and (private_paused_open or paused_row)
+            paused_until = paused_row[0] if paused_row else offset
+            skip_private_paused = scope_id == DEFAULT_SCOPE and (private_paused_open or paused_row) and offset < paused_until
             if texts and enabled and not skip_private_paused:
                 content = "\n\n".join(texts)
                 if len(content) > 1000000:

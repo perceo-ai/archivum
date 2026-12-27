@@ -282,6 +282,23 @@ def test_paused_private_turn_interrupted_before_stop_is_skipped_after_restart(ru
     assert all("paused private secret" not in text for text in stored)
 
 
+def test_first_unpaused_stop_after_pause_is_captured(running_server, tmp_path):
+    url, memory, extractor, token = running_server
+    transcript = tmp_path / "session.jsonl"
+    transcript.write_text("")
+    spool = tmp_path / "spool.sqlite"
+
+    run_hook("start", url, token, spool, transcript, extra_env={"ARCHIVUM_OFF": "1"})
+    append_transcript(transcript, "user", "paused private discarded")
+    run_hook("stop", url, token, spool, transcript, extra_env={"ARCHIVUM_OFF": "1"})
+    append_transcript(transcript, "user", "first unpaused private kept")
+    run_hook("stop", url, token, spool, transcript)
+
+    stored = [source["text"] for source in memory.sources()]
+    assert stored == ["user: first unpaused private kept"]
+    assert all("paused private discarded" not in text for text in stored)
+
+
 def test_paused_private_turn_with_late_transcript_is_skipped_after_restart(running_server, tmp_path):
     url, memory, extractor, token = running_server
     transcript = tmp_path / "session.jsonl"
