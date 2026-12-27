@@ -19,6 +19,7 @@ from mcp.client.stdio import stdio_client
 from archivum_v2.api import create_app, process_pending
 from archivum_v2.hooks import Spool, capture_all, send_pending
 from archivum_v2.memory import Memory
+from private_baseline import materialize_private_baseline
 
 
 def append_transcript(transcript, role, content):
@@ -135,23 +136,7 @@ def test_company_hook_captures_transcript_created_after_start(tmp_path):
 
 
 def materialize_main_hooks(tmp_path):
-    root = tmp_path / "main-hooks"
-    package = root / "archivum_v2"
-    package.mkdir(parents=True)
-    for name in ("__init__.py", "hooks.py", "redaction.py"):
-        for ref in ("origin/main", "main", "HEAD^1"):
-            result = subprocess.run(
-                ["git", "show", f"{ref}:archivum_v2/{name}"],
-                capture_output=True,
-                text=True,
-                cwd=Path(__file__).parents[1],
-            )
-            if result.returncode == 0:
-                (package / name).write_text(result.stdout)
-                break
-        else:
-            pytest.skip(f"could not read archivum_v2/{name} from main")
-    return root
+    return materialize_private_baseline(tmp_path, "main-hooks")
 
 
 def run_materialized_hook(root, operation, url, token, spool, transcript, session="session", extra_env=None, check=True):
