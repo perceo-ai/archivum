@@ -612,12 +612,21 @@ class Memory:
                 return
             for fact in facts:
                 content = redact(fact["text"].strip())
-                topic = author_scoped_topic(fact.get("topic"), content, source["author_id"])
+                topic = (
+                    author_scoped_topic(fact.get("topic"), content, source["author_id"])
+                    if source_scope == "company"
+                    else normalize_topic(redact(fact["topic"])) if isinstance(fact.get("topic"), str) else None
+                )
                 topic = self._redirect(database, topic, source_scope)
+                topic_where = "AND f.topic IS ?" if source_scope == "company" else ""
+                values = [source_scope, source["project_id"]]
+                if source_scope == "company":
+                    values.append(topic)
+                values.append(content)
                 existing = database.execute(
-                    "SELECT id, occurred_at, topic FROM facts f WHERE f.scope_id = ? AND f.project_id IS ? AND f.topic IS ? AND f.text = ? COLLATE NOCASE "
+                    f"SELECT id, occurred_at, topic FROM facts f WHERE f.scope_id = ? AND f.project_id IS ? {topic_where} AND f.text = ? COLLATE NOCASE "
                     "AND NOT EXISTS (SELECT 1 FROM facts child WHERE child.scope_id = f.scope_id AND child.supersedes = f.id)",
-                    (source_scope, source["project_id"], topic, content),
+                    values,
                 ).fetchone()
                 new_time = event_time(fact.get("occurred_at"))
                 if existing:

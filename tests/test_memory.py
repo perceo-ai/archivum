@@ -157,6 +157,32 @@ def test_person_topic_from_another_author_is_rewritten_to_source_author(memory):
     assert fact["topic"] == "person:bob:editor"
 
 
+def test_private_duplicate_detection_ignores_extracted_topic(memory):
+    first = memory.capture("manual", "private-one", "same statement")
+    second = memory.capture("manual", "private-two", "same statement again")
+    third = memory.capture("manual", "private-three", "same statement final")
+
+    memory.apply(first, [{"text": "The owner keeps one duplicate", "topic": "owner:first"}])
+    memory.apply(second, [{"text": "The owner keeps one duplicate", "topic": "project:other:first"}])
+    memory.apply(third, [{"text": "The owner keeps one duplicate", "topic": None}])
+
+    results = memory.recall("duplicate")
+    assert len(results) == 1
+    assert results[0]["text"] == "The owner keeps one duplicate"
+
+
+def test_private_newer_same_text_replaces_across_topics(memory):
+    first = memory.capture("manual", "private-old", "old statement")
+    second = memory.capture("manual", "private-new", "new statement")
+
+    memory.apply(first, [{"text": "The owner uses vim", "topic": "owner:editor", "occurred_at": "2026-01-01"}])
+    memory.apply(second, [{"text": "The owner uses vim", "topic": "project:tools:editor", "occurred_at": "2026-02-01"}])
+
+    results = memory.recall("vim")
+    assert len(results) == 1
+    assert results[0]["topic"] == "project:tools:editor"
+
+
 def test_disabled_users_cannot_authenticate_clients(memory):
     memory.upsert_user("bob", "Bob", workspace_role="member")
     client = memory.issue_client("bob laptop", "agent", scope_id="private:bob", user_id="bob")
