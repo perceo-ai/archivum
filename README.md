@@ -308,10 +308,16 @@ Rollback:
 1. Stop the upgraded server. Do not open the upgraded file with old code.
 2. Move the upgraded database and any matching `-journal`, `-wal` and `-shm`
    sidecar files aside so private memories saved since cutover can be inspected.
+   `restore_backup` prints the set-aside directory when it performs this move.
 3. Restore the pre-migration snapshot into place with mode `0600`, start the old
    code and token configuration, then verify integrity and private recall.
 4. Revoke again any credentials revoked after cutover; restoring the snapshot can
    restore their credential hashes.
-5. Copy later private sources back from the set-aside upgraded database using a
-   controlled old-code import path. Corrections made since cutover must be
-   repeated manually.
+5. Copy later private sources back from the set-aside upgraded database, then
+   let the old server process them as pending sources:
+
+   ```sh
+   uv run python scripts/copy_private_sources_back.py /path/to/set-aside/brain.sqlite /path/to/restored/brain.sqlite
+   ```
+
+   Corrections made since cutover must be repeated manually.

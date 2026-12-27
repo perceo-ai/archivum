@@ -547,7 +547,7 @@ def test_restore_backup_refuses_to_restore_a_file_over_itself(tmp_path):
     assert target.read_bytes() == before
 
 
-def test_restore_backup_moves_current_database_and_sidecars_aside(tmp_path):
+def test_restore_backup_moves_current_database_and_sidecars_aside(tmp_path, capsys):
     target = tmp_path / "brain.sqlite"
     snapshot = tmp_path / "snapshot.sqlite"
     write_restore_fixture(target, "old target")
@@ -556,11 +556,16 @@ def test_restore_backup_moves_current_database_and_sidecars_aside(tmp_path):
     sidecar.write_bytes(b"sidecar bytes")
 
     backup.restore_backup(snapshot, target)
+    output = capsys.readouterr().out
 
     with sqlite3.connect(target) as database:
         assert database.execute("SELECT text FROM sources").fetchone()[0] == "restored snapshot"
     assert not sidecar.exists()
-    assert any(path.read_bytes() == b"sidecar bytes" for path in tmp_path.rglob("*") if path.is_file())
+    aside_line = next(line for line in output.splitlines() if "Set aside existing database at " in line)
+    aside = Path(aside_line.split(" at ", 1)[1])
+    assert aside.is_dir()
+    assert (aside / "brain.sqlite").is_file()
+    assert (aside / "brain.sqlite-journal").read_bytes() == b"sidecar bytes"
 
 
 def test_supersession_requires_newer_event_and_keeps_history(memory):

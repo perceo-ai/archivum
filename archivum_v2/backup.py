@@ -66,6 +66,8 @@ def restore_backup(backup, target):
                 moved.append((saved, current))
         os.replace(staging, target)
         target.chmod(0o600)
+        if moved:
+            print(f"Set aside existing database at {aside}")
     except Exception:
         if staging.exists():
             staging.unlink()
