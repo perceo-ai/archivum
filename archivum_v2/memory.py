@@ -60,6 +60,8 @@ def event_time(value):
 # What the owner can approve per agent token. Every agent starts with none; the owner role has all.
 PERMISSIONS = ("sessions",)
 RECORD_AGENT = "record"  # the source of a problem or fix that was recorded deliberately
+# The same test as `is_record`, as SQL over `facts f`.
+RECORD = f"f.kind IN ('problem', 'fix') AND (SELECT agent FROM sources WHERE id = f.source_id) = '{RECORD_AGENT}'"
 CURRENT = "NOT EXISTS (SELECT 1 FROM facts child WHERE child.scope_id = f.scope_id AND child.supersedes = f.id)"
 FACT_SELECT = (
     "SELECT f.*, s.agent, s.external_id, (SELECT GROUP_CONCAT(source_id) FROM fact_sources WHERE scope_id = f.scope_id AND fact_id = f.id) AS source_ids "
@@ -914,31 +916,31 @@ class Memory:
         entity["fact_count"] = fact_count
         return entity
 
-    def _fact_counts(self, database, scope_id=DEFAULT_SCOPE):
+    def _fact_counts(self, database, scope_id=DEFAULT_SCOPE, records=True):
         scope_id = require_scope(scope_id)
-        counts = {}
-        for (topic,) in database.execute(f"SELECT topic FROM facts f WHERE f.scope_id = ? AND topic IS NOT NULL AND {CURRENT}", (scope_id,)):
+        counts, hide = {}, "" if records else f" AND NOT ({RECORD})"
+        for (topic,) in database.execute(f"SELECT topic FROM facts f WHERE f.scope_id = ? AND topic IS NOT NULL AND {CURRENT}{hide}", (scope_id,)):
             key = entity_key(topic)
             if key:
                 counts[key] = counts.get(key, 0) + 1
         return counts
 
-    def entities(self, scope_id=DEFAULT_SCOPE):
-        """Entities that have current facts, largest first."""
+    def entities(self, scope_id=DEFAULT_SCOPE, records=True):
+        """Entities that have current facts, largest first. Without `records`, those are not counted."""
         scope_id = require_scope(scope_id)
         with self.connect() as database:
-            counts = self._fact_counts(database, scope_id)
+            counts = self._fact_counts(database, scope_id, records)
             rows = database.execute("SELECT * FROM entities").fetchall()
         include_summary = scope_id == DEFAULT_SCOPE
         listed = [self._entity_row(row, counts.get(row["key"], 0), include_summary=include_summary) for row in rows if counts.get(row["key"])]
         return sorted(listed, key=lambda entity: (-entity["fact_count"], entity["key"]))
 
-    def resolve_entity(self, name, scope_id=DEFAULT_SCOPE):
+    def resolve_entity(self, name, scope_id=DEFAULT_SCOPE, records=True):
         """The entity key for a key, name, alias or repo name (following merges), or None."""
         scope_id = require_scope(scope_id)
         raw = (name or "").strip().lower()
         with self.connect() as database:
-            counts = self._fact_counts(database, scope_id)
+            counts = self._fact_counts(database, scope_id, records)
             if raw.count(":") == 1 and "/" not in raw:
                 if scope_id != DEFAULT_SCOPE:
                     return raw if counts.get(raw) and database.execute("SELECT 1 FROM entities WHERE key = ?", (raw,)).fetchone() else None
@@ -968,23 +970,24 @@ class Memory:
             rows = database.execute(f"{FACT_SELECT} WHERE f.scope_id = ? AND {CURRENT} AND f.topic IS NOT NULL ORDER BY f.recorded_at DESC", (scope_id,)).fetchall()
         return [self.fact_dict(fact) for fact in rows if entity_key(fact["topic"]) == key]
 
-    def entity(self, key, with_facts=True, scope_id=DEFAULT_SCOPE):
+    def entity(self, key, with_facts=True, scope_id=DEFAULT_SCOPE, records=True):
         """An entity with its current facts, newest first; follows merges. None if unknown.
-        Without facts, `fact_count` is None and nothing but the entity row is read."""
+        Without facts, `fact_count` is None and nothing but the entity row is read.
+        Without `records`, an entity that has only those is unknown."""
         scope_id = require_scope(scope_id)
-        key = self.resolve_entity(key, scope_id=scope_id)
+        key = self.resolve_entity(key, scope_id=scope_id, records=records)
         if not key:
             return None
         with self.connect() as database:
             row = database.execute("SELECT * FROM entities WHERE key = ?", (key,)).fetchone()
-            count = self._fact_counts(database, scope_id).get(key, 0)
+            count = self._fact_counts(database, scope_id, records).get(key, 0)
         if not row:
             return None
         if not with_facts:
             if not count:
                 return None
             return self._entity_row(row, None, include_summary=scope_id == DEFAULT_SCOPE)
-        facts = self.facts_for_entity(key, scope_id=scope_id)
+        facts = [fact for fact in self.facts_for_entity(key, scope_id=scope_id) if records or not is_record(fact)]
         return dict(self._entity_row(row, len(facts), include_summary=scope_id == DEFAULT_SCOPE), facts=facts)
 
     def merge_entity(self, from_key, to_key):
@@ -1102,7 +1105,7 @@ class Memory:
             raise ValueError("since and until must be ISO dates or timestamps") from error
         entity = (entity or "").strip().lower() or None
         if entity:
-            entity = self.resolve_entity(entity, scope_id=scope_id) or entity
+            entity = self.resolve_entity(entity, scope_id=scope_id, records=records) or entity
         filtered = bool(start or end or entity)
 
         def keep(fact):
@@ -1126,7 +1129,7 @@ class Memory:
                 where += " AND f.project_id IS ?"
                 values.append(project_id)
             if not records:
-                where += " AND NOT (f.kind IN ('problem', 'fix') AND s.agent = 'record')"
+                where += f" AND NOT ({RECORD})"
             # Without a window (or a bare-name entity) the newest `limit` rows are the answer.
             bounded = not windowed and (not entity or prefix)
             with self.connect() as database:
@@ -1134,7 +1137,12 @@ class Memory:
                 rows = database.execute(sql, [scope_id, *values] + ([limit] if bounded else [])).fetchall()
             recent = [dict(self.fact_dict(row), score=0.0) for row in rows]
             return [fact for fact in recent if keep(fact)][:limit]
-        depth = FILTERED_CANDIDATES if filtered else CANDIDATES
+        wanted, hidden = FILTERED_CANDIDATES if filtered else CANDIDATES, set()
+        if not records:
+            with self.connect() as database:
+                hidden = {row[0] for row in database.execute(f"SELECT f.id FROM facts f WHERE f.scope_id = ? AND {RECORD} AND {CURRENT}", (scope_id,))}
+        # Hidden records must not use up places in a ranking, so look that much deeper and drop them first.
+        depth = wanted + len(hidden)
         rankings = [self.keyword_ranked(query, depth, scope_id=scope_id, project_id=project_id)]
         provider_allowed = scope_id == DEFAULT_SCOPE or self.company_provider_approved
         if self.embedder and mode != "keyword" and provider_allowed:
@@ -1147,6 +1155,8 @@ class Memory:
             except Exception:
                 pass  # embeddings unavailable: keyword results, reported as such
         rankings.append(self._entity_ranked(query, depth, scope_id=scope_id, project_id=project_id))
+        if hidden:
+            rankings = [[fact_id for fact_id in ranking if fact_id not in hidden][:wanted] for ranking in rankings]
         fused = rrf([ranking for ranking in rankings if ranking])
         found = self._facts_by_id([fact_id for fact_id, _ in fused], scope_id=scope_id)
         results = [dict(found[fact_id], score=round(score, 6)) for fact_id, score in fused if fact_id in found]
@@ -1170,7 +1180,9 @@ class Memory:
         return results[:limit]
 
     def candidates(self, text, limit=100, scope_id=DEFAULT_SCOPE):
-        """Current facts most related to a source, so updates can reach older facts."""
+        """Current facts most related to a source, so updates can reach older facts.
+
+        Never records: extraction could repeat one as an ordinary fact, which every agent may read."""
         scope_id = require_scope(scope_id)
         words = {word for word in re.findall(r"\w+", text.lower(), flags=re.UNICODE) if len(word) > 2}
         with self.connect() as database:
@@ -1180,7 +1192,7 @@ class Memory:
                 f"WHERE f.scope_id = ? AND {CURRENT} ORDER BY f.recorded_at DESC",
                 (scope_id,),
             ).fetchall()
-        facts = [self.fact_dict(row) for row in rows]
+        facts = [fact for fact in map(self.fact_dict, rows) if not is_record(fact)]
         def overlap(fact):
             return len(words & set(re.findall(r"\w+", f"{fact['text']} {fact['topic'] or ''}".lower(), flags=re.UNICODE)))
         return sorted(facts, key=overlap, reverse=True)[:limit]

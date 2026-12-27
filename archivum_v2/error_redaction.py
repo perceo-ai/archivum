@@ -13,12 +13,19 @@ KEPT_CHARS = 16384
 HIDDEN = "[REDACTED]"
 SECRET_WORD = (r"(?:pass(?!e[ds]\b|ing\b)|pwd|secret|token|credential|api[ _-]?key|access[ _-]?key|private[ _-]?key|account[ _-]?key|signing[ _-]?key"
                r"|encryption[ _-]?key|auth(?!or(?:s|ed)?\b)|cookie|session[ _-]?(?:id|key)?\b|signature|\bsig\b|\bdsn\b|jwt|bearer)[\w.-]{0,60}")
+# Not "tests/test_auth.py:": only source files, as `grep -r` prints "secrets/token.txt:" before a secret.
+SOURCE_FILES = "py pyi js jsx mjs cjs ts tsx go rs rb java kt swift c cc cpp h hpp cs php sh sql vue svelte".split()
+NOT_A_FILE = "(?!:(?:" + "|".join(rf"(?<=\.{ending}:)" for ending in SOURCE_FILES) + "))"
 QUOTED = r"\"(?:\\.|[^\"\\]){0,4000}\"[^\s,;}\])]*|'(?:\\.|[^'\\]){0,4000}'[^\s,;}\])]*"
+# Colours and other terminal codes, which can stand between a name and its value.
+TERMINAL = re.compile(r"\x1b(?:\[[0-?]{0,30}[ -/]{0,5}[@-~]|\][^\x07\x1b\n]{0,500}(?:\x07|\x1b\\))|\x1b")
 KEY = re.compile(r"-----[^\n]{0,40}\bKEY|AGE-SECRET-KEY", re.IGNORECASE)
 # A whole key, or one cut off by the end of the text.
 KEY_BLOCK = re.compile(r"-----BEGIN [A-Z ]{0,40}PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]{0,40}PRIVATE KEY-----|\Z)")
 # Two lines in a row (or one with literal "\n") that are nothing but a long run of base64.
 KEY_BODY = re.compile(r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/=]{60,200}(?:\\r)?(?:\\n|[ \t\r]*\n[^\nA-Za-z0-9+/=]{0,8}(?:\d{1,7}[:\t |-]{1,4})?)[A-Za-z0-9+/=]{60}")
+
+PASSWORD_COMMAND = r"(?:login|sshpass|mysql\w{0,10}|mariadb\w{0,10}|mongo\w{0,10}|redis-cli|ldap\w{0,10}|htpasswd)"
 
 PATTERNS = [(re.compile(pattern), replacement) for pattern, replacement in (
     # Any NAME=value, wherever it stands on its line: the rest of the line may all be the value.
@@ -26,12 +33,22 @@ PATTERNS = [(re.compile(pattern), replacement) for pattern, replacement in (
     # A YAML block: every indented line under its name.
     (rf"(?i)({SECRET_WORD}[\"']{{0,4}}:[ \t]{{0,20}}[|>][+-]?[ \t]{{0,20}}\n)(?:[ \t]{{1,200}}[^\n]*(?:\n|\Z)){{1,200}}", rf"\1 {HIDDEN}\n"),
     # password: x, "client_secret": "x", :password=>"x", Cookie: x
-    (rf"(?i)({SECRET_WORD}[\\\"']{{0,4}}[ \t]{{0,20}}(?::=|=>|[:=]|\b(?:is|was)\b)\s{{0,20}})(?:{QUOTED}|[^\n]+)", rf"\1{HIDDEN}"),
+    (rf"(?i)({SECRET_WORD}{NOT_A_FILE}[\\\"']{{0,4}}[ \t]{{0,20}}(?::=|=>|[:=]|\b(?:is|was)\b)\s{{0,20}})(?:{QUOTED}|[^\n]+)", rf"\1{HIDDEN}"),
     # --password x, --api-key=x
     (rf"(?i)(--?[\w-]{{0,30}}{SECRET_WORD}[ \t=]{{1,4}})(?:{QUOTED}|[^\s]+)", rf"\1{HIDDEN}"),
+    # ['psql', '--password', 'x'], as Python prints a failed command; -px, -p x and -u name:x in the same form.
+    (rf"(?i)([\"']--?[\w-]{{0,30}}{SECRET_WORD}[\"'],\s{{0,4}})(?:{QUOTED})", rf"\1{HIDDEN}"),
+    (r"([\"']-p)[^\s\"',]+", rf"\1{HIDDEN}"),
+    (rf"(?i)(\b{PASSWORD_COMMAND}\b[^\n]{{0,300}}?[\"']-[paw][\"'],\s{{0,4}})(?:{QUOTED})", rf"\1{HIDDEN}"),
+    (r"([\"'](?:-u|--user|--proxy-user)[\"'],\s{0,4}[\"'][^\s:\"']{1,100}:)[^\s\"']+", rf"\1{HIDDEN}"),
+    # name: DB_PASSWORD, then value: x; <password>x</password>; login me password x; Invalid password x1
+    (rf"(?i)({SECRET_WORD}[\\\"']{{0,4}},?\s{{1,40}}[\\\"']{{0,4}}value[\\\"']{{0,4}}[ \t]{{0,20}}[:=][ \t]{{0,20}})(?:\[REDACTED\]|{QUOTED}|[^\n]+)", rf"\1{HIDDEN}"),
+    (rf"(?i)(<[\w:.-]{{0,40}}{SECRET_WORD}(?:\s[^<>]{{0,200}})?>)[^<]{{1,4000}}(?=</)", rf"\1{HIDDEN}"),
+    (r"(?i)(\b(?:login|account|machine)\s{1,10}[^\s]{1,200}\s{1,10}password\s{1,10})[^\s]+", rf"\1{HIDDEN}"),
+    (rf"(?i)(\b(?:invalid|incorrect|wrong|bad)\s{SECRET_WORD}[ \t]{{1,4}}[\"']?)(?=[^\s]{{0,200}}\d)[^\s\"']{{4,}}", rf"\1{HIDDEN}"),
     # -px anywhere; -p x, -a x, -w x for commands that take a password that way; -u name:x
     (r"((?:^|(?<=\s))-p)[^\s]+", rf"\1{HIDDEN}"),
-    (r"(?i)(\b(?:login|sshpass|mysql\w{0,10}|mariadb\w{0,10}|mongo\w{0,10}|redis-cli|ldap\w{0,10}|htpasswd)\b[^\n]{0,300}?\s-[paw][ \t]{1,4})[^\s]+", rf"\1{HIDDEN}"),
+    (rf"(?i)(\b{PASSWORD_COMMAND}\b[^\n]{{0,300}}?\s-[paw][ \t]{{1,4}})[^\s]+", rf"\1{HIDDEN}"),
     (r"((?:^|(?<=\s))(?:-u|--user|--proxy-user)[ \t=]{0,4}[^\s:]{1,100}:)[^\s]+", rf"\1{HIDDEN}"),
     (r"\b((?:Basic|Digest|Negotiate|NTLM|ApiKey)\s{1,4})(?=[^\s]{0,200}[A-Z0-9=])[A-Za-z0-9+/=._~-]{6,}", rf"\1{HIDDEN}"),
     # URLs: anything before @, every query, and webhook addresses, whose path is the secret.
@@ -55,6 +72,7 @@ def key_left_open(text, was_open=False):
 def redact_error(text):
     """The start of a tool error without anything that looks like a secret, or "" when it may hold part of a key."""
     text = re.sub("[\ud800-\udfff]", "\ufffd", text)
+    text = TERMINAL.sub("", text)
     text = KEY_BLOCK.sub("[KEY REDACTED]", text)
     if KEY.search(text):
         return ""

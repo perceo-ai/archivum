@@ -44,6 +44,26 @@ SHAPES = {
     "connection string": "Server=h;Uid=me;Pwd=SECRETaa1;",
     "opaque": "got x9KfSECRETaa1Lq82mZpQvT7rYbNw3Hd",
     "ruby hash": ":password=>\"SECRETaa1\"",
+    # From the second review.
+    "python command, attached flag": "Command '['mysql', '-pSECRETaa1']' returned non-zero exit status 1",
+    "python command, long flag": "Command '['psql', '--password', 'SECRETaa1']' returned non-zero exit status 1",
+    "python command, spaces": "['tool', '--api-key', 'first SECRETaa1', 'x']",
+    "json command": '["psql", "--password", "SECRETaa1"]',
+    "python command, short flag": "['docker', 'login', '-u', 'me', '-p', 'SECRETaa1']",
+    "python command, user": "['curl', '-u', 'me:SECRETaa1', 'https://h']",
+    "kubernetes": "- name: DB_PASSWORD\n  value: SECRETaa1",
+    "kubernetes json": '{"name": "DB_PASSWORD",\n   "value": "SECRETaa1"}',
+    "python name and value": "{'name': 'DB_PASSWORD', 'value': 'SECRETaa1'}",
+    "xml attributes": '<add key="DbPassword" value="SECRETaa1" />',
+    "xml": "<password>SECRETaa1</password>",
+    "xml with attributes": '<db:password type="text">first SECRETaa1</db:password>',
+    "netrc": "machine h login u password SECRETaa1",
+    "netrc lines": "machine h\n  login u\n  password SECRETaa1",
+    "named in a sentence": "Invalid password SECRETaa1 for user bob",
+    "coloured name": "\x1b[31mpassword\x1b[0m: SECRETaa1",
+    "coloured env": "\x1b[1;32mDB_PASS\x1b[0m=SECRETaa1",
+    "coloured inside": "DB_\x1b[KPASS\x1b[38:5:1m=\x1b[4mSECRETaa1",
+    "terminal title": "pass\x1b]0;title\x07word: SECRETaa1",
 }
 
 
@@ -81,9 +101,30 @@ def test_an_error_that_looks_like_part_of_a_key_is_dropped(text):
     "npm ERR! code ELIFECYCLE\nnpm ERR! errno 1",
     "TypeError: unsupported operand type(s) for +: 'int' and 'str'\n  File \"/srv/app.py\", line 12, in run",
     "Author: someone\nDate: today",
+    "FAILED tests/test_auth.py::test_login - AssertionError: assert 401 == 200",
+    "tokenizer.py:88: ValueError: bad input",
+    "src/auth/session-token.ts:12:5 - error TS2322: Type 'string' is not assignable",
+    "credentials.go:7:2: undefined: Open",
+    "Command '['mkdir', '-p', 'build']' returned non-zero exit status 1",
+    "FATAL: password authentication failed for user \"me\"",
+    "SyntaxError: invalid token in line 4",
 ])
 def test_ordinary_errors_stay_readable(text):
     assert redact_error(text) == text
+
+
+@pytest.mark.parametrize("text", [
+    "secrets/token.txt:SECRETaa1",  # only source files are taken as file names
+    "auth.py: password: SECRETaa1",
+    "test_auth.py:3:DB_PASS=SECRETaa1",
+    '"auth.py": "SECRETaa1"',
+])
+def test_a_file_name_does_not_shield_a_secret(text):
+    assert "SECRETaa1" not in redact_error(text)
+
+
+def test_colours_are_removed():
+    assert redact_error("\x1b[1;31mFAILED\x1b[0m in 3s") == "FAILED in 3s"
 
 
 def test_broken_characters_are_replaced():
@@ -97,6 +138,8 @@ def test_message_redaction_is_unchanged():
 
 def test_redaction_time_grows_with_length_only():
     begun = time.perf_counter()
-    for text in ("a" * 10**6, "A" * 10**6, "://" * 300000, "pass" * 250000, "-p " * 300000, '"' * 10**6, "password=\\\"" * 90000, "aA1" * 300000, "\n" * 10**6):
+    for text in ("a" * 10**6, "A" * 10**6, "://" * 300000, "pass" * 250000, "-p " * 300000, '"' * 10**6, "password=\\\"" * 90000, "aA1" * 300000, "\n" * 10**6,
+                 "\x1b[" * 300000, "\x1b]" * 300000, "<pass" * 200000, "<pass>" * 200000, "'-pass', " * 100000, "login a password " * 60000,
+                 "pass value " * 90000, "invalid password " * 60000, "mysql '-p', " * 80000, "auth.py" * 140000):
         redact_error(text)
     assert time.perf_counter() - begun < 5

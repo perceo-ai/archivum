@@ -202,9 +202,21 @@ ARCHIVUM_DB=/path/to/brain.sqlite uv run python -m archivum_v2.delete_session_te
 
 deletes all of them for every audience, with their indexes, and keeps sources and facts;
 the messages also remain in the sources until those are deleted. Turn the hooks'
-setting off first, or machines may send what they still have queued. Deleted
-text is overwritten in the database file, not just unlinked, but backups, snapshots and
-copies made earlier still hold it: delete or expire those separately.
+setting off first, or machines may send what they still have queued.
+
+Deleted session text and sources are overwritten in the database file, not just
+unlinked. The keyword index of facts is the exception, with session search on or off:
+after a source is deleted, single words from its facts can stay in that index's part of
+the file, though no search finds them, until SQLite happens to rewrite it. To remove them
+at once, stop the server and run this on the database:
+
+```sql
+PRAGMA secure_delete = ON;
+INSERT INTO facts_fts(facts_fts) VALUES ('rebuild');
+```
+
+Backups, snapshots and copies made earlier also still hold deleted text:
+delete or expire those separately.
 
 
 ### Problems and fixes
@@ -219,8 +231,8 @@ a problem lists fixes from other projects as advice. The brief for a repository 
 up to three open problems, each with one similar fix.
 
 Records need the same approval as sessions (the `sessions` permission). An agent without
-it cannot read, write or correct them, and they are left out of its recall, briefs and
-entity pages. Entity summaries never include them.
+it cannot read, write or correct them, and they are left out of its recall, briefs,
+entity list and entity pages. Entity summaries never include them.
 
 ### Importing existing assistant memories
 

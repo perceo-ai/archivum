@@ -233,6 +233,7 @@ class Transcripts:
             raise ValueError("since and until must be ISO dates or timestamps") from error
         index = index_name(scope_id)
         with self.memory.connect() as database:
+            database.execute("BEGIN")  # one view of the data, or `delete_all` could drop the index between two queries
             if not database.execute("SELECT 1 FROM sqlite_master WHERE name = ?", (index,)).fetchone():
                 return []
             if author:

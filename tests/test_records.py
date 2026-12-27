@@ -4,9 +4,9 @@ import json
 import pytest
 from fastapi.testclient import TestClient
 
-from archivum_v2.api import create_app, summarize_dirty
+from archivum_v2.api import create_app, process_pending, summarize_dirty
 from archivum_v2.mcp_server import create_mcp
-from archivum_v2.memory import Memory
+from archivum_v2.memory import Memory, is_record
 from archivum_v2.records import Records
 from archivum_v2.transcripts import Transcripts
 
@@ -287,6 +287,75 @@ def test_hidden_records_do_not_use_up_a_limit(memory):
         records.add_problem(f"Zebra zebra problem {number}")
     for query in ("", "zebra"):
         assert [fact["text"] for fact in memory.recall(query, 1, records=False)] == ["Zebra runs on Redis"]
+
+
+def crowd(memory, scope_id="private:owner", count=60):
+    """Five ordinary facts, then many newer records that match the same words better."""
+    source = memory.capture("m", "facts", "text", scope_id=scope_id)
+    memory.apply(source, [{"text": f"Zebra runs on Redis number {number}", "topic": f"project:alpha:n{number}"} for number in range(5)], scope_id=scope_id)
+    records = Records(memory, Transcripts(memory, {"private", COMPANY}))
+    for number in range(count):
+        records.add_problem(f"Zebra zebra problem {number}", project="alpha", scope_id=scope_id)
+
+
+@pytest.mark.parametrize("ranking", ["keyword", "company", "vector", "entity"])
+def test_many_hidden_records_do_not_crowd_out_ordinary_facts(memory, ranking):
+    scope, query = COMPANY if ranking == "company" else "private:owner", "zebra"
+    crowd(memory, scope)
+    if ranking == "vector":
+        query = "striped"  # shares no word with anything stored
+        memory.embedder = type("Embedder", (), {"model": "m", "__call__": lambda self, texts, timeout=None: [[1.0, 0.0]]})()
+        memory.store_vectors("m", [(fact["id"], [1.0, 0.0 if is_record(fact) else 0.5], fact["topic"]) for fact in memory.recall(limit=100)])
+    if ranking == "entity":
+        query = "stripes"
+        memory.add_alias("project:alpha", query)
+    found = memory.recall(query, records=False, scope_id=scope)
+    assert sorted(fact["text"] for fact in found) == [f"Zebra runs on Redis number {number}" for number in range(5)]
+    assert memory.last_recall_mode == ("hybrid" if ranking == "vector" else "keyword")
+    assert all(is_record(fact) for fact in memory.recall(query, scope_id=scope))  # an approved caller still gets the best matches
+
+
+def test_leaving_records_out_ranks_as_if_they_were_never_there(memory):
+    source = memory.capture("m", "facts", "text")
+    memory.apply(source, [{"text": f"Zebra note {number} " + "zebra " * (number % 7), "topic": f"project:alpha:n{number}"} for number in range(80)])
+    before = memory.recall("zebra alpha", 100, records=False)
+    assert before == memory.recall("zebra alpha", 100)
+    records = Records(memory, Transcripts(memory, {"private"}))
+    for number in range(60):
+        records.add_problem(f"Zebra zebra problem {number}", project="alpha")
+    after = memory.recall("zebra alpha", 100, records=False)
+    assert len(after) == len(before)  # hidden records widen the search but never the result
+
+
+def test_extraction_is_not_shown_records(memory, records):
+    source = memory.capture("m", "f", "text")
+    memory.apply(source, [{"text": "Zebra queue runs on Redis"}])
+    records.add_fix("Zebra queue needs a cap", problem_id=records.add_problem("Zebra queue drops jobs", project="alpha")["id"])
+    assert [fact["text"] for fact in memory.candidates("zebra queue")] == ["Zebra queue runs on Redis"]
+    memory.capture("m", "g", "What about the zebra queue?")
+    # A model that repeats whatever it was given must not turn a record into an ordinary fact.
+    process_pending(memory, lambda text, known: [{"text": f"Known: {fact['text']}"} for fact in known])
+    readable = " ".join(fact["text"] for fact in memory.recall(limit=100, records=False))
+    assert "Known: Zebra queue runs on Redis" in readable
+    assert "drops jobs" not in readable and "needs a cap" not in readable
+
+
+def test_the_entity_list_leaves_out_records_for_an_unapproved_agent(memory, records):
+    agent = memory.issue_client("agent", "agent")
+    source = memory.capture("m", "f", "text")
+    memory.apply(source, [{"text": "Alpha runs on Redis", "topic": "project:alpha:store"}])
+    records.add_problem("Zebra queue drops jobs", project="alpha")
+    records.add_problem("Zebra login fails", project="beta")
+    client = TestClient(create_app(memory, lambda *_: [], worker=False, transcripts=Transcripts(memory, {"private"})))
+    headers = {"Authorization": f"Bearer {agent['token']}"}
+    listed = lambda: {item["key"]: item["fact_count"] for item in client.get("/v1/entities", headers=headers).json()}
+    page = lambda key: client.get(f"/v1/entities/{key}", headers=headers)
+    assert listed() == {"project:alpha": 1}
+    assert page("project:alpha").json()["fact_count"] == 1
+    assert page("project:beta").status_code == page("project:unknown").status_code == 404
+    memory.set_permission(agent["id"], "sessions", True)
+    assert listed() == {"project:alpha": 2, "project:beta": 1}
+    assert page("project:beta").json()["fact_count"] == 1
 
 
 def test_http_records_are_off_by_default(memory):

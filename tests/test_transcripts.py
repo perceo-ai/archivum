@@ -1,4 +1,5 @@
 import sqlite3
+import threading
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -373,6 +374,22 @@ def test_deleting_a_source_erases_its_text_from_the_file(memory):
     assert b"wombat" in memory.path.read_bytes()
     memory.delete_source(source)
     assert b"wombat" not in memory.path.read_bytes()
+
+
+def test_a_search_during_deletion_does_not_fail(memory, monkeypatch):
+    on = Transcripts(memory, {"private"})
+    save(on, "a", [chunk("user", "zebra question")])
+    clause, deletion = Transcripts.project_clause, threading.Thread(target=on.delete_all)
+
+    def delete_meanwhile(*arguments):
+        deletion.start()
+        deletion.join(1)  # either it finishes now, or it is waiting for this search
+        return clause(*arguments)
+
+    monkeypatch.setattr(Transcripts, "project_clause", staticmethod(delete_meanwhile))
+    assert [hit["excerpt"] for hit in on.search("zebra", current="alpha")] == ["zebra question"]
+    deletion.join(10)
+    assert not deletion.is_alive() and on.search("zebra") == []
 
 
 def test_the_owner_can_delete_all_session_text(memory, monkeypatch, capsys):
