@@ -1,3 +1,6 @@
+import base64
+import hashlib
+import re
 import sqlite3
 from urllib.parse import parse_qs, urlparse
 
@@ -442,6 +445,7 @@ def test_an_agent_is_approved_with_a_passkey_made_for_that_request(site):
     client_id = register(browser)
     first, second = start_authorization(browser, client_id)[0], start_authorization(browser, client_id)[0]
     page = browser.get("/oauth/consent", params={"request": first})
+    only_own_scripts(page)
     assert "approve-passkey" in page.text and "agent.example" in page.text
     answer = json.dumps(passkey.get(options(browser, purpose="consent", request=first)))
     assert consent(browser, second, passkey=answer).status_code == 401
@@ -621,18 +625,22 @@ def test_a_passkey_is_not_kept_when_the_token_behind_the_session_is_revoked_mean
 
 # Pages and headers
 
+def only_own_scripts(page):
+    """The policy names the exact scripts of the page: no address and no nonce, which a proxy could copy to a script it adds."""
+    policy = dict(part.strip().split(" ", 1) for part in page.headers["content-security-policy"].split(";"))
+    scripts = re.findall(r"<script([^>]*)>(.*?)</script>", page.text, re.DOTALL)
+    assert scripts and not any(attributes for attributes, _ in scripts)
+    assert policy["script-src"].split() == ["'sha256-" + base64.b64encode(hashlib.sha256(text.encode()).digest()).decode() + "'" for _, text in scripts]
+    assert policy["default-src"] == "'none'" and policy["frame-ancestors"] == "'none'" and policy["base-uri"] == "'none'" and policy["connect-src"] == "'self'"
+
+
 def test_pages_run_only_their_own_scripts_and_private_answers_are_not_cached(site):
     browser = site.signed_in()
     page = browser.get("/")
-    policy = page.headers["content-security-policy"]
-    nonce = policy.split("'nonce-")[1].split("'")[0]
-    assert f'<script nonce="{nonce}">' in page.text and "<script>" not in page.text
-    assert "default-src 'none'" in policy and "frame-ancestors 'none'" in policy and "unsafe-inline" not in policy.split("script-src")[1].split(";")[0]
-    assert browser.get("/").headers["content-security-policy"] != policy
+    only_own_scripts(page)
+    assert "/assets/" not in page.text and browser.get("/assets/passkey.js").status_code == 404
     answer = browser.get("/v1/facts")
     assert answer.headers["cache-control"] == "no-store" and answer.headers["x-content-type-options"] == "nosniff"
-    assert browser.get("/assets/passkey.js").status_code == 200
-    assert browser.get("/assets/../api.py").status_code == 404
 
 
 def test_without_a_public_url_the_token_works_as_before(tmp_path):

@@ -528,7 +528,8 @@ def test_a_hosted_agent_gets_sessions_only_if_the_owner_ticks_the_box(tmp_path):
     build = lambda transcripts: TestClient(create_app(memory, lambda text, candidates: [], worker=False, public_url=PUBLIC, transcripts=transcripts), base_url=PUBLIC)
 
     def page(client, client_id):
-        return client.get("/oauth/consent", params={"request": start_authorization(client, client_id)[0]}).text
+        """What the owner sees: the page up to its script, which has its own use of the word session."""
+        return client.get("/oauth/consent", params={"request": start_authorization(client, client_id)[0]}).text.split("<script>")[0]
 
     with build(None) as client:
         client_id = register(client)

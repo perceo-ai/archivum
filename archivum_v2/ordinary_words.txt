@@ -15,7 +15,7 @@
 # Not from SCOWL: words of this field, places (many are also people's names), days, months and languages.
 admin api app apps async auth backend backends boolean bot bots bugfix changelog changelogs chatbot checkbox cli codebase config configs cors cron cronjob
 crontab css csv dataset datasets datetime dev devops diff dns docker dockerfile docs dropdown endpoint endpoints env frontend frontends fullstack hostname
-hotfix html http https inbox init inline json kanban localhost login logins logout lookup mac metadata middleware middlewares namespace oauth offline onboarding
+hotfix html http https inbox init inline json kanban localhost login logins logout lookup mac meta metadata middleware middlewares namespace oauth offline onboarding
 online param params podcast popup readme rebase refactor regex regexes repo repos roadmap roadmaps rollback rollout sandbox schema schemas screenshot
 screenshots sdk serverless sidebar signup smartphone sql ssh ssl startup startups submodule subnet timeout timestamp timestamps tls todo todos tokenizer toml
 tooltip uptime url urls username webapp webcam webhook webhooks website websocket websockets wifi wiki workflow workflows workspace workspaces xml yaml yml
@@ -27,7 +27,7 @@ madison madrid malaysia mali malta manchester manila melbourne memphis mexico mi
 nevada nigeria norway orlando oslo oxford pakistan panama paris persia peru philadelphia poland portland portugal prague quebec rio romania rome russia savannah
 scotland seattle seoul serbia shanghai siberia sicily singapore spain stockholm sudan sweden switzerland sydney syria taiwan texas thailand tokyo toronto
 tunisia ukraine utah venice vermont victoria vienna vietnam virginia wales warsaw washington yemen york zurich
-african american april british chinese christmas december dutch easter english european february friday german greek indian italian january japanese july june
+african american april british chinese christian christmas december dutch easter english european february friday german greek indian italian january japanese july june
 monday november october russian saturday september spanish sunday thursday tuesday wednesday
 #
 # From SCOWL:

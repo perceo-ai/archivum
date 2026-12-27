@@ -1,3 +1,4 @@
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -302,3 +303,29 @@ def test_revoking_the_owner_token_replaces_it_and_clears_logins_by_default(web, 
     web.token = token
     use_token(web, device)
     clean(device)
+
+
+@pytest.mark.parametrize("size", ["phone", "desktop"])
+def test_scripts_added_on_the_way_never_run(web, size):
+    """Cloudflare adds its analytics script to pages it passes on, with the nonce of the page's policy if it has one."""
+    device, asked = web.device(size), []
+
+    def add_scripts(route):
+        answer = route.fetch()
+        nonce = re.search(r"'nonce-([^']+)'", answer.headers["content-security-policy"])
+        mark = f' nonce="{nonce[1]}"' if nonce else ""
+        added = (f'<script type="module" src="https://static.cloudflareinsights.com/beacon.min.js"{mark}></script>'
+                 f'<script src="/cdn-cgi/added.js"{mark}></script><script{mark}>window.outside = "inline"</script>')
+        route.fulfill(response=answer, body=answer.text().replace("</body>", added + "</body>"))
+
+    def serve_script(route):
+        asked.append(route.request.url)
+        route.fulfill(body="window.outside = 'loaded'", content_type="text/javascript", headers={"Access-Control-Allow-Origin": "*"})
+
+    device.page.route(web.origin + "/", add_scripts)
+    device.page.route("**/beacon.min.js", serve_script)
+    device.page.route("**/cdn-cgi/**", serve_script)
+    use_token(web, device)
+    assert "cloudflareinsights" in device.page.content()  # it was added, and still did nothing
+    assert device.page.evaluate("window.outside") is None and asked == []
+    assert len([error for error in device.errors if "Content Security Policy" in error]) == 3 == len(device.errors)
