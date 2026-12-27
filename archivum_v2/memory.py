@@ -175,11 +175,44 @@ class Memory:
         run_migrations(database, (
             (1, self._ensure_scope_columns),
             (2, self._ensure_metadata_columns),
+            (3, self._review_legacy_state),
         ))
         database.execute(
             "INSERT OR IGNORE INTO users(id, handle, display_name, state, workspace_role) VALUES (?, ?, ?, 'active', 'admin')",
             (DEFAULT_USER, DEFAULT_USER, "Owner"),
         )
+
+    @staticmethod
+    def _has_table(database, name):
+        return (
+            database.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+                (name,),
+            ).fetchone()
+            is not None
+        )
+
+    def _review_legacy_state(self, database):
+        if self._has_table(database, "clients") and self._has_table(database, "sources"):
+            database.execute("""
+                UPDATE sources
+                SET client_id = substr(external_id, 1, instr(external_id, '/') - 1)
+                WHERE client_id IS NULL
+                  AND instr(external_id, '/') > 1
+                  AND EXISTS (
+                    SELECT 1 FROM clients
+                    WHERE clients.id = substr(sources.external_id, 1, instr(sources.external_id, '/') - 1)
+                  )
+            """)
+        if self._has_table(database, "entities"):
+            database.execute(
+                "UPDATE entities SET summary = NULL, summary_fact_ids = NULL, summarized_at = NULL, dirty = 1, attempts = 0, retry_at = NULL"
+            )
+        if self._has_table(database, "fact_vectors"):
+            database.execute("DELETE FROM fact_vectors")
+        for table in ("oauth_tokens", "oauth_codes", "oauth_requests"):
+            if self._has_table(database, table):
+                database.execute(f"DELETE FROM {table}")
 
     def _ensure_scope_columns(self, database):
         source_columns = {row["name"] for row in database.execute("PRAGMA table_info(sources)")}

@@ -230,6 +230,62 @@ def test_legacy_unscoped_database_is_stamped_private_and_releases_source_uniquen
     assert migrated.recall("company") == []
     assert [fact["text"] for fact in migrated.recall("company", scope_id="company")] == ["Company phrase"]
 
+
+def test_legacy_migration_links_clients_and_clears_reviewed_state(tmp_path):
+    path = tmp_path / "legacy-review.sqlite"
+    with sqlite3.connect(path) as database:
+        database.executescript("""
+            CREATE TABLE sources (
+                id TEXT PRIMARY KEY, agent TEXT NOT NULL, external_id TEXT NOT NULL,
+                text TEXT NOT NULL, digest TEXT NOT NULL, recorded_at TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending', error TEXT,
+                processed INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, retry_at TEXT,
+                UNIQUE(agent, external_id)
+            );
+            CREATE TABLE facts (
+                id TEXT PRIMARY KEY, text TEXT NOT NULL, occurred_at TEXT,
+                recorded_at TEXT NOT NULL, source_id TEXT NOT NULL REFERENCES sources(id),
+                supersedes TEXT REFERENCES facts(id) ON DELETE SET NULL, topic TEXT
+            );
+            CREATE TABLE fact_sources (
+                fact_id TEXT NOT NULL REFERENCES facts(id) ON DELETE CASCADE,
+                source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+                PRIMARY KEY (fact_id, source_id)
+            );
+            CREATE TABLE clients (
+                id TEXT PRIMARY KEY, label TEXT NOT NULL, role TEXT NOT NULL,
+                token_hash TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL, revoked_at TEXT
+            );
+            CREATE TABLE entities (
+                key TEXT PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL, aliases TEXT NOT NULL DEFAULT '[]',
+                summary TEXT, summary_fact_ids TEXT, summarized_at TEXT,
+                dirty INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 3, retry_at TEXT
+            );
+            CREATE TABLE fact_vectors (fact_id TEXT PRIMARY KEY, model TEXT NOT NULL, vector BLOB NOT NULL);
+            CREATE TABLE oauth_tokens (
+                token_hash TEXT PRIMARY KEY, kind TEXT NOT NULL, client_id TEXT NOT NULL,
+                subject TEXT NOT NULL, expires_at REAL NOT NULL
+            );
+            INSERT INTO clients VALUES ('client-a', 'old client', 'agent', 'hash', '2026-01-01', NULL);
+            INSERT INTO sources VALUES ('s1', 'codex', 'client-a/session-1', 'legacy text', 'digest', '2026-01-01', 'done', NULL, 0, 0, NULL);
+            INSERT INTO facts VALUES ('f1', 'Legacy linked phrase', NULL, '2026-01-01', 's1', NULL, 'project:legacy:name');
+            INSERT INTO fact_sources VALUES ('f1', 's1');
+            INSERT INTO entities VALUES ('project:legacy', 'project', 'legacy', '["legacy"]', 'stale summary', '["f1"]', '2026-01-01', 0, 3, '2026-01-02');
+            INSERT INTO fact_vectors VALUES ('f1', 'old-model', x'00000000');
+            INSERT INTO oauth_tokens VALUES ('token', 'access', 'oauth-client', 'client-a', 9999999999);
+        """)
+
+    migrated = Memory(path)
+
+    assert migrated.source("s1")["client_id"] == "client-a"
+    with sqlite3.connect(path) as database:
+        entity = database.execute("SELECT summary, summary_fact_ids, summarized_at, dirty, attempts, retry_at FROM entities WHERE key = 'project:legacy'").fetchone()
+        assert entity == (None, None, None, 1, 0, None)
+        assert database.execute("SELECT COUNT(*) FROM fact_vectors").fetchone()[0] == 0
+        assert database.execute("SELECT COUNT(*) FROM oauth_tokens").fetchone()[0] == 0
+        assert database.execute("PRAGMA user_version").fetchone()[0] == CURRENT_SCHEMA_VERSION
+
+
 def test_interrupted_source_rebuild_can_restart_from_leftover_temp_table(tmp_path):
     path = tmp_path / "interrupted.sqlite"
     with sqlite3.connect(path) as database:
