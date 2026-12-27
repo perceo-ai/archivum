@@ -98,8 +98,29 @@ def test_author_context_is_sent_to_the_provider(monkeypatch):
     data, end = json.JSONDecoder().raw_decode(content)
     assert data["source_context"] == source_context
     assert data["source"] == "I prefer reviewable changes"
-    assert "first-person statements are by author_id alice" in requests[0]["messages"][0]["content"]
-    assert content[end:].strip() == REMINDER
+    asked = requests[0]["messages"][0]["content"] + content[end:]
+    assert "about alice" in asked and 'call them "alice"' in asked
+    assert "owner" not in asked.lower()
+
+
+def test_company_replies_name_whose_claim_each_fact_is(monkeypatch):
+    replies = [{"text": "t", "topic": "tool:vim:usage", "subject": subject} for subject in ("author", "bob", "shared", None, 7)]
+    def post(url, **kwargs):
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps({"facts": replies})}}]}, request=httpx.Request("POST", url))
+    monkeypatch.setattr(httpx, "post", post)
+    extractor = Extractor("https://provider.example/v1", "test", "model").with_context({"scope_id": "company", "author_id": "alice"})
+    assert [fact["subject"] for fact in extractor("text", [])] == ["author", "bob", None, None, "author"]
+
+
+def test_private_context_never_changes_the_private_prompt(monkeypatch):
+    requests = []
+    def post(url, **kwargs):
+        requests.append(kwargs["json"])
+        return httpx.Response(200, json={"choices": [{"message": {"content": '{"facts": []}'}}]}, request=httpx.Request("POST", url))
+    monkeypatch.setattr(httpx, "post", post)
+    Extractor("https://provider.example/v1", "test", "model")("I like tea", [])
+    assert requests[0]["messages"][0]["content"] == PROMPT
+    assert requests[0]["messages"][1]["content"].endswith(REMINDER)
 
 
 def test_private_process_pending_uses_main_prompt_shape(monkeypatch, tmp_path):

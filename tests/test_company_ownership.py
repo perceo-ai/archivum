@@ -91,6 +91,12 @@ def test_an_unknown_subject_is_treated_as_the_author(team):
     assert team.facts()[0]["topic"] == "person:alice:vim-usage"
 
 
+def test_a_claim_about_someone_outside_the_team_keeps_their_name(team):
+    role = team.says("alice", "Dana is the buyer at Acme", "person:dana:role", subject="Dana")
+    assert team.facts()[0]["topic"] == "person:dana:role"
+    assert team.corrects("bob", role) == 403
+
+
 @pytest.mark.parametrize("author, topic", [
     ("owner", "owner:schedule"), ("owner", "person:owner:schedule"), ("alice", None), ("alice", "person:alice:editor"), ("alice", "person:dana:role"),
 ])

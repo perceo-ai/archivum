@@ -28,6 +28,8 @@ def claim_topic(topic, subject, author, members):
     kind, *rest = topic.split(":")
     if subject is not None or kind == "owner":
         person = member_named(subject, members) if isinstance(subject, str) else None
+        if not person and kind == "person" and subject != "author":
+            return topic  # about someone outside the team
         rest = rest[1:] if kind == "person" else rest
         about = "-".join(rest) if kind not in PERSONAL else ":".join(rest)
         return f"person:{member_key(person or author)}:{about}"

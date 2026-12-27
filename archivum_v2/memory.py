@@ -1158,7 +1158,7 @@ class Memory:
             return kept
 
         rankings = [self.keyword_ranked(query, depth, scope_id=scope_id, project_id=project_id)]
-        provider_allowed = scope_id == DEFAULT_SCOPE or self.company_provider_approved
+        provider_allowed = scope_id == DEFAULT_SCOPE or (scope_id == "company" and self.company_provider_approved)
         if self.embedder and mode != "keyword" and provider_allowed:
             try:
                 vector = self.embedder([query], timeout=QUERY_EMBED_TIMEOUT)[0]

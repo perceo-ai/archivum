@@ -143,7 +143,9 @@ def next_piece(text, start, limit=PIECE_CHARS):
 
 def process_pending(memory, extractor, company_provider_approved=False):
     for source in memory.pending(due_only=True):
-        if source.get("scope_id", DEFAULT_SCOPE) != DEFAULT_SCOPE and not company_provider_approved:
+        scope_id = source.get("scope_id", DEFAULT_SCOPE)
+        # Approval covers company text only, never another person's private scope.
+        if scope_id != DEFAULT_SCOPE and not (scope_id == "company" and company_provider_approved):
             continue
         text, start = source["text"], source["processed"]
         try:
