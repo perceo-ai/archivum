@@ -136,6 +136,15 @@ def test_a_hostile_heading_is_split_quickly(text):
     assert time.perf_counter() - started < 1
 
 
+def test_a_huge_heading_is_not_repeated_for_every_part_under_it(memory, company):
+    """A part's heading holds its parents' names, so one long name times many parts could fill the memory."""
+    name = "word " * 6_000 + "zanzibar"
+    parts = vault.parse_page("patterns/a.md", f"# {name}\n\nintro\n" + "## b\n" * 30_000)["sections"]
+    assert len(parts) == 30_001 and sum(len(part["heading"]) for part in parts) < 10_000_000
+    sync(memory, company, [page("patterns/a.md", f"# {name}\n\nintro")])
+    assert "intro" in found(memory, "zanzibar")[0]["text"]  # still found by its last word
+
+
 @pytest.mark.parametrize("text", ["[[" + "a" * 190_000, "[[a|" * 47_000, "[[" * 95_000, "".join(f"[[p{n}]]" for n in range(20_000))])
 def test_hostile_links_are_resolved_quickly(memory, company, text):
     sync(memory, company, [page("patterns/links.md", f"# Links\n\nzebra {text}"), *(page(f"patterns/p{n}.md", "# P") for n in range(300))])

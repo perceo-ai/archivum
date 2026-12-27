@@ -16,6 +16,7 @@ SYNC_PURPOSE = "vault-sync"
 GENERATED_MARKER = "<!-- archivum:generated -->"
 SECTION_CHARS = 2000
 PATH_CHARS = 400
+HEADING_CHARS = 200  # of each name in a section's heading path
 KINDS = {"projects": "project", "decisions": "decision", "problems": "problem", "patterns": "pattern", "people": "person"}
 
 FRONTMATTER = re.compile(r"\A---[ \t]*\n(.*?)^---[ \t]*(?:\n|\Z)", re.DOTALL | re.MULTILINE)
@@ -51,7 +52,7 @@ def heading_level_and_name(line):
 
 
 def sections(body):
-    """The body split at its headings; each section's heading is its full path, `Page > Part`."""
+    """The body split at its headings; each section's heading is its full path, `Page > Part`, with long names cut."""
     found, trail, lines, fence = [], [], [], None
 
     def close():
@@ -68,7 +69,9 @@ def sections(body):
             fence = marker.group(1)
         elif heading := heading_level_and_name(line):
             close()
-            trail, lines = [item for item in trail if item[0] < heading[0]] + [heading], []
+            level, name = heading
+            trail = [item for item in trail if item[0] < level] + [(level, name[:HEADING_CHARS])]
+            lines = [line] if len(name) > HEADING_CHARS else []  # a cut name stays whole, and searchable, in the text
             continue
         lines.append(line)
     close()
