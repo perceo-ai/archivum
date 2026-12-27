@@ -250,6 +250,30 @@ def test_provenance_matches_git_through_merges_and_reverts(world):
     assert stored["patterns/both.md"][0] == merged and stored["patterns/back.md"][0] == reverted
 
 
+def test_provenance_is_the_newest_commit_even_when_commits_share_a_second(world, monkeypatch):
+    """Git lists history by date, so among equal dates an ancestor can come before its descendant."""
+    repo = world.repo
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2026-01-01T10:00:00Z")
+    repo.write("patterns/back.md", "# back")
+    base = repo.commit("base")
+    repo.write("patterns/back.md", "# back\n\ntemporary")
+    repo.commit("change")
+    repo.write("patterns/back.md", "# back")
+    reverted = repo.commit("revert")
+    repo.write("patterns/later.md", "# later")
+    repo.commit("later")
+    repo.git("checkout", "-qb", "ignored", base)
+    repo.write("patterns/other.md", "# other")
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2026-01-01T10:00:01Z")
+    repo.commit("abandoned")
+    repo.git("checkout", "-q", "main")
+    repo.git("-c", "user.name=A", "-c", "user.email=a@example.invalid", "merge", "-q", "-s", "ours", "-m", "keep ours", "ignored")
+    assert repo.git("log", "-1", "--format=%H", "--", "patterns/back.md") == reverted
+    run(world)
+    with world.memory.connect() as database:
+        assert database.execute("SELECT revision FROM pages WHERE path = 'patterns/back.md'").fetchone()[0] == reverted
+
+
 def test_history_is_read_once_however_many_pages_there_are(world, monkeypatch):
     for number in range(40):
         world.repo.write(f"patterns/p{number}.md", f"# P{number}")

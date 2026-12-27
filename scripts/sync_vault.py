@@ -124,7 +124,7 @@ def collect(repo, files):
 def provenance(repo, revision, files):
     """For each file, the newest commit that gave it its present content, from one pass over the history.
     Git's author name is a label, not proof of anything."""
-    log = git(repo, "-c", "log.showRoot=true", "log", "-z", "-c", "--raw", "--no-abbrev", "--no-renames", "--no-color", "--no-show-signature",
+    log = git(repo, "-c", "log.showRoot=true", "log", "--topo-order", "-z", "-c", "--raw", "--no-abbrev", "--no-renames", "--no-color", "--no-show-signature",
               "--format=%x00commit %H%x00author %an%x00date %cI", revision).stdout
     found, commit, blob = {}, {}, None
     for token in log.split(b"\0"):
