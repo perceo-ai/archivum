@@ -178,3 +178,15 @@ class FakeProvider:
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.url = f"http://127.0.0.1:{self.server.server_port}/v1"
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+
+def old_package(path, commit):
+    """The package as it was at `commit`, read from Git history."""
+    if subprocess.run(["git", "rev-parse", "--verify", f"{commit}^{{commit}}"], capture_output=True, cwd=ROOT).returncode:
+        subprocess.run(["git", "fetch", "--depth=200", "origin", "main"], check=True, capture_output=True, cwd=ROOT)
+    archive = path / f"{commit}.tar"
+    subprocess.run(["git", "archive", "-o", str(archive), commit, "archivum_v2"], check=True, cwd=ROOT)
+    target = path / commit
+    target.mkdir()
+    subprocess.run(["tar", "-xf", str(archive), "-C", str(target)], check=True)
+    return target

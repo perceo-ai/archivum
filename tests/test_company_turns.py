@@ -6,7 +6,6 @@ import subprocess
 import sys
 import threading
 import time
-from pathlib import Path
 
 import pytest
 import uvicorn
@@ -15,9 +14,9 @@ from fastapi.testclient import TestClient
 from archivum_v2.api import create_app
 from archivum_v2.memory import Memory
 from archivum_v2.transcripts import Transcripts
+from company_world import old_package
 
 REPO = "github.com/hexera/project-a"
-ROOT = Path(__file__).parents[1]
 
 
 class World:
@@ -224,18 +223,6 @@ def test_a_private_client_cannot_forge_the_client_id_of_its_sources(world):
     response = world.post("/v1/sources", {"agent": "claude", "external_id": "p", "text": "private text", "client_id": world.bob["id"]}, world.owner)
     assert response.status_code == 202
     assert world.memory.source(response.json()["id"])["client_id"] == world.owner["id"]
-
-
-def old_package(path, commit):
-    """The package as it was at `commit`, read from Git history."""
-    if subprocess.run(["git", "rev-parse", "--verify", f"{commit}^{{commit}}"], capture_output=True, cwd=ROOT).returncode:
-        subprocess.run(["git", "fetch", "--depth=200", "origin", "main"], check=True, capture_output=True, cwd=ROOT)
-    archive = path / f"{commit}.tar"
-    subprocess.run(["git", "archive", "-o", str(archive), commit, "archivum_v2"], check=True, cwd=ROOT)
-    target = path / commit
-    target.mkdir()
-    subprocess.run(["tar", "-xf", str(archive), "-C", str(target)], check=True)
-    return target
 
 
 @pytest.mark.parametrize("commit", ["3b8eaf3", "e19aa92"])
