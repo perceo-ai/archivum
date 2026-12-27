@@ -102,6 +102,7 @@ class WebLogin:
         self.limiter = Limiter()
         self._key, self._used, self._lock = secrets.token_bytes(32), {}, threading.Lock()
         # Additive tables, created like the OAuth ones: no schema version, and older code ignores them.
+        # That only holds for this first shape. Any later change to them needs a numbered migration.
         with memory.connect() as database:
             database.executescript("""
                 CREATE TABLE IF NOT EXISTS web_passkeys (
@@ -269,9 +270,10 @@ class WebLogin:
         with self.memory.connect() as database:
             return database.execute("DELETE FROM web_sessions WHERE id = ?", (session_id,)).rowcount > 0
 
-    def close_others(self, session_id):
+    def close_all(self, except_id=None):
+        """Links made by a session end with it (by cascade)."""
         with self.memory.connect() as database:
-            database.execute("DELETE FROM web_sessions WHERE id != ?", (session_id,))
+            database.execute("DELETE FROM web_sessions WHERE id IS NOT ?", (except_id,))
 
     # Links for a new device
 
@@ -398,8 +400,9 @@ def login_router(login):
         return {"devices": login.devices(principal["session"]["id"]), "passkeys": login.passkeys()}
 
     @router.delete("/v1/devices", status_code=204)
-    def sign_out_others(principal=Depends(signed_in)):
-        login.close_others(principal["session"]["id"])
+    def sign_out_all(everywhere: bool = False, principal=Depends(signed_in)):
+        """Every other browser, or with `everywhere` this one too."""
+        login.close_all(None if everywhere else principal["session"]["id"])
 
     @router.delete("/v1/devices/{device_id}", status_code=204)
     def sign_out_device(device_id: str, principal=Depends(signed_in)):

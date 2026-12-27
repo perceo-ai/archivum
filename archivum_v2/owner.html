@@ -593,8 +593,12 @@
       factListLike(devices.map(device => line(ago(device.seen_at), device.label, `Signed in ${how[device.method] || ""} ${ago(device.created_at)}`,
         device.current ? h("span", { class: "badge", style: { "--c": "var(--ok)" } }, "This device")
           : h("button", { class: "btn danger", onclick: remove(`/v1/devices/${encodeURIComponent(device.id)}`, `Sign out ${device.label}?`, "Signed out.") }, "Sign out")))),
-      devices.length > 1 ? h("div", { style: { marginTop: "12px" } }, h("button", { class: "btn danger",
-        onclick: remove("/v1/devices", "Sign out every other browser?", "Signed out everywhere else.") }, "Sign out everywhere else")) : null,
+      h("div", { style: { marginTop: "12px", display: "flex", gap: "8px", flexWrap: "wrap" } },
+        devices.length > 1 ? h("button", { class: "btn danger", onclick: remove("/v1/devices", "Sign out every other browser?", "Signed out everywhere else.") }, "Sign out everywhere else") : null,
+        h("button", { class: "btn danger", onclick: async () => {
+          if (!confirm("Sign out every browser, including this one?")) return;
+          try { await api("/v1/devices?everywhere=true", { method: "DELETE" }); showLogin("Signed out everywhere."); } catch (error) { if (signedIn) toast(error.message); }
+        } }, "Sign out everywhere")),
       h("h2", {}, "Passkeys"),
       factListLike(keys.map(key => line(key.last_used_at ? ago(key.last_used_at) : "not used yet", `Added from ${key.label}`, `Added ${ago(key.created_at)}`,
         h("button", { class: "btn danger", onclick: remove(`/v1/passkeys/${encodeURIComponent(key.id)}`, "Remove this passkey? Every browser signed in with it is signed out.", "Passkey removed.") }, "Remove"))),

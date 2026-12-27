@@ -126,10 +126,21 @@ to its address so uvicorn sees real client addresses; otherwise all visitors sha
 
 Changing the public host name makes existing passkeys unusable: sign in with the owner token and add new ones.
 Passkeys (public keys only), session hashes and link hashes are in the tables `web_passkeys`, `web_sessions` and
-`web_links`. They are created when missing and do not change the schema version. Older code that supports the
-database's version ignores them, so after a rollback the owner token is the way in, and upgrading again brings back
-passkeys and unexpired sessions. To drop all sessions while rolled back, run `DELETE FROM web_sessions` on the
-stopped database. Restoring a backup also restores the passkeys and sessions it held; review **Devices** afterwards.
+`web_links`. They are created when missing and do not change the schema version, like the OAuth tables. Any later
+change to these three tables needs a numbered migration.
+
+**Sign out everywhere** on the Devices page ends every session, including your own. The same from the server, with
+`ARCHIVUM_DB` set as for the server, which does not need to be stopped:
+
+```sh
+uv run python -m archivum_v2.sign_out              # every browser
+uv run python -m archivum_v2.sign_out --passkeys   # and remove every passkey
+```
+
+A snapshot can hold devices and passkeys you have removed since. `restore_backup` clears them from the restored
+copy; if you copy a snapshot into place yourself, run the command with `--passkeys` (see [Rollback](#backup-and-tests)).
+Rolling back only the code leaves the tables unused in the database, and nobody can sign a device out meanwhile, so
+clear the sessions then too.
 
 ### Recall, entities and summaries
 
@@ -363,12 +374,15 @@ Cutover:
 
 Rollback:
 
-1. Stop the upgraded server. Do not open the upgraded file with old code.
+1. Stop the upgraded server. Do not open the upgraded file with old code. Then clear the console's sessions, so
+   no device signed in now is let back in by a later upgrade: `uv run python -m archivum_v2.sign_out`.
 2. Move the upgraded database and any matching `-journal`, `-wal` and `-shm`
    sidecar files aside so private memories saved since cutover can be inspected.
    `restore_backup` prints the set-aside directory when it performs this move.
-3. Restore the pre-migration snapshot into place with mode `0600`, start the old
-   code and token configuration, then verify integrity and private recall.
+3. Restore the pre-migration snapshot into place with mode `0600`. If you copied it by hand instead of using
+   `restore_backup`, run `uv run python -m archivum_v2.sign_out --passkeys` with the new code on it, or a device or
+   passkey removed since the snapshot could come back. Start the old code and token configuration, then verify
+   integrity and private recall.
 4. Revoke again any credentials revoked after cutover; restoring the snapshot can
    restore their credential hashes.
 5. Copy later private sources back from the set-aside upgraded database, then

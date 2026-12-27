@@ -122,6 +122,9 @@ def test_devices_can_be_seen_and_signed_out(web, size):
     second.page.reload()
     second.page.get_by_role("button", name=SIGN_IN).wait_for()
     clean(first)
+    page.get_by_role("button", name="Sign out everywhere", exact=True).click()
+    page.get_by_role("button", name=SIGN_IN).wait_for()
+    clean(first)
 
 
 @pytest.mark.parametrize("size", ["phone", "desktop"])
