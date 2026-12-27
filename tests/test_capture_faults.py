@@ -32,10 +32,11 @@ def test_a_broken_character_never_stops_capture(tmp_path, bad, search):
     json.dumps(stored, ensure_ascii=False).encode()  # as the upload does
 
 
-def test_a_record_that_is_not_json_still_stops_the_cursor(tmp_path):
+def test_a_transcript_without_any_readable_record_is_reported_and_read_again(tmp_path):
+    """It may be a new format. Once a record can be read, the ones before it are passed: see test_large_records."""
     transcript = tmp_path / "t.jsonl"
     transcript.write_bytes(b'{"broken\n')
-    with pytest.raises(ValueError, match="cursor not advanced"):
+    with pytest.raises(ValueError, match="no supported conversation records; cursor not advanced"):
         Spool(tmp_path / "spool.sqlite").capture("claude", "s", transcript, "http://here")
 
 

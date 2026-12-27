@@ -76,20 +76,22 @@ def read_record(transcript):
     return line, True
 
 
+def key_open_after(line, private_key_open):
+    """Whether a private key is open after a record that is not kept, so that the rest of one is not taken for text."""
+    text = line.decode(errors="replace")
+    begins, ends = (max((match.end() for match in re.finditer(rf"-----{word} [A-Z ]*PRIVATE KEY-----", text)), default=-1) for word in ("BEGIN", "END"))
+    return private_key_open if begins == ends else begins > ends
+
+
 def without_data(line):
-    """An oversized record without images and other encoded data; an empty one if it cannot be read."""
+    """An oversized record without images and other encoded data."""
     def cleaned(value):
         if isinstance(value, str):
             return DATA_LINES.sub("[data removed]\n", DATA_RUN.sub("[data removed]", value))
         if isinstance(value, list):
             return [cleaned(item) for item in value]
         return {key: cleaned(item) for key, item in value.items()} if isinstance(value, dict) else value
-    try:
-        line = json.dumps(cleaned(json.loads(line))).encode()
-        extract_line(line, redact_content=False)
-        return line
-    except Exception:  # whatever is wrong with it, it must not hold up the rest of the session
-        return b"{}"
+    return json.dumps(cleaned(json.loads(line))).encode()
 
 
 # How long the start hook waits for git to name the repository.
@@ -308,7 +310,7 @@ class Spool:
             database.execute("BEGIN IMMEDIATE")
             machine = database.execute("SELECT value FROM settings WHERE key = 'machine'").fetchone()[0]
             row = database.execute(
-                "SELECT offset, private_key_open, scope_id, destination, session_id, private_paused_open FROM cursors WHERE key = ?",
+                "SELECT offset, private_key_open, scope_id, destination, session_id FROM cursors WHERE key = ?",
                 (key,),
             ).fetchone()
             paused_row = database.execute("SELECT offset, scope_id, destination, session_id FROM paused_sessions WHERE key = ?", (session_key,)).fetchone()
@@ -318,7 +320,6 @@ class Spool:
                 raise ValueError("session scope changed; cursor not advanced")
             offset = row[0] if row else paused_row[0] if paused_row else 0
             private_key_open = bool(row[1]) if row else False
-            private_paused_open = bool(row[5]) if row else False
             if scope_id == DEFAULT_SCOPE and paused_row and row is None:
                 offset = max(offset, paused_row[0])
             if row and row[2] != scope_id:
@@ -327,6 +328,8 @@ class Spool:
                 raise ValueError("session scope changed; cursor not advanced")
             if stat.st_size < offset:
                 raise ValueError("transcript shrank; cursor not advanced")
+            # Text written before this was written during a pause, even if a paused Stop did not get to read it all.
+            paused_until = paused_row[0] if paused_row and scope_id == DEFAULT_SCOPE else 0
             collector = None
             if search:  # imported only when used, so ordinary capture depends on nothing new
                 from .session_chunks import Collector
@@ -336,6 +339,7 @@ class Spool:
                 texts = []
                 size = length = 0
                 limited = passed = False
+                unreadable = 0
                 step_ends = time.monotonic() + STEP_SECONDS
                 while True:
                     position = transcript.tell()
@@ -346,11 +350,19 @@ class Spool:
                         transcript.seek(position)
                         break
                     passed = passed or oversized
-                    line = without_data(readable(line)) if oversized else readable(line)
-                    text = extract_line(line, redact_content=False)
+                    line = readable(line)
+                    try:
+                        line = without_data(line) if oversized else line
+                        text = extract_line(line, redact_content=False)
+                    except Exception:  # its line is complete, so it stays unreadable: it must not hold up the rest
+                        unreadable += 1
+                        private_key_open = key_open_after(line, private_key_open)
+                        line, text = b"{}", ""
                     key_open = private_key_open
                     if text:
                         text, key_open = redact_fragment(text, private_key_open)
+                        if position < paused_until:
+                            text = ""
                         if len(text) > MAX_TEXT:
                             text = text[:MAX_TEXT - len(CUT)] + CUT
                         if texts and length + 2 * len(texts) + len(text) > MAX_TEXT:  # it goes with the next step
@@ -362,17 +374,15 @@ class Spool:
                             size += len(text.encode())
                             length += len(text)
                     private_key_open = key_open
-                    if collector:
+                    if collector and position >= paused_until:
                         collector.add(line, text, private_key_open)
                     if size >= 200000 or time.monotonic() >= step_ends:
                         limited = True
                         break
                 end = transcript.tell()
-            if offset == 0 and end > 0 and not texts and not limited and not passed:
+            if offset == 0 and end > 0 and not texts and not limited and not passed and not paused_until:
                 raise ValueError("no supported conversation records; cursor not advanced")
-            paused_until = paused_row[0] if paused_row else offset
-            skip_private_paused = scope_id == DEFAULT_SCOPE and (private_paused_open or paused_row) and offset < paused_until
-            if texts and enabled and not skip_private_paused:
+            if texts and enabled:
                 content = "\n\n".join(texts)
                 if len(content) > MAX_TEXT:
                     raise ValueError("capture chunk too large; cursor not advanced")
@@ -392,10 +402,11 @@ class Spool:
                 if destination:
                     database.execute("INSERT OR IGNORE INTO queue_destinations VALUES (?, ?)", (external_id, destination))
             if scope_id == DEFAULT_SCOPE and not enabled:
-                self._remember_pause(database, session_key, end, scope_id, destination, session_id)
+                self._remember_pause(database, session_key, max(end, stat.st_size), scope_id, destination, session_id)
                 pause_open = 1
             else:
-                self._forget_pause(database, session_key)
+                if end >= paused_until:
+                    self._forget_pause(database, session_key)
                 pause_open = 0
             database.execute(
                 "INSERT INTO cursors(key, offset, scope_id, destination, session_id, private_key_open, private_paused_open) VALUES (?, ?, ?, ?, ?, ?, 0) "
@@ -405,10 +416,13 @@ class Spool:
             )
             if pause_open:
                 database.execute("UPDATE cursors SET private_paused_open = 1 WHERE key = ?", (key,))
+            if unreadable:
+                print(f"Archivum: passed {unreadable} unreadable transcript record{'s' if unreadable != 1 else ''} between bytes {offset} and {end}.", file=sys.stderr)
             return limited and end < stat.st_size
 
     def unmoved(self, agent, session_id, path):
-        """Before a capture: the position, if the previous Stop already left text unread there. Else None."""
+        """Before a capture: the position, if the previous Stop already left text unread there or it is past the
+        transcript's end. Else None."""
         key, stat = self._cursor_key(agent, session_id, path)
         with sqlite3.connect(self.path, timeout=5) as database:
             offset = (database.execute("SELECT offset FROM cursors WHERE key = ?", (key,)).fetchone() or (0,))[0]
@@ -417,7 +431,7 @@ class Spool:
                 "INSERT INTO progress(key, offset, size) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET size = excluded.size, "
                 "warned_at = CASE WHEN offset = excluded.offset THEN warned_at END, offset = excluded.offset",
                 (key, offset, stat.st_size))
-        return offset if before and before[0] == offset < before[1] else None
+        return offset if stat.st_size < offset or (before and before[0] == offset < before[1]) else None
 
     def stall_warning(self, agent, session_id, path, unmoved):
         """What to show after a capture that again did not get past `unmoved`, at most hourly. Else an empty string."""
@@ -430,6 +444,8 @@ class Spool:
             if offset != unmoved or (warned is not None and wall_clock() - warned < WARN_AGAIN_SECONDS):
                 return ""
             database.execute("UPDATE progress SET warned_at = ? WHERE key = ?", (wall_clock(), key))
+        if stat.st_size < offset:
+            return "Archivum: this conversation is not being saved any more, because its transcript became shorter than the part already saved."
         return (f"Archivum: this conversation is not being saved any more. Its last {(stat.st_size - offset) // 1024 + 1} KB are only on "
                 "this machine, because something in the transcript cannot be read.")
 
@@ -586,7 +602,8 @@ STOP_SENDING_SECONDS = 9.0
 
 
 def capture_all(spool, agent, session_id, path, destination=None, **policy):
-    deadline = time.monotonic() + CAPTURE_SECONDS
+    # Nothing is kept of a pause, but all of it has to be passed.
+    deadline = time.monotonic() + CAPTURE_SECONDS if policy.get("enabled", True) else float("inf")
     while spool.capture(agent, session_id, path, destination, **policy) and time.monotonic() < deadline:
         pass
 
@@ -793,6 +810,15 @@ def main():
             print(json.dumps({"systemMessage": warning}) if warning else "{}")
         elif warning:
             print(start_answer(warning))
+    except Exception as error:
+        if operation != "stop":
+            raise
+        show = True
+        with suppress(sqlite3.Error):
+            show = spool.should_warn("hook", True, True, False)
+        print(f"Archivum unavailable: {type(error).__name__}", file=sys.stderr)
+        crash = f"Archivum: saving this conversation failed unexpectedly ({type(error).__name__})." if show else ""
+        print(json.dumps({"systemMessage": crash}) if crash else "{}")
 
 
 def start_answer(warning, brief=""):

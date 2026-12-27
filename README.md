@@ -455,9 +455,12 @@ agent hook diagnostics and source status; a successful hook or queued source is
 not proof that a fact was extracted.
 
 From a transcript record over 1 MB only the text is captured: images and other encoded data are
-removed, and a record that cannot be read or is over 64 MB is passed. A long backlog is taken in short
-steps within the hook's time; the next Stop goes on from there. If a session's position has not moved
-since the previous Stop although there is more to read, or the spool cannot be written, the agent shows a warning.
+removed, and a record over 64 MB is passed. A complete record that cannot be read is passed too, and noted
+without its text in the hook's error output; a last line that is still being written is waited for. A long
+backlog is taken in short steps within the hook's time; the next Stop goes on from there. A paused Stop passes
+everything written so far, and none of that is sent later. The agent shows a warning if a session's position has
+not moved since the previous Stop although there is more to read, if its transcript became shorter, if the
+spool cannot be written, or if the hook fails unexpectedly.
 
 ## MCP
 
