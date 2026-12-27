@@ -8,12 +8,14 @@ import sys
 import threading
 import time
 import uuid
+from contextlib import suppress
 from datetime import datetime, timezone
 from pathlib import Path
 
 import httpx
 
 from .redaction import redact, redact_fragment
+from .repos import canonical_repo
 
 
 def readable(line):
@@ -57,14 +59,6 @@ def require_capture_scope(scope_id):
     if scope_id != "company" and not scope_id.startswith("private:"):
         raise ValueError("scope_id must be company or private:<user_id>")
     return scope_id
-
-
-def canonical_repo(value):
-    canonical = (value or "").strip().lower().rstrip("/").removesuffix(".git")
-    canonical = canonical.removeprefix("https://").removeprefix("http://").removeprefix("ssh://").removeprefix("git@")
-    if ":" in canonical and "/" in canonical:
-        canonical = canonical.replace(":", "/", 1)
-    return canonical
 
 
 class Spool:
@@ -578,10 +572,23 @@ def repo_remote(cwd):
     return canonical_repo(origin) or None
 
 
-def require_company_checkout(cwd, repo_id):
-    actual, expected = repo_remote(cwd), canonical_repo(repo_id)
-    if not actual or actual != expected:
-        raise ValueError("company capture requires a registered checkout")
+def run_company(operation, agent, event, scope_id, spool_path):
+    """Handle a company session's hook, or a turn start, which private capture does not use.
+
+    Private capture is not touched here; it only ends company sharing for a session it shares."""
+    from . import company_hook  # imports this module
+
+    if scope_id == "company":
+        try:
+            company_hook.run(operation, agent, event, os.environ, spool_path)
+        except Exception as error:
+            print(f"Archivum unavailable: {type(error).__name__}; company text is never queued.", file=sys.stderr)
+            if operation == "stop":
+                print("{}")
+        return True
+    with suppress(Exception):
+        company_hook.end_session(spool_path, agent, event)
+    return operation == "prompt"
 
 
 def main():
@@ -591,9 +598,11 @@ def main():
     token = os.environ.get("ARCHIVUM_TOKEN", "")
     scope_id = os.environ.get("ARCHIVUM_SCOPE", DEFAULT_SCOPE)
     paused = os.environ.get("ARCHIVUM_OFF") == "1"
-    company_enabled = os.environ.get("ARCHIVUM_COMPANY_CAPTURE") == "1"
+    spool_path = Path(os.environ.get("ARCHIVUM_SPOOL", "~/.local/share/archivum-v2/spool.sqlite")).expanduser()
+    if run_company(operation, agent, event, scope_id, spool_path):
+        return
+    spool = Spool(spool_path)
     search = os.environ.get("ARCHIVUM_SESSION_SEARCH") == "1"
-    spool = Spool(Path(os.environ.get("ARCHIVUM_SPOOL", "~/.local/share/archivum-v2/spool.sqlite")).expanduser())
     warning = ""
     policy = {
         "scope_id": scope_id,
@@ -601,7 +610,6 @@ def main():
         "repo_id": os.environ.get("ARCHIVUM_REPO_ID") or None,
         "credential_id": os.environ.get("ARCHIVUM_CLIENT_ID") or None,
         "branch": os.environ.get("ARCHIVUM_BRANCH") or None,
-        "company_enabled": company_enabled,
     }
     try:
         if event.get("session_id") and (operation == "start" or paused or not search):
@@ -609,8 +617,6 @@ def main():
                 spool.mark_searchable(agent, event["session_id"], scope_id, search and not paused)
             except sqlite3.Error:
                 search = False  # never let search get in the way of capture or the brief
-        if scope_id == "company" and company_enabled:
-            require_company_checkout(event.get("cwd") or "", policy["repo_id"])
         if operation == "start" and event.get("transcript_path") and event.get("session_id"):
             if scope_id == DEFAULT_SCOPE:
                 try:
@@ -624,8 +630,6 @@ def main():
                     )
                 except (ValueError, OSError, sqlite3.Error):
                     pass
-            elif scope_id == "company" and company_enabled:
-                spool.mark_session(agent, event["session_id"], event["transcript_path"], base_url or None, **policy)
         if operation == "stop" and agent == "claude" and scope_id == DEFAULT_SCOPE and not paused and event.get("transcript_path"):
             wait_for_reply(event["transcript_path"], event.get("last_assistant_message"))
         if operation == "stop":

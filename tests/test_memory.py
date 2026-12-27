@@ -145,12 +145,12 @@ def test_identical_personal_claims_do_not_dedup_across_authors(memory):
     assert {fact["topic"] for fact in results} == {"person:alice:editor", "person:bob:editor"}
 
 
-def test_person_topic_from_another_author_is_rewritten_to_source_author(memory):
+def test_claim_about_the_author_is_filed_under_the_author(memory):
     memory.upsert_user("alice", "Alice", workspace_role="member")
     memory.upsert_user("bob", "Bob", workspace_role="member")
     bob = memory.capture("manual", "bob-forged", "Bob editor", scope_id="company", author_id="bob")
 
-    memory.apply(bob, [{"text": "I prefer emacs", "topic": "person:alice:editor"}], scope_id="company")
+    memory.apply(bob, [{"text": "I prefer emacs", "topic": "person:alice:editor", "subject": "author"}], scope_id="company")
 
     fact = memory.recall("emacs", scope_id="company")[0]
     assert fact["author_id"] == "bob"

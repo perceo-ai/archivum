@@ -97,12 +97,14 @@ def test_enabled_company_capture_requires_registered_repo_policy(tmp_path):
     }
     app = create_app(memory, lambda text, candidates: [], worker=False, company_capture_enabled=True)
     with TestClient(app) as client:
-        response = client.post("/v1/sources", headers=headers, json=payload)
+        session = client.post("/v1/company/sessions", headers=headers, json=payload).json()["session"]
+        turn = client.post("/v1/company/turns", headers=headers, json={**payload, "session": session}).json()["turn"]
+        response = client.post("/v1/sources", headers=headers, json={**payload, "turn": turn})
         assert response.status_code == 202
         mismatched = client.post(
             "/v1/sources",
             headers=headers,
-            json={**payload, "external_id": "wrong", "repo_id": "github.com/hexera/other"},
+            json={**payload, "turn": turn, "repo_id": "github.com/hexera/other"},
         )
         assert mismatched.status_code == 403
 
@@ -236,6 +238,29 @@ def test_worker_extracts_company_sources_only_with_provider_approval(tmp_path):
     }]
 
 
+def test_company_provider_approval_releases_only_company_text(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    memory.upsert_user("bob", "Bob")
+    source = memory.capture("manual", "bob-private", "Bob's private transcript", scope_id="private:bob", author_id="bob")
+    memory.apply(memory.capture("manual", "seed", "seed", scope_id="private:bob", author_id="bob"), [{"text": "Bob likes tea"}])
+    asked = []
+
+    class Provider:
+        model = "fake"
+
+        def __call__(self, texts, timeout=None):
+            asked.extend(texts)
+            return [[1.0, 0.0] for _ in texts]
+
+    memory.attach_embedder(Provider())
+    create_app(memory, None, worker=False, company_provider_approved=True)
+    worker_cycle(memory, lambda text, candidates: asked.append(text) or [], company_provider_approved=True)
+    memory.recall("private question", scope_id="private:bob")
+
+    assert asked == []
+    assert memory.source_status(source) == "pending"
+
+
 def test_company_scope_cannot_mutate_global_entities(tmp_path):
     memory = Memory(tmp_path / "brain.sqlite")
     company_owner = memory.issue_client("company owner", "owner", scope_id="company")["token"]
@@ -342,14 +367,19 @@ def test_company_capture_pause_blocks_storage_before_text_is_written(tmp_path):
         "scope_id": "company",
         "project_id": project["id"],
         "repo_id": "github.com/hexera/project-a",
+        "session_id": "session",
     }
 
     app = create_app(memory, lambda text, candidates: [], worker=False, company_capture_enabled=True)
     with TestClient(app) as client:
+        session = client.post("/v1/company/sessions", headers=company_headers, json=payload).json()["session"]
+        turn = client.post("/v1/company/turns", headers=company_headers, json={**payload, "session": session}).json()["turn"]
         paused = client.post("/v1/company/capture-pause", headers=owner_headers, json={"paused": True}).json()
-        blocked = client.post("/v1/sources", headers=company_headers, json=payload)
+        blocked = client.post("/v1/sources", headers=company_headers, json={**payload, "turn": turn})
         resumed = client.post("/v1/company/capture-pause", headers=owner_headers, json={"paused": False}).json()
-        stored = client.post("/v1/sources", headers=company_headers, json=payload)
+        session = client.post("/v1/company/sessions", headers=company_headers, json=payload).json()["session"]
+        turn = client.post("/v1/company/turns", headers=company_headers, json={**payload, "session": session}).json()["turn"]
+        stored = client.post("/v1/sources", headers=company_headers, json={**payload, "turn": turn})
 
     assert paused == {"paused": True}
     assert resumed == {"paused": False}
