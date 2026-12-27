@@ -11,12 +11,12 @@ import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from .entities import Summarizer
 from .extraction import Extractor, parse_extra_body
 from .knowledge_map import KnowledgeMap, fact_versions, topic_facts
-from .memory import DEFAULT_SCOPE, Memory, NotYourClaim, SourceConflict, canonical_repo, is_record
+from .memory import DEFAULT_SCOPE, DEFAULT_USER, Memory, NotYourClaim, SourceConflict, canonical_repo, is_record
 from .oauth import agent_name, consent_page, create_remote_mcp
 from .records import Records
 from .search import Embedder
@@ -88,6 +88,8 @@ class ProblemStatus(BaseModel):
 
 
 class ClientRequest(BaseModel):
+    # A request naming a company user or scope must fail, not quietly return a private token.
+    model_config = ConfigDict(extra="forbid")
     label: str = Field(min_length=1, max_length=100)
     role: str
 
@@ -95,6 +97,12 @@ class ClientRequest(BaseModel):
 class PermissionChange(BaseModel):
     permission: str = Field(min_length=1, max_length=50)
     granted: bool
+
+
+class CompanyClientRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    label: str = Field(min_length=1, max_length=100)
+    user: str = Field(min_length=1, max_length=63)
 
 
 class CompanyUserRequest(BaseModel):
@@ -479,6 +487,27 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
             raise HTTPException(status_code=404, detail="Active agent not found")
         return {"id": client_id, "permissions": held}
 
+    @app.post("/v1/company/clients", status_code=201, dependencies=[Depends(company_admin_owner)])
+    def issue_company_client(payload: CompanyClientRequest):
+        """A company-only agent credential for one active member. The token is shown once."""
+        member = next((user for user in memory.users() if user["id"] == payload.user), None)
+        if not member or member["state"] != "active":
+            raise HTTPException(status_code=422, detail="Company credentials need an active company user")
+        if member["id"] == DEFAULT_USER:
+            raise HTTPException(status_code=422, detail="Add yourself as a company user with your own handle first")
+        return {**memory.issue_client(payload.label, "agent", scope_id="company", user_id=member["id"]), "scope_id": "company", "user_id": member["id"]}
+
+    # Seeing and withdrawing access work even while sharing is off.
+    @app.get("/v1/company/clients", dependencies=[Depends(private_owner)])
+    def company_clients():
+        return memory.clients(scope_id="company")
+
+    @app.post("/v1/company/clients/{client_id}/revoke", status_code=204, dependencies=[Depends(private_owner)])
+    def revoke_company_client(client_id: str):
+        if not memory.revoke_client(client_id, scope_id="company"):
+            raise HTTPException(status_code=404, detail="Active company client not found")
+        return Response(status_code=204)
+
     @app.get("/v1/company/users", dependencies=[Depends(company_admin_owner)])
     def company_users():
         return memory.users()
@@ -518,6 +547,13 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
         if previous and previous["project_id"] != mapping["project_id"]:
             tickets.void()
         return mapping
+
+    @app.delete("/v1/company/repo-mappings", status_code=204, dependencies=[Depends(private_owner)])
+    def remove_company_repo_mapping(repo: str):
+        if not memory.unmap_repo(repo):
+            raise HTTPException(status_code=404, detail="Repo mapping not found")
+        tickets.void()
+        return Response(status_code=204)
 
     @app.get("/v1/company/capture-pause", dependencies=[Depends(company_admin_owner)])
     def company_capture_pause():
@@ -734,6 +770,8 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
         if principal["scope_id"] != "company" and principal["role"] != "owner":
             raise HTTPException(status_code=403, detail="Owner access required")
         if principal["scope_id"] == "company":
+            if memory.company_capture_paused():
+                raise HTTPException(status_code=403, detail="Company sharing is paused")
             fact = memory.current_fact(fact_id, scope_id=principal["scope_id"])
             if not fact or (is_record(fact) and "sessions" not in principal["permissions"]):
                 raise HTTPException(status_code=404, detail="Fact not found")

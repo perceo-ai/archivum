@@ -439,6 +439,10 @@ class Memory:
             row = database.execute("SELECT * FROM repo_mappings WHERE canonical_host_owner_repo = ?", (canonical,)).fetchone()
         return dict(row)
 
+    def unmap_repo(self, repo):
+        with self.connect() as database:
+            return database.execute("DELETE FROM repo_mappings WHERE canonical_host_owner_repo = ?", (canonical_repo(repo),)).rowcount > 0
+
     def repo_mapping(self, canonical_host_owner_repo):
         canonical = canonical_repo(canonical_host_owner_repo)
         with self.connect() as database:
