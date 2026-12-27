@@ -13,7 +13,9 @@ from archivum_v2.memory import Memory
 
 PHONE = {"viewport": {"width": 390, "height": 844}, "device_scale_factor": 2, "is_mobile": True, "has_touch": True,
          "user_agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1"}
-DESKTOP = {"viewport": {"width": 1280, "height": 800}}
+# The page words its buttons for the device, so tests say which one they are instead of using the machine they run on.
+DESKTOP = {"viewport": {"width": 1280, "height": 800},
+           "user_agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"}
 SIZES = {"phone": PHONE, "desktop": DESKTOP}
 
 

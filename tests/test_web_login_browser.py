@@ -196,3 +196,14 @@ def test_signing_out_and_ending_a_session_elsewhere_return_to_the_login(web):
     open_menu(device.page, "desktop", "Agents")
     device.page.get_by_text("You were signed out").wait_for()
     clean(device)
+
+
+def test_other_systems_are_offered_a_passkey_not_face_id(web):
+    device = web.device("desktop", user_agent="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36")
+    use_token(web, device)
+    device.page.get_by_role("button", name="Add a passkey").click()
+    device.page.get_by_text("Passkey added").first.wait_for()
+    device.page.get_by_role("button", name="Sign out").click()
+    device.page.get_by_role("button", name="Sign in with your passkey").click()
+    device.page.get_by_role("heading", name="Good to see you").wait_for()
+    clean(device)
