@@ -135,7 +135,7 @@ class Transcripts:
             # A rewritten transcript is captured again from its start; keep only what is new.
             times = [when for _, _, when in rows]
             stored = {tuple(row) for row in database.execute(
-                "SELECT k.role, k.text, k.occurred_at FROM transcript_sources t CROSS JOIN source_chunks k ON k.source_id = t.source_id "
+                "SELECT k.role, k.text, k.occurred_at FROM transcript_sources t CROSS JOIN source_chunks k ON k.scope_id = t.scope_id AND k.source_id = t.source_id "
                 "WHERE t.scope_id = ? AND t.session_id = ? AND t.author_id = ? AND t.agent = ? AND k.occurred_at BETWEEN ? AND ?",
                 (source["scope_id"], source["session_id"], source["author_id"], source["agent"], min(times), max(times)))}
             rows = [row for row in rows if row not in stored]
