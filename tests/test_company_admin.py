@@ -119,3 +119,45 @@ def test_the_pause_blocks_company_corrections_and_leaves_private_ones(admin):
     assert admin.call("POST", f"/v1/facts/{private}/correct", **fix).status_code == 200
     admin.call("POST", "/v1/company/capture-pause", json={"paused": False})
     assert admin.call("POST", f"/v1/facts/{shared}/correct", alice, **fix).status_code == 200
+
+
+def contents(admin):
+    with admin.memory.connect() as database:
+        return [[tuple(row) for row in database.execute(f"SELECT * FROM {table}")] for table in ("users", "projects", "repo_mappings", "clients", "company_settings")]
+
+
+def browser(admin):
+    """A signed-in browser whose last check of the owner is too old."""
+    http = TestClient(create_app(admin.memory, lambda text, candidates: [], worker=False, public_url="https://archivum.example", company_capture_enabled=True),
+                      base_url="https://archivum.example", headers={"Origin": "https://archivum.example"})
+    assert http.post("/v1/session", json={"token": admin.owner["token"]}).status_code == 200
+    with admin.memory.connect() as database:
+        database.execute("UPDATE web_sessions SET verified_at = 0")
+    return http
+
+
+@pytest.mark.parametrize("path, body", [
+    ("/v1/company/clients", {"label": "bob laptop", "user": "bob"}),
+    ("/v1/company/users", {"handle": "carol", "display_name": "Carol"}),
+    ("/v1/company/users", {"handle": "bob", "display_name": "Bob", "state": "active"}),
+    ("/v1/company/projects", {"slug": "project-b", "label": "Project B"}),
+    ("/v1/company/repo-mappings", {"repo": "github.com/hexera/other", "project": "project-a"}),
+    ("/v1/company/capture-pause", {"paused": False}),
+])
+def test_widening_company_access_from_a_browser_needs_a_recent_check(admin, path, body):
+    admin.memory.set_company_capture_paused(True)
+    http, before = browser(admin), contents(admin)
+    refused = http.post(path, json=body)
+    assert refused.status_code == 403 and refused.headers["x-archivum-verify"] == "1"
+    assert contents(admin) == before
+    assert http.post("/v1/session/verify", json={"token": admin.owner["token"]}).status_code == 200
+    assert http.post(path, json=body).is_success
+
+
+def test_a_signed_in_browser_can_always_withdraw_company_access(admin):
+    bob, http = admin.issue().json(), browser(admin)
+    assert http.post("/v1/company/capture-pause", json={"paused": True}).json() == {"paused": True}
+    assert http.post("/v1/company/users", json={"handle": "alice", "display_name": "Alice", "state": "disabled"}).json()["state"] == "disabled"
+    assert http.post(f"/v1/company/clients/{bob['id']}/revoke").status_code == 204
+    assert http.delete("/v1/company/repo-mappings", params={"repo": REPO}).status_code == 204
+    assert [listed["id"] for listed in http.get("/v1/company/clients").json()] == [bob["id"]]

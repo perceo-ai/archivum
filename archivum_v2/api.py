@@ -408,6 +408,11 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
             raise HTTPException(status_code=403, detail="Company capture repo is not registered")
         return mapping
 
+    def verified_company_admin(principal=Depends(company_admin_owner)):
+        """For routes that widen company access. Withdrawing it is always allowed."""
+        require_verified(principal)
+        return principal
+
     def ticket_claims(payload, principal, mapping):
         return {"client": principal["id"], "repo": mapping["canonical_host_owner_repo"], "project": mapping["project_id"],
                 "session": payload.session_id, "agent": payload.agent}
@@ -487,7 +492,7 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
             raise HTTPException(status_code=404, detail="Active agent not found")
         return {"id": client_id, "permissions": held}
 
-    @app.post("/v1/company/clients", status_code=201, dependencies=[Depends(company_admin_owner)])
+    @app.post("/v1/company/clients", status_code=201, dependencies=[Depends(verified_company_admin)])
     def issue_company_client(payload: CompanyClientRequest):
         """A company-only agent credential for one active member. The token is shown once."""
         member = next((user for user in memory.users() if user["id"] == payload.user), None)
@@ -512,8 +517,10 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
     def company_users():
         return memory.users()
 
-    @app.post("/v1/company/users", dependencies=[Depends(company_admin_owner)])
-    def upsert_company_user(payload: CompanyUserRequest):
+    @app.post("/v1/company/users")
+    def upsert_company_user(payload: CompanyUserRequest, principal=Depends(company_admin_owner)):
+        if payload.state != "disabled":
+            require_verified(principal)
         try:
             user = memory.upsert_user(payload.handle, payload.display_name, state=payload.state, workspace_role=payload.workspace_role)
         except ValueError as error:
@@ -526,7 +533,7 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
     def company_projects():
         return memory.projects()
 
-    @app.post("/v1/company/projects", dependencies=[Depends(company_admin_owner)])
+    @app.post("/v1/company/projects", dependencies=[Depends(verified_company_admin)])
     def upsert_company_project(payload: CompanyProjectRequest):
         try:
             return memory.upsert_project(payload.slug, payload.label)
@@ -537,7 +544,7 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
     def company_repo_mappings():
         return memory.repo_mappings()
 
-    @app.post("/v1/company/repo-mappings", dependencies=[Depends(company_admin_owner)])
+    @app.post("/v1/company/repo-mappings", dependencies=[Depends(verified_company_admin)])
     def upsert_company_repo_mapping(payload: CompanyRepoMappingRequest):
         previous = memory.repo_mapping(payload.repo)
         try:
@@ -559,8 +566,10 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
     def company_capture_pause():
         return {"paused": memory.company_capture_paused()}
 
-    @app.post("/v1/company/capture-pause", dependencies=[Depends(company_admin_owner)])
-    def set_company_capture_pause(payload: CompanyCapturePauseRequest):
+    @app.post("/v1/company/capture-pause")
+    def set_company_capture_pause(payload: CompanyCapturePauseRequest, principal=Depends(company_admin_owner)):
+        if not payload.paused:
+            require_verified(principal)
         result = memory.set_company_capture_paused(payload.paused)
         if payload.paused:
             tickets.void()

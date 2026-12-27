@@ -123,6 +123,8 @@ the same: `POST /v1/clients/{id}/revoke` on a private owner token clears all log
 Adding or removing a passkey, making a link, issuing a token, letting an agent read sessions, revoking an owner token and deleting a source
 ask for the passkey or owner token again if the last check is over 5 minutes old. Approving an OAuth agent
 always asks, for that one request; being signed in is not enough.
+The same check applies to everything that widens company sharing: adding a member, project, repository or
+company token, and ending a pause. Withdrawing any of them never needs it.
 
 The cookie is `HttpOnly`, `Secure` and `SameSite=Strict`, and only a hash of it is stored. Changes made with it
 must come from the `ARCHIVUM_PUBLIC_URL` origin; `Host` and forwarded headers are not trusted for this. After
