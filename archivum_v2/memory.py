@@ -53,6 +53,8 @@ def event_time(value):
     return parsed.astimezone(timezone.utc)
 
 
+# What the owner can approve per agent token. Every agent starts with none; the owner role has all.
+PERMISSIONS = ("sessions",)
 CURRENT = "NOT EXISTS (SELECT 1 FROM facts child WHERE child.scope_id = f.scope_id AND child.supersedes = f.id)"
 FACT_SELECT = (
     "SELECT f.*, s.agent, s.external_id, (SELECT GROUP_CONCAT(source_id) FROM fact_sources WHERE scope_id = f.scope_id AND fact_id = f.id) AS source_ids "
@@ -547,7 +549,7 @@ class Memory:
     def authenticate(self, token):
         with self.connect() as database:
             row = database.execute(
-                "SELECT c.id, c.label, c.role, c.scope_id, c.user_id, c.permitted_audiences, c.purpose, c.session_access "
+                "SELECT c.id, c.label, c.role, c.scope_id, c.user_id, c.permitted_audiences, c.purpose, c.permissions "
                 "FROM clients c JOIN users u ON u.id = c.user_id "
                 "WHERE c.token_hash = ? AND c.revoked_at IS NULL AND u.state = 'active'",
                 (hashlib.sha256(token.encode()).hexdigest(),),
@@ -558,14 +560,14 @@ class Memory:
         scope_id = require_scope(scope_id)
         with self.connect() as database:
             return [self._client_dict(row) for row in database.execute(
-                "SELECT id, label, role, scope_id, user_id, permitted_audiences, purpose, session_access, created_at, revoked_at FROM clients WHERE scope_id = ? ORDER BY created_at",
+                "SELECT id, label, role, scope_id, user_id, permitted_audiences, purpose, permissions, created_at, revoked_at FROM clients WHERE scope_id = ? ORDER BY created_at",
                 (scope_id,),
             )]
 
     def client(self, client_id):
         with self.connect() as database:
             row = database.execute(
-                "SELECT id, label, role, scope_id, user_id, permitted_audiences, purpose, session_access, created_at, revoked_at FROM clients WHERE id = ?",
+                "SELECT id, label, role, scope_id, user_id, permitted_audiences, purpose, permissions, created_at, revoked_at FROM clients WHERE id = ?",
                 (client_id,),
             ).fetchone()
         return self._client_dict(row) if row else None
@@ -574,16 +576,25 @@ class Memory:
     def _client_dict(row):
         client = dict(row)
         client["permitted_audiences"] = json.loads(client["permitted_audiences"])
-        client["session_access"] = client["role"] == "owner" or bool(client["session_access"])
+        granted = json.loads(client["permissions"])
+        client["permissions"] = [name for name in PERMISSIONS if client["role"] == "owner" or name in granted]
         return client
 
-    def set_session_access(self, client_id, approved, scope_id=DEFAULT_SCOPE):
-        """Let an active agent of this audience read session text and problem records, or stop it. False if there is none."""
+    def set_permission(self, client_id, permission, granted, scope_id=DEFAULT_SCOPE):
+        """Grant one named permission to an active agent of this audience, or withdraw it.
+        Returns the names it now holds, or None when there is no such agent."""
+        if permission not in PERMISSIONS:
+            raise ValueError("unknown permission")
         with self.connect() as database:
-            return database.execute(
-                "UPDATE clients SET session_access = ? WHERE id = ? AND scope_id = ? AND role = 'agent' AND revoked_at IS NULL",
-                (int(bool(approved)), client_id, require_scope(scope_id)),
-            ).rowcount > 0
+            database.execute("BEGIN IMMEDIATE")
+            row = database.execute("SELECT role, permitted_audiences, permissions FROM clients WHERE id = ? AND scope_id = ? AND role = 'agent' AND revoked_at IS NULL",
+                                   (client_id, require_scope(scope_id))).fetchone()
+            if not row:
+                return None
+            held = set(json.loads(row["permissions"])) - {permission} | ({permission} if granted else set())
+            stored = json.dumps(sorted(held))
+            database.execute("UPDATE clients SET permissions = ? WHERE id = ?", (stored, client_id))
+            return self._client_dict({**dict(row), "permissions": stored})["permissions"]
 
     def revoke_client(self, client_id, scope_id=None):
         with self.connect() as database:

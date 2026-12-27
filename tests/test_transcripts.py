@@ -506,13 +506,13 @@ def test_the_approval_column_is_added_once_and_defaults_to_no(tmp_path, monkeypa
     path = tmp_path / "brain.sqlite"
     old_database(path, monkeypatch)
     with sqlite3.connect(path) as database:
-        assert "session_access" not in [row[1] for row in database.execute("PRAGMA table_info(clients)")]
+        assert "permissions" not in [row[1] for row in database.execute("PRAGMA table_info(clients)")]
         database.execute("INSERT INTO clients(id, label, role, token_hash, created_at) VALUES ('old', 'old', 'agent', 'x', 'now'), ('own', 'own', 'owner', 'y', 'now')")
     for _ in range(2):
         memory = Memory(path)
         with memory.connect() as database:
             session_schema.migrate(database)
-    assert {client["id"]: client["session_access"] for client in memory.clients()} == {"old": False, "own": True}
+    assert {client["id"]: client["permissions"] for client in memory.clients()} == {"old": [], "own": ["sessions"]}
 
 
 # Approval per token
@@ -531,30 +531,45 @@ def test_only_approved_agents_and_the_owner_may_read_sessions(memory):
             return [client.get(path, headers=as_[name]).status_code for path in ("/v1/search?q=zebra", f"/v1/sessions/{hit}")]
 
         def decide(target, approved, name="owner"):
-            return client.post(f"/v1/clients/{target}/session-access", headers=as_[name], json={"approved": approved})
+            return client.post(f"/v1/clients/{target}/permissions", headers=as_[name], json={"permission": "sessions", "granted": approved})
 
         def listed():
-            return {item["id"]: item["session_access"] for item in client.get("/v1/clients", headers=as_["owner"]).json()}
+            return {item["id"]: item["permissions"] == ["sessions"] for item in client.get("/v1/clients", headers=as_["owner"]).json()}
 
         assert reads("agent") == [403, 403] and reads("company") == [403, 403] and reads("owner") == [200, 200]
         assert "not approved" in client.get("/v1/search?q=zebra", headers=as_["agent"]).json()["detail"]
         assert listed() == {owner["id"]: True, agent["id"]: False, other["id"]: False}
         assert decide(agent["id"], True, "agent").status_code == 403  # an agent cannot approve itself
-        assert decide(agent["id"], True).json() == {"id": agent["id"], "session_access": True}
+        assert decide(agent["id"], True).json() == {"id": agent["id"], "permissions": ["sessions"]}
         assert listed()[agent["id"]] is True
         assert reads("agent") == [200, 200] and reads("other") == [403, 403]
-        assert decide(agent["id"], False).json()["session_access"] is False
+        assert decide(agent["id"], False).json()["permissions"] == []
         assert reads("agent") == [403, 403] and listed()[agent["id"]] is False
         # Unknown, another audience's, the owner's own and revoked tokens cannot be changed.
         memory.revoke_client(other["id"])
         assert [decide(target, True).status_code for target in ("missing", company["id"], owner["id"], other["id"])] == [404] * 4
         assert reads("company") == [403, 403]
+        unknown = client.post(f"/v1/clients/{agent['id']}/permissions", headers=as_["owner"], json={"permission": "everything", "granted": True})
+        assert unknown.status_code == 422
 
 
-def test_console_shows_and_changes_session_access(memory):
+def test_permissions_are_granted_and_withdrawn_independently(memory, monkeypatch):
+    monkeypatch.setattr(memory_module, "PERMISSIONS", ("sessions", "pages"))
+    agent, owner = memory.issue_client("a", "agent"), memory.issue_client("o", "owner")
+    held = lambda client: memory.authenticate(client["token"])["permissions"]
+    for name, granted, expected in (("pages", True, ["pages"]), ("sessions", True, ["sessions", "pages"]), ("sessions", True, ["sessions", "pages"]),
+                                    ("pages", False, ["sessions"]), ("pages", False, ["sessions"]), ("sessions", False, [])):
+        assert memory.set_permission(agent["id"], name, granted) == expected == held(agent)
+    assert held(owner) == ["sessions", "pages"]
+    memory.set_permission(agent["id"], "pages", True)
+    monkeypatch.setattr(memory_module, "PERMISSIONS", ("sessions",))
+    assert held(agent) == []  # a name this version does not know grants nothing
+
+
+def test_console_shows_and_changes_permissions(memory):
     with TestClient(create_app(memory, lambda text, candidates: [], worker=False)) as client:
         html = client.get("/").text
-    assert "/session-access`" in html and "client.session_access" in html
+    assert "/permissions`" in html and "client.permissions" in html
 
 
 # HTTP
@@ -572,8 +587,8 @@ def test_http_search_is_off_by_default(memory):
 
 def test_http_capture_search_and_window(memory):
     agent, member = memory.issue_client("agent", "agent"), memory.issue_client("b", "agent", scope_id=COMPANY, user_id="bob")
-    memory.set_session_access(agent["id"], True)
-    memory.set_session_access(member["id"], True, scope_id=COMPANY)
+    memory.set_permission(agent["id"], "sessions", True)
+    memory.set_permission(member["id"], "sessions", True, scope_id=COMPANY)
     headers, company = ({"Authorization": f"Bearer {client['token']}"} for client in (agent, member))
     app = create_app(memory, lambda text, candidates: [], worker=False, transcripts=Transcripts(memory, {"private", COMPANY}))
     with TestClient(app) as client:

@@ -166,9 +166,9 @@ part of a private key is dropped.
 
 Reading needs the owner's approval for each token, and every agent starts without it.
 Approve or withdraw it under Agents in the owner console, or with
-`POST /v1/clients/{id}/session-access` and `{"approved": true}`. `GET /v1/clients`
-shows it as `session_access`. The owner's own token always has access. Agents without
-it can still capture sessions.
+`POST /v1/clients/{id}/permissions` and `{"permission": "sessions", "granted": true}`.
+`GET /v1/clients` lists each token's `permissions`. The owner's own token always has
+all of them. Agents without it can still capture sessions.
 
 **Retention and deletion.** Session text has no expiry: it stays until you delete it.
 Turning search off only hides it. Deleting a source deletes its chunks, and

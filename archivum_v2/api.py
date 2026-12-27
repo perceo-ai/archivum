@@ -61,8 +61,9 @@ class ClientRequest(BaseModel):
     role: str
 
 
-class SessionAccess(BaseModel):
-    approved: bool
+class PermissionChange(BaseModel):
+    permission: str = Field(min_length=1, max_length=50)
+    granted: bool
 
 
 class CompanyUserRequest(BaseModel):
@@ -366,12 +367,16 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
             raise HTTPException(status_code=404, detail="Active client not found")
         return Response(status_code=204)
 
-    @app.post("/v1/clients/{client_id}/session-access")
-    def session_access(client_id: str, payload: SessionAccess, principal=Depends(owner)):
-        """Approve or withdraw one agent token's access to session text. Agents start without it; the owner role always has it."""
-        if not memory.set_session_access(client_id, payload.approved, scope_id=principal["scope_id"]):
+    @app.post("/v1/clients/{client_id}/permissions")
+    def change_permission(client_id: str, payload: PermissionChange, principal=Depends(owner)):
+        """Grant or withdraw one named permission. Agents start with none; the owner role always has all."""
+        try:
+            held = memory.set_permission(client_id, payload.permission, payload.granted, scope_id=principal["scope_id"])
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+        if held is None:
             raise HTTPException(status_code=404, detail="Active agent not found")
-        return {"id": client_id, "session_access": payload.approved}
+        return {"id": client_id, "permissions": held}
 
     @app.get("/v1/company/users", dependencies=[Depends(company_admin_owner)])
     def company_users():
@@ -498,7 +503,7 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
         return results
 
     def session_reader(principal=Depends(authenticate)):
-        if not principal["session_access"]:
+        if "sessions" not in principal["permissions"]:
             raise HTTPException(status_code=403, detail="This token is not approved for session search; the owner can approve it under Agents")
         return principal
 

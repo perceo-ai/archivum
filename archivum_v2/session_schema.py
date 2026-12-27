@@ -52,6 +52,6 @@ STATEMENTS = (
 def migrate(database):
     for statement in STATEMENTS:
         database.execute(statement)
-    # The owner's approval for one agent token to read session text and problem records.
-    if "session_access" not in [row[1] for row in database.execute("PRAGMA table_info(clients)")]:
-        database.execute("ALTER TABLE clients ADD COLUMN session_access INTEGER NOT NULL DEFAULT 0")
+    # What the owner has approved for one agent token, as a JSON list of names from `memory.PERMISSIONS`.
+    if "permissions" not in [row[1] for row in database.execute("PRAGMA table_info(clients)")]:
+        database.execute("ALTER TABLE clients ADD COLUMN permissions TEXT NOT NULL DEFAULT '[]'")
