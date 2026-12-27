@@ -97,12 +97,13 @@ def test_enabled_company_capture_requires_registered_repo_policy(tmp_path):
     }
     app = create_app(memory, lambda text, candidates: [], worker=False, company_capture_enabled=True)
     with TestClient(app) as client:
-        response = client.post("/v1/sources", headers=headers, json=payload)
+        turn = client.post("/v1/company/turns", headers=headers, json=payload).json()["turn"]
+        response = client.post("/v1/sources", headers=headers, json={**payload, "turn": turn})
         assert response.status_code == 202
         mismatched = client.post(
             "/v1/sources",
             headers=headers,
-            json={**payload, "external_id": "wrong", "repo_id": "github.com/hexera/other"},
+            json={**payload, "turn": turn, "repo_id": "github.com/hexera/other"},
         )
         assert mismatched.status_code == 403
 
@@ -342,14 +343,17 @@ def test_company_capture_pause_blocks_storage_before_text_is_written(tmp_path):
         "scope_id": "company",
         "project_id": project["id"],
         "repo_id": "github.com/hexera/project-a",
+        "session_id": "session",
     }
 
     app = create_app(memory, lambda text, candidates: [], worker=False, company_capture_enabled=True)
     with TestClient(app) as client:
+        turn = client.post("/v1/company/turns", headers=company_headers, json=payload).json()["turn"]
         paused = client.post("/v1/company/capture-pause", headers=owner_headers, json={"paused": True}).json()
-        blocked = client.post("/v1/sources", headers=company_headers, json=payload)
+        blocked = client.post("/v1/sources", headers=company_headers, json={**payload, "turn": turn})
         resumed = client.post("/v1/company/capture-pause", headers=owner_headers, json={"paused": False}).json()
-        stored = client.post("/v1/sources", headers=company_headers, json=payload)
+        turn = client.post("/v1/company/turns", headers=company_headers, json=payload).json()["turn"]
+        stored = client.post("/v1/sources", headers=company_headers, json={**payload, "turn": turn})
 
     assert paused == {"paused": True}
     assert resumed == {"paused": False}
