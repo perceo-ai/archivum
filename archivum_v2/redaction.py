@@ -3,7 +3,8 @@ import re
 
 PATTERNS = [
     (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)"), "[PRIVATE KEY REDACTED]"),
-    (re.compile(r"(?m)^((?:\[[^\]\n]+\] )?(?:(?:user|assistant): )?\s*(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*\s*=\s*)[^\n]*"), r"\1[REDACTED]"),
+    # [^\S\n] is any space but a newline: with \s, every blank line of a long run would scan the whole run again.
+    (re.compile(r"(?m)^((?:\[[^\]\n]+\] )?(?:(?:user|assistant): )?[^\S\n]*(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*\s*=\s*)[^\n]*"), r"\1[REDACTED]"),
     (re.compile(r"\bsk-(?:ant-)?[A-Za-z0-9_-]{16,}\b"), "[REDACTED]"),
     (re.compile(r"\b(?:sk_live_|sk_test_|rk_live_|rk_test_|glpat-|npm_|pypi-|hf_)[A-Za-z0-9_-]{16,}\b"), "[REDACTED]"),
     (re.compile(r"\b(?:ghp_|gho_|ghs_|ghu_|ghr_|github_pat_|amk_|arch1p?_|av2_)[A-Za-z0-9_-]{20,}\b"), "[REDACTED]"),

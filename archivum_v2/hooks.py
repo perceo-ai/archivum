@@ -16,6 +16,15 @@ import httpx
 from .redaction import redact, redact_fragment
 
 
+def readable(line):
+    """The line itself, or with any bytes that are not UTF-8 replaced."""
+    try:
+        line.decode()
+        return line
+    except UnicodeDecodeError:
+        return line.decode(errors="replace").encode()
+
+
 def extract_line(line, redact_content=True):
     try:
         record = json.loads(line)
@@ -35,7 +44,8 @@ def extract_line(line, redact_content=True):
         return ""
     occurred = record.get("timestamp")
     prefix = f"[{occurred}] " if isinstance(occurred, str) else ""
-    text = f"{prefix}{message['role']}: {content.strip()}"
+    # JSON may hold half of a character pair, which can be neither stored nor sent.
+    text = re.sub("[\ud800-\udfff]", "\ufffd", f"{prefix}{message['role']}: {content.strip()}")
     return redact(text) if redact_content else text
 
 # How long the start hook waits for git to name the repository.
@@ -298,6 +308,7 @@ class Spool:
                             raise ValueError("transcript record too large; cursor not advanced")
                         transcript.seek(position)
                         break
+                    line = readable(line)
                     text = extract_line(line, redact_content=False)
                     if text:
                         text, private_key_open = redact_fragment(text, private_key_open)
