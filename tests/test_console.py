@@ -28,7 +28,7 @@ def test_console_is_self_contained_and_safe(tmp_path):
     with app as client:
         page = client.get("/")
         assert page.headers["X-Frame-Options"] == "DENY"
-        html = page.text
+        html = page.text.replace('"http://www.w3.org/2000/svg"', "")  # the name of SVG elements, not an address that is loaded
         assert "Archivum" in html
         for external in ("http://", "https://", "//cdn", "@import"):
             assert external not in html  # no fonts, scripts or styles from elsewhere

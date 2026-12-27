@@ -3,7 +3,6 @@ import itertools
 import json
 import logging
 import os
-import secrets
 from contextlib import asynccontextmanager, contextmanager, suppress
 from pathlib import Path
 from typing import Annotated
@@ -22,7 +21,7 @@ from .oauth import agent_name, consent_page, create_remote_mcp
 from .records import Records
 from .search import Embedder
 from .transcripts import Transcripts, parse_audiences
-from .web_login import PrivateResponses, WebLogin, consent_purpose, login_router, page_policy, require_verified
+from .web_login import PrivateResponses, WebLogin, consent_purpose, login_router, require_verified, with_policy
 
 
 # About 24K tokens: a local model reads it well within the extractor's request timeout.
@@ -350,19 +349,13 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
         return JSONResponse({"detail": [{key: problem[key] for key in ("type", "loc", "msg")} for problem in error.errors()]}, status_code=422)
 
     def html_page(text, status_code=200, referrer="no-referrer"):
-        nonce = secrets.token_urlsafe(16)
-        return HTMLResponse(text.replace("<script>", f'<script nonce="{nonce}">'), status_code=status_code, headers={
-            "Cache-Control": "no-store", "X-Frame-Options": "DENY", "Content-Security-Policy": page_policy(nonce), "Referrer-Policy": referrer})
+        page, policy = with_policy(text)
+        return HTMLResponse(page, status_code=status_code, headers={
+            "Cache-Control": "no-store", "X-Frame-Options": "DENY", "Content-Security-Policy": policy, "Referrer-Policy": referrer})
 
     @app.get("/", response_class=HTMLResponse)
     def owner_page():
         return html_page((Path(__file__).parent / "owner.html").read_text())
-
-    @app.get("/assets/{name}")
-    def script(name: str):
-        if name not in ("passkey.js", "map.js"):
-            raise HTTPException(status_code=404, detail="Not found")
-        return Response((Path(__file__).parent / name).read_text(), media_type="text/javascript", headers={"Cache-Control": "no-cache"})
 
     def authenticate(request: Request, authorization: Annotated[str | None, Header()] = None):
         if authorization:

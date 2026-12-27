@@ -77,7 +77,7 @@ ORDINARY = {
     "project:backend": "the backend is slow", "project:frontend": "The frontend is blue", "service:webhook": "a webhook arrives twice", "project:roadmap": "the roadmap is long",
     "project:changelog": "write a changelog", "service:cron": "a cron job runs nightly", "tool:json": "it answers in JSON", "tool:regex": "one regex is wrong",
     "tool:docker": "it runs in docker", "person:jordan": "a trip to Jordan", "person:paris": "the office in paris", "person:april": "it ships in April",
-    "project:docker-backend": "the docker backend is slow",
+    "project:docker-backend": "the docker backend is slow", "org:meta": "the page has a meta description", "person:christian": "a Christian holiday",
 }
 
 

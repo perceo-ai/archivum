@@ -130,6 +130,9 @@ ten wrong owner tokens or links from one address within 5 minutes, further wrong
 link or passkey always works, so nobody can lock you out by guessing. The addresses are only right with
 `FORWARDED_ALLOW_IPS` set as in the [Cutover](#backup-and-tests) steps.
 
+The console and the approval page run only their own scripts. Their policy names each one by its hash, so a script added
+on the way, such as Cloudflare's analytics, is blocked.
+
 Changing the public host name makes existing passkeys unusable: sign in with the owner token and add new ones.
 Passkeys (public keys only), session hashes and link hashes are in the tables `web_passkeys`, `web_sessions` and
 `web_links`. They are created when missing and do not change the schema version, like the OAuth tables. Any later

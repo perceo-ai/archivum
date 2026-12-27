@@ -8,14 +8,17 @@ Being signed in is enough to read and correct memory. Anything that hands out ac
 destroys something also needs a check (passkey or owner token) from the last few minutes.
 """
 
+import base64
 import hashlib
 import hmac
 import ipaddress
 import json
+import re
 import secrets
 import struct
 import threading
 import time
+from pathlib import Path
 from urllib.parse import urlparse
 
 import segno
@@ -474,9 +477,15 @@ def login_router(login):
     return router
 
 
-def page_policy(nonce):
-    """Only this page's own scripts run, and nothing loads from or connects to anywhere else."""
-    return (f"default-src 'none'; script-src 'self' 'nonce-{nonce}'; style-src 'unsafe-inline'; img-src data:; connect-src 'self'; "
+def with_policy(page):
+    """The page with its script files written into it, and a policy that lets exactly those scripts run.
+
+    The policy names each script by its hash. A nonce would not do: Cloudflare copies it to the analytics script it
+    adds. Neither would 'self', which also covers what a proxy serves at our address, such as /cdn-cgi/."""
+    folder = Path(__file__).parent
+    page = re.sub(r'<script src="/assets/(passkey|map)\.js"></script>', lambda match: f"<script>{(folder / f'{match[1]}.js').read_text()}</script>", page)
+    hashes = " ".join(f"'sha256-{base64.b64encode(hashlib.sha256(text.encode()).digest()).decode()}'" for text in re.findall(r"<script>(.*?)</script>", page, re.DOTALL))
+    return page, (f"default-src 'none'; script-src {hashes}; style-src 'unsafe-inline'; img-src data:; connect-src 'self'; "
             "base-uri 'none'; frame-ancestors 'none'")
 
 
