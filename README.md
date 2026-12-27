@@ -490,12 +490,17 @@ uploaded only if the hook recorded it as company when its prompt was sent and ev
 passes when the agent stops. Anything else is dropped for good, never sent later. In particular:
 
 - The first turn of each new session is not shared.
-- Only what the person typed and the agent answered is shared, not text the agent adds itself, such
-  as instruction files. A message typed while the agent is working starts a new turn, and the part
-  before it is dropped.
-- A pause, another repository, a private-mode turn, a message from another agent session, or a
-  rewritten or forked transcript ends sharing for that session. Start a new session to share again.
-- This was checked with real sessions of Claude Code 2.1.358 and Codex 0.155.1. If another version
+- Only what the person typed and the agent answered is shared, not text the agent or the editor adds,
+  such as instruction files, open files and selections. A message typed while the agent is working
+  starts a new turn, and the part before it is dropped.
+- A pause, another repository, a private-mode turn, a message the person did not type (from another
+  agent session, a channel or a finished background task), or a rewritten or forked transcript ends
+  sharing for that session. So does a server restart or any change to members or mappings that
+  withdraws access. Start a new session to share again.
+- During the pilot, use Codex from the terminal only. Its editor extension mixes the selection into
+  the typed message, so those turns are skipped, and this was not checked in a real editor session.
+- This was checked with real sessions of Claude Code 2.1.358, in the terminal and in its VS Code
+  extension, and of Codex 0.155.1 in the terminal. Other editors were not checked. If another version
   writes its transcripts differently, its turns are skipped; check step 8 again after an upgrade.
 - If the agent opens a personal file or uses a private tool during a company turn, what it says
   about it is company text. Do personal work in a separate session.
