@@ -233,6 +233,51 @@ def test_corrections_are_attributed_to_the_authenticated_user(tmp_path):
     assert corrected["author_id"] == "bob"
 
 
+def test_company_agent_can_correct_shared_project_fact(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    memory.upsert_user("alice", "Alice", workspace_role="member")
+    memory.upsert_user("bob", "Bob", workspace_role="member")
+    project = memory.upsert_project("deploy", "Deploy")["id"]
+    bob = memory.issue_client("bob company agent", "agent", scope_id="company", user_id="bob")
+    source = memory.capture("manual", "alice-shared", "Alice source", scope_id="company", author_id="alice", project_id=project)
+    memory.apply(source, [{"text": "Deploy uses rsync", "topic": "project:deploy:tool"}], scope_id="company")
+    fact_id = memory.recall("rsync", scope_id="company")[0]["id"]
+
+    app = create_app(memory, lambda text, candidates: [], worker=False)
+    with TestClient(app) as client:
+        response = client.post(
+            f"/v1/facts/{fact_id}/correct",
+            headers={"Authorization": f"Bearer {bob['token']}"},
+            json={"text": "Deploy uses uv"},
+        )
+
+    assert response.status_code == 200
+    corrected = memory.recall("uv", scope_id="company")[0]
+    assert corrected["author_id"] == "bob"
+    assert corrected["project_id"] == project
+
+
+def test_company_member_cannot_correct_another_personal_claim(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    memory.upsert_user("alice", "Alice", workspace_role="member")
+    memory.upsert_user("bob", "Bob", workspace_role="admin")
+    bob = memory.issue_client("bob company owner", "owner", scope_id="company", user_id="bob")
+    source = memory.capture("manual", "alice-personal", "Alice source", scope_id="company", author_id="alice")
+    memory.apply(source, [{"text": "Alice prefers vim", "topic": "person:alice:editor"}], scope_id="company")
+    fact_id = memory.recall("vim", scope_id="company")[0]["id"]
+
+    app = create_app(memory, lambda text, candidates: [], worker=False)
+    with TestClient(app) as client:
+        response = client.post(
+            f"/v1/facts/{fact_id}/correct",
+            headers={"Authorization": f"Bearer {bob['token']}"},
+            json={"text": "Alice prefers emacs"},
+        )
+
+    assert response.status_code == 403
+    assert [fact["text"] for fact in memory.recall("prefers", scope_id="company")] == ["Alice prefers vim"]
+
+
 def test_company_entities_do_not_expose_private_aliases(tmp_path):
     memory = Memory(tmp_path / "brain.sqlite")
     company_token = memory.issue_client("company agent", "agent", scope_id="company")["token"]

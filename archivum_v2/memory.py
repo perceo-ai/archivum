@@ -803,6 +803,9 @@ class Memory:
             ).fetchall()
         return {row["id"]: self.fact_dict(row) for row in rows}
 
+    def current_fact(self, fact_id, scope_id=DEFAULT_SCOPE):
+        return self._facts_by_id([fact_id], scope_id=scope_id).get(fact_id)
+
     @staticmethod
     def _ensure_entities(database, topics):
         """Create entity rows for these topics' entities; returns their keys."""
