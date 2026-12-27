@@ -92,6 +92,8 @@ def test_link_signs_in_a_new_device_once(web, size):
     new.page.get_by_role("button", name="Sign in on this device").wait_for()
     assert "link=" not in new.page.url and new.page.evaluate("history.length") <= 2
     new.shot(f"login-5-open-link-{size}")
+    new.page.reload()  # an accidental reload does not cost the owner another scan
+    new.page.get_by_role("button", name="Sign in on this device").wait_for()
     new.page.get_by_role("button", name="Sign in on this device").click()
     new.page.get_by_role("heading", name="Good to see you").wait_for()
     owner.page.get_by_text("New device signed in").first.wait_for()
@@ -102,7 +104,6 @@ def test_link_signs_in_a_new_device_once(web, size):
 
     late = web.device(size)
     late.page.goto(link)
-    late.page.get_by_role("button", name="Sign in on this device").click()
     late.page.get_by_text("expired or was already used").wait_for()
 
 
@@ -206,4 +207,48 @@ def test_other_systems_are_offered_a_passkey_not_face_id(web):
     device.page.get_by_role("button", name="Sign out").click()
     device.page.get_by_role("button", name="Sign in with your passkey").click()
     device.page.get_by_role("heading", name="Good to see you").wait_for()
+    clean(device)
+
+
+def test_signing_out_clears_the_other_tabs_too(web):
+    device = web.device("desktop")
+    use_token(web, device)
+    second = device.context.new_page()
+    second.goto(web.origin)
+    second.get_by_role("heading", name="Good to see you").wait_for()
+    device.page.get_by_role("button", name="Sign out").click()
+    second.get_by_label("Owner token").wait_for()  # without touching the second tab
+    assert "Lighthouse" not in second.locator("body").inner_text()
+
+
+def test_a_tab_looked_at_again_notices_it_was_signed_out_elsewhere(web):
+    device = web.device("phone")
+    use_token(web, device)
+    with web.memory.connect() as database:
+        database.execute("DELETE FROM web_sessions")
+    device.page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+    device.page.get_by_text("You were signed out").wait_for()
+    clean(device)
+
+
+@pytest.mark.parametrize("size", ["phone", "desktop"])
+def test_revoking_the_owner_token_replaces_it_and_clears_logins_by_default(web, size):
+    device = web.device(size)
+    use_token(web, device)
+    add_passkey(device)
+    page = device.page
+    open_menu(page, size, "Agents")
+    page.get_by_role("button", name="Replace").click()
+    dialog = page.get_by_role("dialog", name="Replace this owner token")
+    assert dialog.get_by_label("Also remove all passkeys and sign out everywhere").is_checked()
+    device.shot(f"login-9-replace-token-{size}")
+    dialog.get_by_role("button", name="Make a new token").click()
+    token = dialog.locator(".token-box").inner_text()
+    assert web.memory.authenticate(web.token)  # the old one still works until the new one is saved
+    dialog.get_by_role("button", name="I saved it, revoke the old one").click()
+    page.get_by_text("old token is revoked").wait_for()
+    assert not web.memory.authenticate(web.token)
+    assert not page.get_by_role("button", name=SIGN_IN).is_visible()  # no passkeys are left
+    web.token = token
+    use_token(web, device)
     clean(device)

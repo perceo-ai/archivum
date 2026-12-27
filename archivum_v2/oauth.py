@@ -13,6 +13,7 @@ import html
 import json
 import secrets
 import time
+import unicodedata
 import uuid
 from urllib.parse import urlparse
 
@@ -193,13 +194,43 @@ h1 { margin: 0 0 12px; font-size: 22px; line-height: 1.25; } p, ul { margin: 0 0
 .host { display: block; padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; font-weight: 600; margin-top: 6px; }
 button, input { width: 100%; min-height: 46px; border-radius: 10px; border: 1px solid var(--border); font: inherit; color: inherit; background: transparent; padding: 0 12px; }
 button { cursor: pointer; margin-top: 10px; } button.primary { background: var(--accent); border-color: var(--accent); color: var(--ink); font-weight: 600; }
-summary { cursor: pointer; padding: 12px 0; } [role=alert] { color: var(--bad); }
+.warning { color: var(--bad); font-weight: 600; } summary { cursor: pointer; padding: 12px 0; } [role=alert] { color: var(--bad); }
 """
 
 
+NAME_CHARS = 80
+HOST_CHARS = 100
+
+
+def agent_name(client):
+    """The name an agent gave itself, made safe to show: one short line, without hidden or reversing characters."""
+    name = unicodedata.normalize("NFKC", client.client_name or "")
+    name = " ".join("".join(" " if char.isspace() else char for char in name if char.isspace() or unicodedata.category(char)[0] != "C").split())
+    return (name if len(name) <= NAME_CHARS else name[:NAME_CHARS - 1].rstrip() + "…") or "An agent without a name"
+
+
+def imitates(text):
+    """Whether it has letters or digits beyond plain ones and their accents, such as a Cyrillic \u0430 in place of an a."""
+    return any(ord(char) > 127 and unicodedata.category(char)[0] in "LN" for char in unicodedata.normalize("NFD", text))
+
+
+def return_address(uri):
+    """Where approval really leads: host and port only, read by the parser that also builds the redirect.
+    A name and password before the host, or a familiar name in the path, must not pass for the host."""
+    if uri.scheme not in ("http", "https"):
+        return f"an app on this device ({uri.scheme}:)"
+    host = (uri.host or "").encode("ascii", "backslashreplace").decode()
+    if len(host) > HOST_CHARS:  # the end is the part that says whose it is
+        host = "…" + host[-HOST_CHARS:]
+    default = {"http": 80, "https": 443}[uri.scheme]
+    return host if uri.port in (None, default) else f"{host}:{uri.port}"
+
+
 def consent_page(client, params, request_id, passkeys=False, error=""):
-    name = html.escape(client.client_name or client.client_id)
-    target = html.escape(urlparse(str(params.redirect_uri)).netloc or str(params.redirect_uri))
+    shown, address = agent_name(client), return_address(params.redirect_uri)
+    name, target = html.escape(shown), html.escape(address)
+    warnings = [text for text, wrong in (("This name", imitates(shown)), ("This address", "xn--" in address or not address.replace("…", "").isascii())) if wrong]
+    warning = "".join(f'<p class="warning">{what} has characters that can imitate others. It may not be what it looks like.</p>' for what in warnings)
     token_form = """<label class="muted">Owner token <input type="password" name="owner_token" autocomplete="off" required></label>
 <button name="decision" value="approve" class="{}">Approve with owner token</button>"""
     if passkeys:
@@ -209,10 +240,10 @@ def consent_page(client, params, request_id, passkeys=False, error=""):
         approve = token_form.format("primary")
     return f"""<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Connect to Archivum</title><style>{CONSENT_STYLE}</style>
-<body><main><h1>Connect {name}?</h1>
-<p>Something calling itself <strong>{name}</strong> wants to use your memory. If you approve, it is sent back to:<span class="host">{target}</span></p>
+<body><main><h1>Connect <bdi>{name}</bdi>?</h1>{warning}
+<p>Something calling itself <strong><bdi>{name}</bdi></strong> wants to use your memory. If you approve, it is sent back to:<span class="host">{target}</span></p>
 <ul><li>It can read every current fact and add new sources.</li><li>It cannot correct or delete anything.</li></ul>
-<p class="muted">Deny it if you did not just start this yourself, or do not know that address. You can revoke it later under Agents, as <code>oauth: {name}</code>.</p>
+<p class="muted">Deny it if you did not just start this yourself, or do not know that address. You can revoke it later under Agents, as <code>oauth: <bdi>{name}</bdi></code>.</p>
 <p role="alert" id="consent-error">{html.escape(error)}</p>
 <form method="post" action="/oauth/consent" id="consent">
 <input type="hidden" name="request" value="{html.escape(request_id)}">

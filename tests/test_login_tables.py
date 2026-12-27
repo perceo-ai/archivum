@@ -2,18 +2,20 @@
 and an old copy of the database must not quietly let a removed device back in."""
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
 import tarfile
+from pathlib import Path
 
 import pytest
 
-from archivum_v2 import sign_out
+from archivum_v2 import bootstrap, sign_out
 from archivum_v2.backup import restore_backup
 from archivum_v2.memory import Memory
 
-from test_web_login import Site, new_link, sign_in
+from test_web_login import Site, add_passkey, new_link, sign_in
 
 # The unmerged code that takes the next versions. Once a version is on main, any newer commit of it will do.
 OTHER_VERSIONS = {
@@ -52,6 +54,57 @@ def used(tmp_path):
     site.memory.apply(source, [{"text": "The kettle is copper"}])
     site.phone, site.passkey, site.first = phone, passkey, browser
     return site
+
+
+def readme_commands(heading):
+    """The shell blocks under a README heading, exactly as the owner would copy them."""
+    text = (Path(__file__).parent.parent / "README.md").read_text()
+    section = re.split(r"\n#+ ", text.split(f"\n{heading}\n", 1)[1])[0]
+    return re.findall(r"```sh\n(.*?)```", section, flags=re.DOTALL)
+
+
+def run_like_the_owner(commands, database, tmp_path):
+    result = subprocess.run(["bash", "-euc", commands], capture_output=True, text=True, cwd=Path(__file__).parent.parent,
+                            env={**os.environ, "ARCHIVUM_DB": str(database), "HOME": str(tmp_path), "UV_NO_SYNC": "1"})
+    assert result.returncode == 0, result.stderr
+    return result
+
+
+def test_the_readme_recovery_steps_get_back_in_when_everything_is_lost(used, tmp_path):
+    other = used.memory.issue_client("second owner token", "owner")["token"]
+    agent = used.memory.issue_client("laptop", "agent")["token"]
+    (block,) = readme_commands("#### If the owner token and all passkeys are lost")
+    result = run_like_the_owner(block, used.path, tmp_path)
+    token = json.loads(result.stdout)["token"]
+    for old in (used.token, other):
+        assert used.browser().post("/v1/session", json={"token": old}).status_code == 401
+    assert used.phone.get("/v1/sources").status_code == 401
+    assert sign_in(used.browser(), used.passkey).status_code == 401
+    assert used.memory.authenticate(agent)
+    fresh = used.browser()
+    assert fresh.post("/v1/session", json={"token": token}).status_code == 200
+    assert add_passkey(fresh, used.passkey).status_code == 201
+
+
+def test_the_readme_sign_out_commands_work_as_written(used, tmp_path):
+    (block,) = readme_commands("#### Signing out from the server")
+    assert "Signed out 2 browsers." in run_like_the_owner(block, used.path, tmp_path).stdout
+    assert counts(used.path) == [0, 0, 0]
+
+
+def test_replacing_the_owner_leaves_other_people_alone_and_needs_a_database(used, tmp_path, monkeypatch, capsys):
+    used.memory.upsert_user("bob", "Bob")
+    bob = used.memory.issue_client("bob", "owner", scope_id="private:bob", user_id="bob")["token"]
+    monkeypatch.setenv("ARCHIVUM_DB", str(used.path))
+    with pytest.raises(ValueError, match="active owner"):
+        bootstrap.main([])
+    bootstrap.main(["--replace-owner"])
+    assert used.memory.authenticate(json.loads(capsys.readouterr().out)["token"])["role"] == "owner"
+    assert used.memory.authenticate(bob) and not used.memory.authenticate(used.token)
+    monkeypatch.setenv("ARCHIVUM_DB", str(tmp_path / "typo.sqlite"))
+    with pytest.raises(SystemExit, match="does not exist"):
+        bootstrap.main(["--replace-owner"])
+    assert not (tmp_path / "typo.sqlite").exists()
 
 
 @pytest.mark.parametrize("version", OTHER_VERSIONS)

@@ -237,7 +237,7 @@
   // memory comes from transcripts and must not be able to inject anything into this page.
   // Signed in by an HttpOnly cookie this script cannot read. `token` is used only where cookies are not
   // offered (no public address), and then lives in this variable alone.
-  let token = "", signedIn = false, login = { available: false, passkeys: false }, linkCode = "", offerPasskey = false;
+  let token = "", signedIn = false, login = { available: false, passkeys: false }, linkCode = "", heldLink = false, offerPasskey = false;
   const state = { entities: [], sources: null, history: null, clients: null, mode: "" };
   const KINDS = { owner: "Owner", project: "Projects", machine: "Machines", service: "Services", tool: "Tools", person: "People", org: "Organizations" };
   const GLYPHS = { owner: "◉", project: "◆", machine: "▣", service: "◈", tool: "⚒", person: "●", org: "▲" };
@@ -364,7 +364,7 @@
     $("#menu").setAttribute("aria-expanded", String(open));
     if (open) $("#nav a").focus();
   }
-  function page(...children) { const node = h("div", { class: "page" }, ...children); $("#main").replaceChildren(node); $("#main").scrollTop = 0; return node; }
+  function page(...children) { if (!signedIn) return; const node = h("div", { class: "page" }, ...children); $("#main").replaceChildren(node); $("#main").scrollTop = 0; return node; }
   function head(title, sub, actions) {
     return h("div", { class: "page-head" }, h("div", {}, h("h1", {}, title), sub ? h("div", { class: "sub" }, sub) : null),
       actions ? h("div", { class: "actions" }, actions) : null);
@@ -547,7 +547,7 @@
       h("div", { class: "when" }, day(client.created_at)),
       h("div", {}, h("strong", { style: { fontWeight: 500 } }, client.label), " ", h("span", { class: "badge", style: { "--c": client.role === "owner" ? "var(--accent)" : "var(--muted)" } }, client.role),
         client.revoked_at ? h("span", { class: "faint", style: { fontSize: "12px", marginLeft: "8px" } }, `revoked ${day(client.revoked_at)}`) : null),
-      h("div", { class: "side" }, client.revoked_at || client.role === "owner" ? null : h("button", { class: "btn danger", onclick: async () => {
+      h("div", { class: "side" }, client.revoked_at ? null : client.role === "owner" ? h("button", { class: "btn", onclick: () => replaceDialog(client, active.filter(other => other.role === "owner").length > 1) }, "Replace") : h("button", { class: "btn danger", onclick: async () => {
         if (!confirm(`Revoke ${client.label}? It loses access immediately.`)) return;
         try { await api(`/v1/clients/${encodeURIComponent(client.id)}/revoke`, { method: "POST" }); toast("Access revoked."); agentsView(); } catch (error) { toast(error.message); }
       } }, "Revoke")));
@@ -597,11 +597,11 @@
         devices.length > 1 ? h("button", { class: "btn danger", onclick: remove("/v1/devices", "Sign out every other browser?", "Signed out everywhere else.") }, "Sign out everywhere else") : null,
         h("button", { class: "btn danger", onclick: async () => {
           if (!confirm("Sign out every browser, including this one?")) return;
-          try { await api("/v1/devices?everywhere=true", { method: "DELETE" }); showLogin("Signed out everywhere."); } catch (error) { if (signedIn) toast(error.message); }
+          try { await api("/v1/devices?everywhere=true", { method: "DELETE" }); showLogin("Signed out everywhere."); tellTabs(); } catch (error) { if (signedIn) toast(error.message); }
         } }, "Sign out everywhere")),
       h("h2", {}, "Passkeys"),
       factListLike(keys.map(key => line(key.last_used_at ? ago(key.last_used_at) : "not used yet", `Added from ${key.label}`, `Added ${ago(key.created_at)}`,
-        h("button", { class: "btn danger", onclick: remove(`/v1/passkeys/${encodeURIComponent(key.id)}`, "Remove this passkey? Every browser signed in with it is signed out.", "Passkey removed.") }, "Remove"))),
+        h("button", { class: "btn danger", onclick: remove(`/v1/passkeys/${encodeURIComponent(key.id)}`, "Remove this passkey? Every browser signed in with it is signed out, and so is every browser let in from one of those with a one-time link.", "Passkey removed.") }, "Remove"))),
         "No passkeys yet. Until you add one, signing in needs the owner token."),
       passkeys.supported ? h("div", { style: { marginTop: "12px" } }, h("button", { class: "btn", onclick: addPasskey }, `Add ${PASSKEY}`)) : null);
   }
@@ -763,6 +763,39 @@
     label.focus();
   }
 
+  // Replacing an owner token: the old one keeps working until the new one is saved.
+  function replaceDialog(client, others) {
+    const everything = h("input", { type: "checkbox", checked: true });
+    const revoke = async event => {
+      const button = event.currentTarget; button.disabled = true;
+      try {
+        await api(`/v1/clients/${encodeURIComponent(client.id)}/revoke${everything.checked ? "" : "?keep_logins=true"}`, { method: "POST" });
+        const done = "The old token is revoked. Check the agents list for any you do not know.";
+        if (!token) { login = { ...login, ...await (await fetch("/v1/session")).json(), available: true }; tellTabs(); }
+        if (!token && login.signed_in) { toast(done); route(); } else showLogin(done);
+      } catch (error) { if (signedIn) toast(error.message); button.disabled = false; }
+    };
+    const panel = drawer("Replace this owner token",
+      h("p", { style: { margin: 0 } }, `You get a new owner token first. “${client.label}” keeps working until you have saved the new one.`),
+      token ? null : h("label", { style: { display: "flex", gap: "10px", alignItems: "center", minHeight: "44px" } }, everything, "Also remove all passkeys and sign out everywhere"),
+      token ? null : h("p", { class: "muted", style: { margin: 0 } }, "Keep this on if someone else may have had the token: they could have added a passkey of their own. You sign in with the new token afterwards and add Face ID again."),
+      h("div", { style: { display: "grid", gap: "8px" } },
+        h("button", { class: "btn primary", style: { justifyContent: "center" }, onclick: async event => {
+          const button = event.currentTarget; button.disabled = true;
+          try {
+            const fresh = await api("/v1/clients", { method: "POST", body: JSON.stringify({ label: client.label, role: "owner" }) });
+            panel.querySelector(".body").replaceChildren(
+              h("div", { class: "notice" }, "Save this new owner token in your password manager now. It is shown once."),
+              h("div", { class: "token-box" }, fresh.token),
+              h("button", { class: "btn", style: { justifyContent: "center" }, onclick: async () => { await navigator.clipboard.writeText(fresh.token); toast("Copied."); } }, "Copy"),
+              h("button", { class: "btn danger", style: { justifyContent: "center" }, onclick: revoke }, "I saved it, revoke the old one"));
+          } catch (error) { toast(error.message); button.disabled = false; }
+        } }, "Make a new token"),
+        others ? h("button", { class: "btn danger", style: { justifyContent: "center" }, onclick: event => {
+          if (confirm("Revoke this token without a new one? Make sure you have another owner token.")) revoke(event);
+        } }, "Only revoke it") : null));
+  }
+
   // Command palette
   function openPalette() {
     const input = h("input", { placeholder: "Jump to an entity or search your memory…", "aria-label": "Search" });
@@ -817,7 +850,7 @@
       else await overview();
     } catch (error) { if (signedIn) failed(error); }
   }
-  window.addEventListener("hashchange", () => { if (takeLink()) showLogin(); else route(); });
+  window.addEventListener("hashchange", () => { if (takeLink()) openLink(); else route(); });
 
   // Signing in
   function takeLink() {
@@ -829,17 +862,39 @@
     linkCode = code;
     return true;
   }
+  // The server keeps the link in a cookie this page cannot read, so a reload does not lose it.
+  async function openLink() {
+    let problem = "";
+    try { if (login.available) { await passkeys.post("/v1/session/link", { link: linkCode }); heldLink = true; } }
+    catch (error) { heldLink = false; problem = error.message; }
+    linkCode = "";
+    showLogin(problem);
+  }
+  // Being signed out in one tab, or from another device, also clears what the other tabs show.
+  const tabs = new BroadcastChannel("archivum");
+  const tellTabs = () => tabs.postMessage("check");
+  async function stillSignedIn() {
+    if (!signedIn || token) return;
+    let found;
+    try { found = await (await fetch("/v1/session")).json(); } catch { return; }
+    if (!signedIn || found.signed_in !== false) return;
+    login = { ...login, passkeys: found.passkeys };
+    showLogin("You were signed out. Sign in again to continue.");
+  }
+  tabs.addEventListener("message", stillSignedIn);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) stillSignedIn(); });
+  window.addEventListener("pageshow", event => { if (event.persisted) stillSignedIn(); });
   function showLogin(message = "") {
     token = ""; signedIn = false; Object.assign(state, { entities: [], sources: null, history: null, clients: null });
     $("#main").replaceChildren(); $("#nav").replaceChildren(); closeOverlay(); toggleMenu(false);
     if ($("#confirm").open) $("#confirm").close();
     $("#app").classList.add("hidden"); $("#login").classList.remove("hidden");
     const withPasskey = login.available && login.passkeys && passkeys.supported;
-    $("#link-sign-in").classList.toggle("hidden", !linkCode);
+    $("#link-sign-in").classList.toggle("hidden", !heldLink);
     $("#passkey-sign-in").classList.toggle("hidden", !withPasskey);
-    $("#passkey-sign-in").classList.toggle("primary", !linkCode);
+    $("#passkey-sign-in").classList.toggle("primary", !heldLink);
     $("#passkey-sign-in").textContent = `Sign in with ${APPLE ? PASSKEY : "your passkey"}`;
-    $("#token-login").open = !withPasskey && !linkCode;
+    $("#token-login").open = !withPasskey && !heldLink;
     $("#token-note").textContent = login.available ? "Needed once. After this you can add Face ID, Touch ID or another passkey."
       : "The token stays in this tab's memory and is gone when you close or reload it.";
     $("#login-error").textContent = message;
@@ -853,15 +908,15 @@
   }
   async function signIn(button, proof) {
     $("#login-error").textContent = ""; button.disabled = true;
-    try { await passkeys.post("/v1/session", await proof()); linkCode = ""; await enter(); }
+    try { await passkeys.post("/v1/session", await proof()); heldLink = false; await enter(); }
     catch (error) { signedIn = false; $("#login-error").textContent = error.message; }
     button.disabled = false;
   }
   $("#passkey-sign-in").addEventListener("click", event => signIn(event.currentTarget, async () => ({ passkey: await passkeys.use({ purpose: "signin" }) })));
-  $("#link-sign-in").addEventListener("click", event => { offerPasskey = true; signIn(event.currentTarget, async () => ({ link: linkCode })); });
+  $("#link-sign-in").addEventListener("click", event => { offerPasskey = true; signIn(event.currentTarget, async () => ({ held_link: true })); });
   $("#lock").addEventListener("click", async () => {
     if (!token) try { await api("/v1/session", { method: "DELETE" }); } catch (error) { if (signedIn) return toast(error.message); }
-    showLogin();
+    showLogin(); tellTabs();
   });
   $("#menu").addEventListener("click", () => toggleMenu(true));
   $("#menu-scrim").addEventListener("click", () => toggleMenu(false));
@@ -902,7 +957,8 @@
       const found = await (await fetch("/v1/session")).json();
       login = { ...found, available: found.available && found.origin === location.origin };
       if (login.available && found.signed_in) { linkCode = ""; return await enter(); }
-      showLogin();
+      heldLink = login.available && found.link;
+      if (linkCode) await openLink(); else showLogin();
     } catch { showLogin("Archivum did not answer. Reload to try again."); }
   })();
   </script>

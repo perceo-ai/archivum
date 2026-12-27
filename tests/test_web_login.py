@@ -317,19 +317,105 @@ def test_links_expire_are_replaced_and_die_with_their_session(site, clock):
     assert site.browser().post("/v1/session", json={"link": ended}).status_code == 401
 
 
+def test_a_linked_browser_ends_with_the_token_or_passkey_behind_it(site):
+    by_token, passkey = site.with_passkey()
+    by_passkey = site.browser()
+    sign_in(by_passkey, passkey)
+    linked = {}
+    for name, maker in (("token", by_token), ("passkey", by_passkey)):
+        linked[name] = site.browser()
+        linked[name].post("/v1/session", json={"link": code_of(new_link(maker))})
+    # A link made by a linked browser leads back to the same token.
+    linked["token"].post("/v1/session/verify", json={"token": site.token})
+    second_hand = site.browser()
+    second_hand.post("/v1/session", json={"link": code_of(new_link(linked["token"]))})
+    unused = {"token": code_of(new_link(by_token)), "passkey": code_of(new_link(by_passkey))}
+
+    key = by_token.get("/v1/devices").json()["passkeys"][0]["id"]
+    assert by_token.delete(f"/v1/passkeys/{key}").status_code == 204
+    assert linked["passkey"].get("/v1/sources").status_code == 401
+    assert site.browser().post("/v1/session", json={"link": unused["passkey"]}).status_code == 401
+    assert linked["token"].get("/v1/sources").status_code == 200
+
+    site.memory.revoke_client(site.token_id)
+    for browser in (linked["token"], second_hand):
+        assert browser.get("/v1/sources").status_code == 401
+    assert site.browser().post("/v1/session", json={"link": unused["token"]}).status_code == 401
+
+
+def test_a_link_from_an_expired_session_is_refused(site, clock, monkeypatch):
+    monkeypatch.setattr(web_login, "LINK_SECONDS", web_login.IDLE_SECONDS * 2)
+    code = code_of(new_link(site.signed_in()))
+    clock.now += web_login.IDLE_SECONDS + 1
+    assert site.browser().post("/v1/session", json={"link": code}).status_code == 401
+
+
+def test_revoking_an_owner_token_removes_passkeys_and_signs_out_unless_asked_not_to(site):
+    browser, passkey = site.with_passkey()
+    sign_in(browser, passkey)
+    spare = site.memory.issue_client("spare", "owner")
+    agent = site.memory.issue_client("agent", "agent")
+    assert browser.post(f"/v1/clients/{agent['id']}/revoke").status_code == 204
+    assert browser.post(f"/v1/clients/{site.token_id}/revoke", params={"keep_logins": True}).status_code == 204
+    assert browser.get("/v1/sources").status_code == 200
+    assert browser.post(f"/v1/clients/{spare['id']}/revoke").status_code == 204
+    assert browser.get("/v1/sources").status_code == 401
+    assert sign_in(site.browser(), passkey).status_code == 401
+
+
+def test_revoking_a_company_owner_token_leaves_the_private_console_alone(site):
+    browser = site.signed_in()
+    company = [site.memory.issue_client(name, "owner", scope_id="company") for name in ("one", "two")]
+    headers = {"Authorization": f"Bearer {company[0]['token']}"}
+    assert site.browser().post(f"/v1/clients/{company[1]['id']}/revoke", headers=headers).status_code == 204
+    assert browser.get("/v1/sources").status_code == 200
+
+
+def test_an_opened_link_survives_a_reload_without_being_used_up(site, clock):
+    link = code_of(new_link(site.signed_in()))
+    phone = site.browser()
+    assert phone.get("/v1/session").json()["link"] is False
+    held = phone.post("/v1/session/link", json={"link": link})
+    assert held.status_code == 204
+    cookie = held.headers["set-cookie"].lower()
+    assert "httponly" in cookie and "samesite=strict" in cookie
+    assert phone.get("/v1/session").json()["link"] is True
+    assert phone.get("/v1/sources").status_code == 401  # opening it signs nobody in
+    assert phone.post("/v1/session", json={"held_link": True}).status_code == 200
+    assert phone.get("/v1/sources").status_code == 200
+    assert phone.get("/v1/session").json()["link"] is False
+    assert site.browser().post("/v1/session/link", json={"link": link}).status_code == 401
+    assert site.browser().post("/v1/session", json={"held_link": True}).status_code == 401
+
+
 # Limits
 
-def test_wrong_tokens_and_links_are_limited_but_passkeys_still_work(site, clock):
-    _, passkey = site.with_passkey()
+def test_only_wrong_secrets_are_limited_so_a_stranger_cannot_block_the_owner(site, clock):
+    owner, passkey = site.with_passkey()
+    link = code_of(new_link(owner))
     browser = site.browser()
     for attempt in range(web_login.ATTEMPTS):
         assert browser.post("/v1/session", json={"token": "wrong"} if attempt % 2 else {"link": "wrong"}).status_code == 401
-    blocked = browser.post("/v1/session", json={"token": site.token})
+    blocked = browser.post("/v1/session", json={"token": "wrong"})
     assert blocked.status_code == 429 and int(blocked.headers["retry-after"]) > 0
-    # Guessing must not let a stranger lock the owner out.
-    assert sign_in(browser, passkey).status_code == 200
-    clock.now += web_login.ATTEMPT_SECONDS + 1
+    assert owner.post("/v1/session/verify", json={"token": "wrong"}).status_code == 429
+    # From the same address, everything that is right still works.
+    assert owner.post("/v1/session/verify", json={"token": site.token}).status_code == 200
     assert browser.post("/v1/session", json={"token": site.token}).status_code == 200
+    assert site.browser().post("/v1/session", json={"link": link}).status_code == 200
+    assert sign_in(site.browser(), passkey).status_code == 200
+    clock.now += web_login.ATTEMPT_SECONDS + 1
+    assert browser.post("/v1/session", json={"token": "wrong"}).status_code == 401
+
+
+def test_refused_requests_do_not_repeat_the_secret(site):
+    browser = site.signed_in()
+    for path, body in (("/v1/session", {"token": "S3CRET" * 200}), ("/v1/session", {"token": ["S3CRET"]}), ("/v1/session", {"link": {"a": "S3CRET"}}),
+                       ("/v1/session/verify", {"token": "S3CRET" * 200}), ("/v1/session/link", {"link": "S3CRET" * 200}), ("/v1/passkeys", {"passkey": "S3CRET"})):
+        refused = browser.post(path, json=body)
+        assert refused.status_code == 422 and "S3CRET" not in refused.text and refused.json()["detail"][0]["msg"], path
+    broken = browser.post("/v1/session", content='{"token": "S3CRET', headers={"Content-Type": "application/json"})
+    assert broken.status_code == 422 and "S3CRET" not in broken.text
 
 
 def test_limits_are_per_address_and_large_bodies_are_refused(site):
@@ -380,7 +466,81 @@ def test_consent_refuses_other_origins_and_limits_guesses(site):
                         headers={"Origin": "https://evil.example"}).status_code == 403
     for _ in range(web_login.ATTEMPTS):
         assert consent(browser, request_id, owner_token="wrong").status_code == 401
-    assert consent(browser, request_id, owner_token=site.token).status_code == 429
+    assert consent(browser, request_id, owner_token="wrong").status_code == 429
+    assert consent(browser, request_id, owner_token=site.token).status_code == 302  # the right one is never blocked
+
+
+def register_as(browser, name, redirect):
+    registered = browser.post("/register", json={"client_name": name, "redirect_uris": [redirect], "grant_types": ["authorization_code", "refresh_token"],
+                                                 "token_endpoint_auth_method": "none"})
+    assert registered.status_code == 201, registered.text
+    asked = browser.get("/authorize", params={"response_type": "code", "client_id": registered.json()["client_id"], "redirect_uri": redirect,
+                                              "code_challenge": "x" * 43, "code_challenge_method": "S256", "resource": f"{ORIGIN}/mcp"})
+    return parse_qs(urlparse(asked.headers["location"]).query)["request"][0]
+
+
+def shown(browser, name, redirect):
+    """The name, the address and the whole text of the approval page."""
+    import html
+    import re
+    page = browser.get("/oauth/consent", params={"request": register_as(browser, name, redirect)}).text
+    host = re.search(r'<span class="host">(.*?)</span>', page)[1]
+    return html.unescape(re.search(r"<h1>Connect <bdi>(.*?)</bdi>", page)[1]), html.unescape(host), page
+
+
+@pytest.mark.parametrize("redirect,host", [
+    ("https://claude.ai:443@evil.example/cb", "evil.example"),
+    ("https://claude.ai%2Fcallback:pass@evil.example:8443/claude.ai", "evil.example:8443"),
+    ("https://claude.ai\\@evil.example/cb", "claude.ai"),
+    ("http://localhost:3118/callback", "localhost:3118"),
+    ("https://agent.example/callback?next=claude.ai", "agent.example"),
+])
+def test_approval_shows_only_where_the_answer_really_goes(site, redirect, host):
+    browser = site.browser()
+    _, address, _ = shown(browser, "Claude", redirect)
+    assert address == host
+    # What is shown is where the browser is really sent.
+    request_id = register_as(browser, "Claude", redirect)
+    target = consent(browser, request_id, owner_token=site.token).headers["location"]
+    assert urlparse(target).netloc.rpartition("@")[2].removesuffix(":443") == host
+
+
+def test_approval_names_an_app_link_by_its_scheme(site):
+    _, address, page = shown(site.browser(), "Editor", "cursor://claude.ai/callback")
+    assert address == "an app on this device (cursor:)"
+
+
+def test_approval_shortens_and_cleans_names(site):
+    browser = site.browser()
+    name, _, page = shown(browser, "Claude" + " padding" * 500, "https://evil.example/cb")
+    assert len(name) <= 80 and name.endswith("…")
+    assert "padding " * 40 not in page
+    name, _, _ = shown(browser, "Cla\u200bude\u202e\n\n\t desktop", "https://evil.example/cb")
+    assert name == "Claude desktop"
+    name, _, _ = shown(browser, "\u200b\u202e", "https://evil.example/cb")
+    assert name == "An agent without a name"
+
+
+@pytest.mark.parametrize("name,redirect,warned", [
+    ("Claude", "https://claude.example/cb", False),
+    ("Café Niño 2.0 – beta", "https://claude.example/cb", False),
+    ("Cl\u0430ude", "https://claude.example/cb", True),  # Cyrillic a
+    ("Cl\u0251ude", "https://claude.example/cb", True),  # Latin alpha
+    ("Claude", "https://cl\u0430ude.example/cb", True),
+    ("Claude", "https://xn--clude-7ve.example/cb", True),
+])
+def test_approval_warns_about_look_alike_characters(site, name, redirect, warned):
+    _, address, page = shown(site.browser(), name, redirect)
+    assert ("can imitate" in page) is warned
+    assert address.isascii()
+
+
+def test_an_approved_agent_is_listed_under_the_cleaned_name(site):
+    browser = site.browser()
+    request_id = register_as(browser, "Cla\u200bude" + "x" * 300, "https://evil.example/cb")
+    assert consent(browser, request_id, owner_token=site.token).status_code == 302
+    label = next(client["label"] for client in site.memory.clients() if client["role"] == "agent")
+    assert label.startswith("oauth: Claudexxx") and len(label) <= 100
 
 
 # Pages and headers
@@ -403,7 +563,7 @@ def test_without_a_public_url_the_token_works_as_before(tmp_path):
     memory = Memory(tmp_path / "brain.sqlite")
     token = memory.issue_client("owner", "owner")["token"]
     with TestClient(create_app(memory, lambda text, candidates: [], worker=False)) as client:
-        assert client.get("/v1/session").json() == {"available": False, "origin": None, "signed_in": False, "passkeys": False}
+        assert client.get("/v1/session").json() == {"available": False, "origin": None, "signed_in": False, "passkeys": False, "link": False}
         assert client.post("/v1/session", json={"token": token}).status_code == 404
         assert client.get("/v1/sources", headers={"Authorization": f"Bearer {token}"}).status_code == 200
 

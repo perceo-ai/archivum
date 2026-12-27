@@ -10,13 +10,14 @@ from typing import Annotated
 
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field
 
 from .entities import Summarizer
 from .extraction import Extractor, parse_extra_body
 from .memory import DEFAULT_SCOPE, Memory, SourceConflict, canonical_repo
-from .oauth import consent_page, create_remote_mcp
+from .oauth import agent_name, consent_page, create_remote_mcp
 from .search import Embedder
 from .web_login import PrivateResponses, WebLogin, consent_purpose, login_router, page_policy, require_verified
 
@@ -299,6 +300,11 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
     app.add_middleware(PrivateResponses)
     app.include_router(login_router(login))
 
+    @app.exception_handler(RequestValidationError)
+    async def invalid(request: Request, error: RequestValidationError):
+        # The standard answer repeats what was sent, which may be a token.
+        return JSONResponse({"detail": [{key: problem[key] for key in ("type", "loc", "msg")} for problem in error.errors()]}, status_code=422)
+
     def html_page(text, status_code=200, referrer="no-referrer"):
         nonce = secrets.token_urlsafe(16)
         return HTMLResponse(text.replace("<script>", f'<script nonce="{nonce}">'), status_code=status_code, headers={
@@ -365,11 +371,14 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
         return memory.clients(scope_id=principal["scope_id"])
 
     @app.post("/v1/clients/{client_id}/revoke", status_code=204, dependencies=[Depends(owner)])
-    def revoke_client(client_id: str, principal=Depends(owner)):
+    def revoke_client(client_id: str, keep_logins: bool = False, principal=Depends(owner)):
+        """Revoking a private owner token also removes all passkeys and signs every browser out, unless
+        `keep_logins`: whoever held the token may have added a passkey of their own."""
         target = memory.client(client_id)
-        if target and target["role"] == "owner":  # the recovery route: a stolen session must not close it
+        owners = bool(target and target["role"] == "owner")
+        if owners:  # the recovery route: a stolen session must not close it
             require_verified(principal)
-        if not memory.revoke_client(client_id, scope_id=principal["scope_id"]):
+        if not memory.revoke_client(client_id, scope_id=principal["scope_id"], clear_logins=owners and target["scope_id"] == DEFAULT_SCOPE and not keep_logins):
             raise HTTPException(status_code=404, detail="Active client not found")
         return Response(status_code=204)
 
@@ -587,7 +596,6 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
                     else:
                         return show_consent(client, pending[1], request_id, "That passkey did not match. Try again.", 401)
                 else:
-                    login.limiter.check(http_request)
                     principal = memory.authenticate(str(form.get("owner_token", "")))
                     if not principal or principal["role"] != "owner":
                         login.limiter.failed(http_request)
@@ -595,7 +603,7 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
             target = provider.decide(
                 request_id,
                 decision == "approve",
-                client.client_name or client.client_id,
+                agent_name(client),
                 scope_id=principal["scope_id"] if principal else DEFAULT_SCOPE,
                 user_id=principal.get("user_id") if principal else None,
             )

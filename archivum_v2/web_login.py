@@ -75,20 +75,20 @@ class Limiter:
         # One IPv6 customer usually holds a whole /64.
         return str(ipaddress.ip_network((address, 64), strict=False)) if address.version == 6 else host
 
-    def check(self, request):
-        now = time.time()
-        with self.lock:
-            recent = [when for when in self.failures.get(self.key(request), []) if when > now - ATTEMPT_SECONDS]
-        if len(recent) >= ATTEMPTS:
-            wait = int(recent[0] + ATTEMPT_SECONDS - now) + 1
-            raise HTTPException(status_code=429, detail="Too many attempts. Use your passkey, or wait a few minutes.", headers={"Retry-After": str(wait)})
-
     def failed(self, request):
+        """Count a wrong secret, and refuse once there were too many. Call it only after checking the secret:
+        a right one must always get in, or strangers sharing an address with the owner could lock them out.
+        (Slowing guesses down adds nothing to 256-bit secrets; this keeps noise and load in check.)"""
         now, key = time.time(), self.key(request)
         with self.lock:
             if len(self.failures) > 10000:
                 self.failures = {name: times for name, times in self.failures.items() if times[-1] > now - ATTEMPT_SECONDS}
-            self.failures[key] = [*self.failures.get(key, []), now][-ATTEMPTS:]
+            recent = [when for when in self.failures.get(key, []) if when > now - ATTEMPT_SECONDS]
+            if len(recent) < ATTEMPTS:
+                self.failures[key] = [*recent, now]
+                return
+        raise HTTPException(status_code=429, detail="Too many wrong attempts. Wait a few minutes.",
+                            headers={"Retry-After": str(int(recent[0] + ATTEMPT_SECONDS - now) + 1)})
 
 
 class WebLogin:
@@ -99,6 +99,7 @@ class WebLogin:
         self.rp_id = parsed.hostname
         self.secure = parsed.scheme == "https"
         self.cookie = "__Host-archivum" if self.secure else "archivum"
+        self.link_cookie = f"{self.cookie}-link"
         self.limiter = Limiter()
         self._key, self._used, self._lock = secrets.token_bytes(32), {}, threading.Lock()
         # Additive tables, created like the OAuth ones: no schema version, and older code ignores them.
@@ -220,8 +221,11 @@ class WebLogin:
     # Sessions
 
     def open(self, label, method, passkey_id=None, client_id=None, replacing=None):
+        """A new session that lives only as long as the passkey or owner token behind it. None if that has just gone."""
         token, now = secrets.token_urlsafe(32), time.time()
         with self.memory.connect() as database:
+            if passkey_id and not database.execute("SELECT 1 FROM web_passkeys WHERE id = ?", (passkey_id,)).fetchone():
+                return None
             database.execute("DELETE FROM web_sessions WHERE created_at < ? OR seen_at < ? OR token_hash = ?",
                              (now - SESSION_SECONDS, now - IDLE_SECONDS, digest(replacing or "")))
             database.execute("INSERT INTO web_sessions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -233,13 +237,19 @@ class WebLogin:
             return None
         now = time.time()
         with self.memory.connect() as database:
-            row = database.execute(
-                "SELECT * FROM web_sessions s WHERE token_hash = ? AND created_at >= ? AND seen_at >= ? "
-                "AND (client_id IS NULL OR EXISTS (SELECT 1 FROM clients c WHERE c.id = s.client_id AND c.revoked_at IS NULL))",
-                (digest(token), now - SESSION_SECONDS, now - IDLE_SECONDS)).fetchone()
+            row = self._live(database, "token_hash", digest(token))
             if row and row["seen_at"] < now - SEEN_EVERY_SECONDS:
                 database.execute("UPDATE web_sessions SET seen_at = ? WHERE id = ?", (now, row["id"]))
         return dict(row) if row else None
+
+    @staticmethod
+    def _live(database, column, value):
+        """The session, unless it is too old or idle or the owner token behind it was revoked."""
+        now = time.time()
+        return database.execute(
+            f"SELECT * FROM web_sessions s WHERE {column} = ? AND created_at >= ? AND seen_at >= ? "
+            "AND (client_id IS NULL OR EXISTS (SELECT 1 FROM clients c WHERE c.id = s.client_id AND c.revoked_at IS NULL))",
+            (value, now - SESSION_SECONDS, now - IDLE_SECONDS)).fetchone()
 
     def principal(self, request):
         """Who a request's cookie signs in, or None. Changes must come from our own page."""
@@ -285,15 +295,24 @@ class WebLogin:
             database.execute("INSERT INTO web_links VALUES (?, ?, ?)", (digest(code), time.time() + LINK_SECONDS, session_id))
         return f"{self.origin}/#link={code}"
 
-    def redeem(self, code):
+    def link_maker(self, code, use=False):
+        """The session that made a good link, or None. `use` spends the link, whatever the answer."""
         with self.memory.connect() as database:
-            return database.execute("DELETE FROM web_links WHERE code_hash = ? AND expires_at >= ? RETURNING 1", (digest(code), time.time())).fetchone() is not None
+            row = database.execute("SELECT session_id FROM web_links WHERE code_hash = ? AND expires_at >= ?", (digest(code or ""), time.time())).fetchone()
+            if row and use and not database.execute("DELETE FROM web_links WHERE code_hash = ?", (digest(code),)).rowcount:
+                return None  # someone else was quicker
+            return self._live(database, "id", row["session_id"]) if row else None
 
 
 class SignIn(BaseModel):
     passkey: dict | None = None
     token: str | None = Field(None, max_length=500)
     link: str | None = Field(None, max_length=500)
+    held_link: bool = False
+
+
+class HeldLink(BaseModel):
+    link: str = Field(max_length=500)
 
 
 class Check(BaseModel):
@@ -342,7 +361,8 @@ def login_router(login):
     @router.get("/v1/session")
     def current(request: Request):
         return {"available": bool(login), "origin": login.origin if login else None,
-                "signed_in": bool(login and login.principal(request)), "passkeys": bool(login and login.has_passkeys())}
+                "signed_in": bool(login and login.principal(request)), "passkeys": bool(login and login.has_passkeys()),
+                "link": bool(login and login.link_maker(request.cookies.get(login.link_cookie)))}
 
     @router.post("/v1/session/options", dependencies=[Depends(ours)])
     def ask(payload: Asked, request: Request):
@@ -359,21 +379,32 @@ def login_router(login):
             method, passkey_id, client_id = "passkey", login.check_passkey(payload.passkey, "signin"), None
             accepted = passkey_id
         else:
-            login.limiter.check(request)
             passkey_id = client_id = None
-            if payload.link is not None:
-                method, accepted = "link", login.redeem(payload.link)
+            if payload.link is not None or payload.held_link:
+                method, accepted = "link", login.link_maker(payload.link or request.cookies.get(login.link_cookie), use=True)
+                if accepted:  # so that revoking what is behind the maker ends this browser too
+                    passkey_id, client_id = accepted["passkey_id"], accepted["client_id"]
             else:
                 method, client_id = "token", login.check_token(payload.token or "")
                 accepted = client_id
             if not accepted:
                 login.limiter.failed(request)
-        if not accepted:
+        token = accepted and login.open(device_label(request.headers.get("user-agent")), method, passkey_id, client_id, replacing=request.cookies.get(login.cookie))
+        if not token:
             raise HTTPException(status_code=401, detail={"passkey": "That passkey is not known here.", "link": "That link has expired or was already used.",
                                                          "token": "That is not an active owner token."}[method])
-        token = login.open(device_label(request.headers.get("user-agent")), method, passkey_id, client_id, replacing=request.cookies.get(login.cookie))
         response.set_cookie(login.cookie, token, max_age=SESSION_SECONDS, path="/", secure=login.secure, httponly=True, samesite="strict")
+        if login.link_cookie in request.cookies:
+            response.delete_cookie(login.link_cookie, path="/", secure=login.secure, httponly=True, samesite="strict")
         return {"signed_in": True}
+
+    @router.post("/v1/session/link", status_code=204, dependencies=[Depends(ours)])
+    def hold_link(payload: HeldLink, request: Request, response: Response):
+        """Keep an opened link in a cookie the page cannot read, so a reload does not lose it. This signs nobody in."""
+        if not login.link_maker(payload.link):
+            login.limiter.failed(request)
+            raise HTTPException(status_code=401, detail="That link has expired or was already used.")
+        response.set_cookie(login.link_cookie, payload.link, max_age=LINK_SECONDS, path="/", secure=login.secure, httponly=True, samesite="strict")
 
     @router.post("/v1/session/verify")
     def verify(payload: Check, request: Request, principal=Depends(signed_in)):
@@ -381,7 +412,6 @@ def login_router(login):
         if payload.passkey is not None:
             accepted = login.check_passkey(payload.passkey, f"verify:{session_id}")
         else:
-            login.limiter.check(request)
             accepted = login.check_token(payload.token or "")
             if not accepted:
                 login.limiter.failed(request)
