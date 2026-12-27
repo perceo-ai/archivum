@@ -63,9 +63,11 @@ def copy_private_sources(upgraded, restored):
                 insert_columns.append(column)
 
         copied = 0
+        # Vault pages are left out: Git still holds them, and the old server would extract facts from them.
+        not_pages = "AND id NOT IN (SELECT source_id FROM pages WHERE source_id IS NOT NULL)" if columns(source, "pages") else ""
         rows = source.execute(
             "SELECT id, agent, external_id, text, digest, recorded_at "
-            "FROM sources WHERE scope_id = 'private:owner' ORDER BY recorded_at, id"
+            f"FROM sources WHERE scope_id = 'private:owner' {not_pages} ORDER BY recorded_at, id"
         )
         for row in rows:
             values = dict(zip(SOURCE_COLUMNS, row))

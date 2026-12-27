@@ -496,10 +496,10 @@ def test_migration_interrupted_at_every_statement_rolls_back_and_restarts(tmp_pa
 
 
 def open_with_steps(monkeypatch, path, change):
-    """Open the database with code whose list of versions was changed."""
+    """Open the database with version 5's code, after changing its list of versions."""
     real = memory_module.run_migrations
     with monkeypatch.context() as patch:
-        patch.setattr(memory_module, "run_migrations", lambda database, steps: real(database, *change(list(steps))))
+        patch.setattr(memory_module, "run_migrations", lambda database, steps: real(database, *change([step for step in steps if step[0] <= 5])))
         Memory(path)
 
 
@@ -527,7 +527,7 @@ def test_a_database_upgraded_in_order_records_version_five_and_is_accepted(tmp_p
     path = tmp_path / "brain.sqlite"
     old_database(path, monkeypatch, version=version)
     for _ in range(2):
-        Memory(path)
+        open_with_steps(monkeypatch, path, lambda steps: (steps,))
         assert recorded_steps(path) == ([1, 2, 3, 4, 5], 5)
     ran = []
     for _ in range(2):  # the next version accepts it, and runs once
