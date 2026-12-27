@@ -100,6 +100,7 @@ class Spool:
                     scope_id TEXT NOT NULL DEFAULT 'private:owner',
                     destination TEXT, session_id TEXT
                 );
+                CREATE TABLE IF NOT EXISTS delivery (scope_id TEXT PRIMARY KEY, failing_since REAL NOT NULL, warned_at REAL);
             """)
             queue_columns = [row[1] for row in database.execute("PRAGMA table_info(queue)")]
             if len(queue_columns) > 3:
@@ -393,6 +394,29 @@ class Spool:
                 row["chunks"] = json.loads(chunks)
         return rows
 
+    def waiting(self, scope_id=DEFAULT_SCOPE):
+        table = "company_queue" if scope_id == "company" else "queue"
+        with sqlite3.connect(self.path) as database:
+            return database.execute(
+                f"SELECT COUNT(*) FROM {table} q LEFT JOIN queue_metadata m ON m.external_id = q.external_id "
+                "WHERE COALESCE(m.scope_id, 'private:owner') = ?", (scope_id,)).fetchone()[0]
+
+    def should_warn(self, scope_id, failing, at_once, new_session):
+        """Remember since when uploads fail, and say whether to show it now rather than after every turn."""
+        now = wall_clock()
+        with sqlite3.connect(self.path) as database:
+            if not failing:
+                database.execute("DELETE FROM delivery WHERE scope_id = ?", (scope_id,))
+                return False
+            database.execute("INSERT OR IGNORE INTO delivery(scope_id, failing_since) VALUES (?, ?)", (scope_id, now))
+            since, warned = database.execute("SELECT failing_since, warned_at FROM delivery WHERE scope_id = ?", (scope_id,)).fetchone()
+            if not at_once and now - since < WARN_AFTER_SECONDS:
+                return False
+            if not new_session and warned is not None and now - warned < WARN_AGAIN_SECONDS:
+                return False
+            database.execute("UPDATE delivery SET warned_at = ? WHERE scope_id = ?", (now, scope_id))
+            return True
+
     def ack(self, external_id):
         with sqlite3.connect(self.path) as database:
             database.execute("DELETE FROM queue WHERE external_id = ?", (external_id,))
@@ -409,6 +433,40 @@ def send_pending(spool, base_url, token, scope_id=DEFAULT_SCOPE, credential_id=N
             response = client.post(f"{base_url}/v1/sources", headers={"Authorization": f"Bearer {token}"}, json=item)
             response.raise_for_status()
             spool.ack(item["external_id"])
+
+
+# An outage is ordinary on a laptop; one this long is shown. What cannot pass by itself is shown at once.
+WARN_AFTER_SECONDS = 3600
+WARN_AGAIN_SECONDS = 3600
+
+
+def wall_clock():
+    return time.time()
+
+
+def delivery_warning(spool, scope_id, base_url, error, new_session):
+    """What to show the person when captures only pile up on this machine, else an empty string.
+
+    `error` is why nothing could be sent, or None if sending worked."""
+    try:
+        waiting = spool.waiting(scope_id)
+        at_once, status = True, error.response.status_code if isinstance(error, httpx.HTTPStatusError) else 0
+        if isinstance(error, ValueError):
+            reason = "the server address or token is missing. Run the Archivum hook installer again with ARCHIVUM_URL and ARCHIVUM_TOKEN set"
+        elif status in (401, 403):
+            reason = f"the server refuses this machine's token (HTTP {status}). It may have been revoked"
+        elif 400 <= status < 500:
+            reason = f"the server refuses the first one, which holds up the rest (HTTP {status})"
+        elif error:
+            reason, at_once = f"the server answers with an error (HTTP {status})" if status else "the server cannot be reached", False
+        else:  # sending works; a few left over go with the next turns, unless they belong to another address
+            reason, at_once = "they were saved for another server address", False
+            waiting = 0 if spool.pending(base_url, limit=1, scope_id=scope_id) or scope_id == "company" else waiting
+        if not spool.should_warn(scope_id, waiting > 0, at_once, new_session):
+            return ""
+        return f"Archivum: {waiting} saved piece{'s' if waiting != 1 else ''} of conversation still on this machine, not on the server: {reason}."
+    except sqlite3.Error:  # a warning must never get in the way of capture or the brief
+        return ""
 
 
 # Claude Code was seen to write its last reply up to 0.13 s after the Stop hook starts.
@@ -536,6 +594,7 @@ def main():
     company_enabled = os.environ.get("ARCHIVUM_COMPANY_CAPTURE") == "1"
     search = os.environ.get("ARCHIVUM_SESSION_SEARCH") == "1"
     spool = Spool(Path(os.environ.get("ARCHIVUM_SPOOL", "~/.local/share/archivum-v2/spool.sqlite")).expanduser())
+    warning = ""
     policy = {
         "scope_id": scope_id,
         "project_id": os.environ.get("ARCHIVUM_PROJECT_ID") or None,
@@ -591,7 +650,9 @@ def main():
             print("{}")
             return
         if not base_url or not token:
-            raise ValueError("ARCHIVUM_URL and ARCHIVUM_TOKEN are required")
+            error = ValueError("ARCHIVUM_URL and ARCHIVUM_TOKEN are required")
+            warning = delivery_warning(spool, scope_id, base_url, error, operation == "start")
+            raise error
         if operation == "start":
             # Look the repository up while queued captures upload; wait at most a second for it.
             cwd = event.get("cwd") or ""
@@ -599,7 +660,12 @@ def main():
             lookup = threading.Thread(target=lambda: found.append(repo_name(cwd)), daemon=True)
             lookup.start()
             deadline = time.monotonic() + REPO_LOOKUP_SECONDS
-        send_pending(spool, base_url, token, scope_id=scope_id, credential_id=policy["credential_id"])
+        try:
+            send_pending(spool, base_url, token, scope_id=scope_id, credential_id=policy["credential_id"])
+        except httpx.HTTPError as error:
+            warning = delivery_warning(spool, scope_id, base_url, error, operation == "start")
+            raise
+        warning = delivery_warning(spool, scope_id, base_url, None, operation == "start")
         if operation == "start":
             params = {"q": Path(cwd).name}
             lookup.join(max(0.0, deadline - time.monotonic()))
@@ -607,13 +673,22 @@ def main():
                 params["repo"] = found[0]
             response = httpx.get(f"{base_url}/v1/brief", headers={"Authorization": f"Bearer {token}"}, params=params, timeout=2)
             response.raise_for_status()
-            print(response.json()["text"])
+            brief = response.json()["text"]
+            print(start_answer(warning, brief) if warning else brief)
         else:
-            print("{}")
+            print(json.dumps({"systemMessage": warning}) if warning else "{}")
     except (ValueError, OSError, httpx.HTTPError, KeyError) as error:
         print(f"Archivum unavailable: {type(error).__name__}; queued captures remain local.", file=sys.stderr)
         if operation == "stop":
-            print("{}")
+            print(json.dumps({"systemMessage": warning}) if warning else "{}")
+        elif warning:
+            print(start_answer(warning))
+
+
+def start_answer(warning, brief=""):
+    """The warning for the person, and for the agent together with the brief."""
+    context = f"{warning}\n\n{brief}" if brief else warning
+    return json.dumps({"systemMessage": warning, "hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": context}})
 
 
 if __name__ == "__main__":
