@@ -6,7 +6,8 @@ from datetime import datetime
 import httpx
 
 from .automatic import is_automatic
-from .replacing import CHECK_PROMPT, answer_format, answer_limit, check_message, moment, once, read_answers, session_times
+from .replacing import (CHECK_PROMPT, LOST_PROMPT, answer_format, answer_limit, check_message, lost_format, moment, once, read_answers,
+                        read_lost, session_times)
 from .search import words
 from .topics import normalize_topic
 
@@ -182,15 +183,32 @@ class Extractor:
 
     def confirm(self, pairs):
         """For pairs of `old` and `new` texts with their dates: why the new fact replaces the old, "" when the
-        model keeps both, None when it gave no readable answer. Only a reason lets a fact be replaced."""
+        model keeps both, None when it gave no readable answer. Only a reason lets a fact be replaced.
+
+        About what the first question approves, a second request asks what would be lost. The first yes counts only when
+        that answer names nothing; if the request fails, this fails too, so the first yes never counts by itself."""
+        reasons = self.approved(pairs)
+        again = [index for index, reason in enumerate(reasons) if reason]
+        if again:
+            for index, lost in zip(again, self.lost([pairs[index] for index in again])):
+                if lost != []:
+                    reasons[index] = "" if lost else None
+        return reasons
+
+    def approved(self, pairs):
+        return read_answers(self._check("first", CHECK_PROMPT, answer_format, pairs), len(pairs))
+
+    def lost(self, pairs):
+        return read_lost(self._check("second", LOST_PROMPT, lost_format, pairs), pairs)
+
+    def _check(self, which, prompt, exact_format, pairs):
         started, seen = time.monotonic(), {}
         try:
-            answers = self._ask(CHECK_PROMPT, check_message(pairs), timeout=60, pairs_hook=once, seen=seen,
-                                response_format=answer_format(len(pairs)), max_tokens=answer_limit(len(pairs)))
+            return self._ask(prompt, check_message(pairs), timeout=60, pairs_hook=once, seen=seen,
+                             response_format=exact_format(len(pairs)), max_tokens=answer_limit(len(pairs)))
         finally:  # sizes only, never what was asked or answered
-            log.info("replacement check: %.1f s, %s tokens, cut off: %s", time.monotonic() - started,
+            log.info("%s replacement check: %.1f s, %s tokens, cut off: %s", which, time.monotonic() - started,
                      seen.get("tokens", "unknown"), {True: "yes", False: "no"}.get(seen.get("cut_off"), "unknown"))
-        return read_answers(answers, len(pairs))
 
     def _ask(self, prompt, message, timeout, pairs_hook=None, seen=None, **options):
         """The JSON object the model answers. `seen` receives how long the answer was and whether the limit cut it off."""

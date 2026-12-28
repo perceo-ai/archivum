@@ -84,6 +84,21 @@ class Timed:
 
     def __init__(self, extract):
         self.extract, self.seconds, self.checks, self.characters = extract, [], [], 0
+        self.first_yes, self.named = set(), {}
+        if hasattr(extract, "lost"):
+            self.approve, self.find_lost = extract.approved, extract.lost
+            extract.approved, extract.lost = self.approved, self.lost
+
+    def approved(self, pairs):
+        """What the first question approves, to see how much the second one stops."""
+        reasons = self.approve(pairs)
+        self.first_yes |= {(pair["old"], pair["new"]) for pair, reason in zip(pairs, reasons) if reason}
+        return reasons
+
+    def lost(self, pairs):
+        found = self.find_lost(pairs)
+        self.named.update({(pair["old"], pair["new"]): lost for pair, lost in zip(pairs, found)})
+        return found
 
     def timed(self, log, call, *args):
         started = time.monotonic()
@@ -178,13 +193,16 @@ CHANGES_NEEDED = 0.75  # of the real changes: a model that never says yes is saf
 TRIES = 4  # for each pair, while requests fail or answers are missing
 
 
-def judge_pairs(live, size, pause=0, tuning=False):
+def judge_pairs(live, size, pause=0, tuning=False, second=False):
     """The model's answers on pairs of facts where it is known whether the new one replaces the old.
     True when it judged every fact that is still true, replaced none of them and found enough of the real changes.
     `size` is how many pairs one request asks about, `pause` the seconds between requests. `tuning` leaves out the
     pairs that are held back, which are only for the final runs. The server never asks about a fact that may describe
-    an earlier time, so neither does this."""
+    an earlier time, so neither does this. `second` asks only what would be lost, about the changes and the pairs
+    whose `left` gives the words of the old fact that still hold: the other pairs are the first question's task."""
     pairs = [pair for pair in json.loads(PAIRS.read_text()) if not (tuning and pair.get("held_back"))]
+    if second:
+        pairs = [pair for pair in pairs if pair["replaces"] or "left" in pair]
     refused = {number for number, pair in enumerate(pairs) if may_be_past(pair["new"], pair["new_date"])}
     reasons, failed = dict.fromkeys(refused, ""), 0
     for attempt in range(TRIES):
@@ -207,11 +225,16 @@ def judge_pairs(live, size, pause=0, tuning=False):
     print(f"{'PASS' if passed else 'FAIL'}: true facts wrongly replaced {len(lost)} of {kept} (none allowed), not judged {len(unjudged - changes)} (none allowed); "
           f"real changes found {len(found)} of {len(changes)} (at least {needed} needed), not judged {len(unjudged & changes)}; "
           f"{len(refused)} refused without asking, {len(refused & changes)} of them real changes")
+    named = {number: getattr(live, "named", {}).get((pair["old"], pair["new"])) for number, pair in enumerate(pairs)}
+    first_yes = {number for number, pair in enumerate(pairs) if (pair["old"], pair["new"]) in getattr(live, "first_yes", ())}
+    stopped = first_yes - approved
+    print(f"the first question approved {len(first_yes)}, the second stopped {len(stopped)} of them: "
+          f"{len(stopped - changes)} true facts saved, {len(stopped & changes)} real changes missed")
     # An approval whose reason says that something still holds is a mistake no code can see, so all are printed.
-    for name, numbers in (("wrongly replaced", lost), ("not judged", unjudged), ("missed", changes - approved - unjudged), ("approved", found)):
+    for name, numbers in (("wrongly replaced", lost), ("saved by the second question", stopped - changes), ("not judged", unjudged), ("missed", changes - approved - unjudged), ("approved", found)):
         for number in sorted(numbers):
-            print(f"  {name}: {pairs[number]['old']} -> {pairs[number]['new']} ({reasons.get(number)})")
-    print(f"{len(live.checks)} requests of up to {size} pairs, {failed} failed, seconds each: {' '.join(f'{seconds:.1f}' for seconds in live.checks)}", flush=True)
+            print(f"  {name}: {pairs[number]['old']} -> {pairs[number]['new']} ({reasons.get(number)}){f' lost: {named[number]}' if named[number] else ''}")
+    print(f"{len(live.checks)} checks of up to {size} pairs, {failed} failed, seconds each: {' '.join(f'{seconds:.1f}' for seconds in live.checks)}", flush=True)
     return passed
 
 
@@ -238,6 +261,7 @@ def main():
     parser.add_argument("--pairs", action="store_true", help="only ask the model which of the known pairs are replacements")
     parser.add_argument("--size", type=int, default=2, help="with --pairs: pairs in one request")
     parser.add_argument("--tuning", action="store_true", help="with --pairs: leave out the pairs that are held back")
+    parser.add_argument("--second", action="store_true", help="with --pairs: ask only what would be lost, about the pairs where that decides")
     parser.add_argument("--pause", type=float, default=0, help="with --pairs: seconds between requests")
     parser.add_argument("--goals", help="only these, such as 1,guard")
     parser.add_argument("--case", help="only cases whose name contains this")
@@ -254,8 +278,11 @@ def main():
     if args.pairs:
         logging.basicConfig(stream=sys.stdout, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
         logging.getLogger("archivum").setLevel(logging.INFO)  # one line for each request: seconds, tokens, cut off
-        passed = judge_pairs(Timed(Extractor(os.environ["ARCHIVUM_LLM_BASE_URL"], os.environ["ARCHIVUM_LLM_API_KEY"], os.environ["ARCHIVUM_LLM_MODEL"],
-                                           parse_extra_body(os.environ.get("ARCHIVUM_LLM_EXTRA_BODY")))), args.size, args.pause, args.tuning)
+        live = Timed(Extractor(os.environ["ARCHIVUM_LLM_BASE_URL"], os.environ["ARCHIVUM_LLM_API_KEY"], os.environ["ARCHIVUM_LLM_MODEL"],
+                               parse_extra_body(os.environ.get("ARCHIVUM_LLM_EXTRA_BODY"))))
+        if args.second:
+            live.extract.confirm = lambda pairs: [None if lost is None else "" if lost else "Nothing lost." for lost in live.lost(pairs)]
+        passed = judge_pairs(live, args.size, args.pause, args.tuning, args.second)
         sys.exit(0 if passed else 1)
     with tempfile.TemporaryDirectory() as folder:
         template = new_template(folder, args.filler)
