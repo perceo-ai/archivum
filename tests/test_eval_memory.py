@@ -47,7 +47,7 @@ def test_the_confirmation_answers_include_a_wrong_yes_and_an_unsure():
     answers = {(case["goal"], fact["confirm"]) for case in CASES for session in case["sessions"] for fact in session.get("reply", []) if "confirm" in fact}
     assert {("guard", "yes"), ("guard", "unsure"), (1, "yes"), (1, "unsure")} <= answers
     reply = [{"text": "sure", "confirm": "yes"}, {"text": "not sure", "confirm": "unsure"}]
-    assert eval_memory.Scripted(reply).confirm([("old", "sure"), ("old", "not sure")]) == ["Scripted yes.", None]
+    assert eval_memory.Scripted(reply).confirm([{"old": "old", "new": "sure"}, {"old": "old", "new": "not sure"}]) == ["Scripted yes.", None]
 
 
 def test_a_check_for_a_replaced_fact_needs_the_fact_to_have_existed(tmp_path):
@@ -59,3 +59,21 @@ def test_a_check_for_a_replaced_fact_needs_the_fact_to_have_existed(tmp_path):
     assert eval_memory.run_check(memory, {"replaced": "tea"})[0]
     assert eval_memory.run_check(memory, {"history": "tea"})[0]
     assert not eval_memory.run_check(memory, {"current": "tea"})[0]
+
+
+@pytest.mark.parametrize("answer, passed", [
+    (lambda pair: pair["replaces"], True),
+    (lambda pair: False, False),  # never replaces anything: safe, but useless
+    (lambda pair: True, False),
+    (lambda pair: pair["replaces"] or pair["old"].startswith("The owner drinks tea"), False),  # one true fact lost
+    (lambda pair: 1 / 0, False),
+])
+def test_the_pair_check_needs_no_lost_fact_and_most_real_changes(answer, passed):
+    known = {(pair["old"], pair["new"]): pair for pair in json.loads(eval_memory.PAIRS.read_text())}
+
+    class Live:
+        checks = []
+
+        def confirm(self, pairs):
+            return ["Because." if answer(known[pair["old"], pair["new"]]) else None for pair in pairs]
+    assert eval_memory.judge_pairs(Live(), 4) is passed

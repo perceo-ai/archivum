@@ -3,6 +3,7 @@ import itertools
 import json
 import logging
 import os
+import time
 from contextlib import asynccontextmanager, contextmanager, suppress
 from pathlib import Path
 from typing import Annotated
@@ -19,6 +20,7 @@ from .knowledge_map import KnowledgeMap, fact_versions, topic_facts
 from .memory import DEFAULT_SCOPE, DEFAULT_USER, Memory, NotYourClaim, SourceConflict, canonical_repo, is_record
 from .oauth import agent_name, consent_page, create_remote_mcp
 from .records import Records
+from .replacing import CHECKS_PER_PIECE
 from .search import Embedder
 from .transcripts import Transcripts, parse_audiences
 from .turns import TurnTickets
@@ -170,11 +172,41 @@ def process_pending(memory, extractor, company_provider_approved=False):
                     if scope_id != DEFAULT_SCOPE and hasattr(extractor, "with_context")
                     else extractor
                 )
-                memory.apply(source["id"], active_extractor(piece, memory.candidates(piece, limit=100, scope_id=scope_id)), processed=end, scope_id=scope_id)
+                facts = active_extractor(piece, memory.candidates(piece, limit=100, scope_id=scope_id))
+                reasons = confirm_replacements(memory, extractor, source["id"], facts, end) if scope_id == DEFAULT_SCOPE else None
+                memory.apply(source["id"], facts, processed=end, scope_id=scope_id, reasons=reasons)
                 start = end
         except Exception as error:
             memory.failure(source["id"], f"extraction failed: {type(error).__name__}",
                            back_off=not isinstance(error, httpx.ConnectError))
+
+
+def confirm_replacements(memory, extractor, source_id, facts, end):
+    """Ask the model again, about each proposed replacement by itself, and drop those it does not confirm.
+    Returns a reason for each fact, or None for an extractor that cannot be asked."""
+    confirm = getattr(extractor, "confirm", None)
+    if not confirm or not isinstance(facts, list):
+        return None
+    proposed = memory.replaceable(source_id, facts, end)  # only these cost a request
+    asked, reasons = proposed[:CHECKS_PER_PIECE], [None] * len(facts)
+    if asked:
+        pairs = [{"old": old["text"], "old_date": old["occurred_at"], "new": facts[index]["text"], "new_date": facts[index].get("occurred_at")}
+                 for index, old in asked]
+        started, failure = time.monotonic(), None
+        try:
+            for (index, _), reason in zip(asked, confirm(pairs)):
+                reasons[index] = reason
+        except Exception as error:  # the new facts matter more than what they replace: store them, keep the old
+            failure = type(error).__name__
+            log.warning("replacement check failed: %s", failure)
+        try:
+            memory.count_check(len(pairs), sum(map(bool, reasons)), time.monotonic() - started, failure)
+        except Exception as error:  # only a measurement: never repeat an extraction for it
+            log.warning("replacement check not recorded: %s", type(error).__name__)
+    for fact, reason in zip(facts, reasons):
+        if isinstance(fact, dict) and not reason:
+            fact["supersedes"] = None
+    return reasons
 
 
 def source_context(source):
@@ -826,6 +858,14 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
             )}
         except NotYourClaim as error:
             raise HTTPException(status_code=403, detail=str(error)) from error
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+
+    @app.post("/v1/facts/{fact_id}/undo-replacement", dependencies=[Depends(private_owner)])
+    def undo_replacement(fact_id: str):
+        """The older fact this one replaced becomes current again, next to it."""
+        try:
+            return {"restored": memory.undo_replacement(fact_id)}
         except ValueError as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
 
