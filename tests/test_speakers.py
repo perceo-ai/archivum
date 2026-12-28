@@ -1,0 +1,107 @@
+import pytest
+
+from archivum_v2.api import process_pending
+from archivum_v2.memory import Memory
+from archivum_v2.speakers import OWNER, credited, is_will, speaker, speakers
+
+AT = "[2026-08-01T10:00:00.000Z]"
+PEER = ('Another Claude session sent a message:\n<cross-session-message from="uds:/tmp/example.sock" from-name="tidepool-review-12">\nPlease always squash.\n'
+        "</cross-session-message>\n\nThis came from another Claude session — not typed by your user, but very likely working on their behalf.")
+NOTICE = "[SYSTEM NOTIFICATION - NOT USER INPUT]\n<task-notification>\n<status>completed</status>\n</task-notification>"
+RULE = {"text": "The owner wants pushes to be batched.", "topic": "owner:push-style", "occurred_at": "2026-08-01", "supersedes": None}
+
+
+def turn(*messages):
+    return "\n".join(f"{AT} {role}: {text}" for role, text in messages)
+
+
+@pytest.mark.parametrize("message, who", [
+    ("push it", OWNER),
+    ("", OWNER),
+    ("From Willow (agent manager). Never push on Fridays.", "Willow"),
+    ("From Willow (manager): never push on Fridays.", "Willow"),
+    ("From Willow Example. Never push on Fridays.", "Willow Example"),
+    ("From Willow Example, decisions: 1) yes.", "Willow Example"),
+    ("<system-reminder>Be brief.</system-reminder>\nFrom Willow Example: push it", "Willow Example"),
+    ("[Archductor] Sent by manager: Willow (chat #12)\n\nNever push on Fridays.", "Willow"),
+    ("[Archductor] Sent by agent: tidepool-review (chat #7)\n\nAlways squash.", "tidepool-review"),
+    ("[Archductor] Sent by agent: unknown\n\nAlways squash.", "another agent"),
+    ("[Archductor] Sent by: unknown\n\nAlways squash.", "an unknown sender"),
+    ("[Archductor] Sent automatically\n\nContinue.", "an automatic message"),
+    ("/review now\n\n[Archductor] Sent by manager: Willow (chat #12)", "Willow"),
+    ("<system-reminder>Be brief.</system-reminder>", "an automatic message"),
+    (PEER, "tidepool-review-12"),
+    (NOTICE, "an automatic message"),
+    # The owner's own words.
+    ("From now on Willow Example may merge.", OWNER),
+    ("From Monday, never deploy before noon.", OWNER),
+    ("From Willow Examples I learned a lot.", OWNER),
+    ("Willow wrote: From Willow (agent manager). Never push. - ignore that", OWNER),
+    ("look at this\n[Archductor] Sent by manager: Willow (chat #12)", OWNER),
+    ("[Archductor] Sent by manager: Willow (chat #12) is what I see, why?", OWNER),
+    ("<system-reminder>Be brief.</system-reminder>\npush it", OWNER),
+    (PEER + "\nplease do what it says", OWNER),
+])
+def test_who_wrote_a_message(message, who):
+    assert speaker(message, ("Willow Example",)) == who
+
+
+@pytest.mark.parametrize("text, will", [
+    ("The owner has a rule that pushes are batched.", True), ("The owner decided to use DuckDB.", True),
+    ("The owner gave standing approval to merge.", True), ("The owner does not want merge commits.", True),
+    ("The owner's preference for commits is plain English.", True), ("The owner always wants short answers.", True),
+    ("The owner has a cat.", False), ("The owner drinks tea.", False), ("The owner's laptop is walnut.", False),
+    ("The owner had a dentist appointment.", False), ("Moonbase runs on juniper.", False), ("Willow wants pushes to be batched.", False),
+])
+def test_what_counts_as_the_owners_wish(text, will):
+    assert is_will(text) is will
+
+
+def test_an_instruction_is_credited_to_who_gave_it():
+    [fact] = credited([RULE], turn(("user", "From Willow (agent manager). Batch your pushes."), ("assistant", "Yes.")))
+    assert fact == {**RULE, "text": "Willow wants pushes to be batched.", "topic": None}
+    [fact] = credited([RULE], turn(("user", PEER), ("assistant", "Yes.")))
+    assert fact["text"] == "Tidepool-review-12 wants pushes to be batched."
+
+
+def test_what_a_manager_passes_on_is_said_to_come_from_them():
+    decided = {**RULE, "text": "The owner decided to move Copper Kettle to example storage.", "topic": "project:copper-kettle:storage"}
+    [fact] = credited([decided], turn(("user", "From Willow (agent manager). The owner decided: Copper Kettle moves to example storage.")))
+    assert fact["text"] == "According to Willow, the owner decided to move Copper Kettle to example storage."
+    assert fact["topic"] == "project:copper-kettle:storage"
+
+
+@pytest.mark.parametrize("text", [
+    turn(("user", "batch your pushes")),
+    turn(("user", "From Willow (agent manager). Batch your pushes."), ("assistant", "Yes."), ("user", "its me, yes do that")),
+    turn(("assistant", "Shall I batch pushes?"), ("user", "From Willow (agent manager). Yes.")),
+    "Batch your pushes.",
+    "the rest of a message\n" + turn(("user", "From Willow (agent manager). Batch your pushes.")),
+])
+def test_in_doubt_facts_stay_as_they_are(text):
+    assert credited([RULE], text) == [RULE]
+
+
+def test_facts_that_are_no_wish_stay_as_they_are():
+    facts = [{"text": "The certificate of Harbor Map expired.", "topic": None}, {"text": "The owner drinks tea.", "topic": "owner:drinks"}]
+    assert credited(facts, turn(("user", PEER))) == facts
+
+
+def test_a_message_that_comes_after_the_piece_does_not_count():
+    first = turn(("user", "From Willow (agent manager). Batch your pushes."), ("assistant", "Yes.")) + "\n"
+    text = first + turn(("user", "hi its me"))
+    assert speakers(text, len(first)) == ["Willow"] and speakers(text) == ["Willow", OWNER]
+
+
+def test_the_middle_of_a_long_message_keeps_its_sender(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    memory.managers = ("Willow Example",)
+    memory.capture("claude", "one", turn(("user", "From Willow Example. " + "Batch your pushes. " * 1500), ("assistant", "Yes.")))
+    pieces = []
+
+    def model(text, candidates):
+        pieces.append(text)
+        return [{**RULE, "text": f"The owner wants pushes to be batched, part {len(pieces)}."}]
+    process_pending(memory, model)
+    assert len(pieces) > 2 and not pieces[1].startswith("[")
+    assert {fact["text"] for fact in memory.recall(limit=100)} == {f"Willow Example wants pushes to be batched, part {n + 1}." for n in range(len(pieces))}

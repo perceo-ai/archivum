@@ -25,6 +25,7 @@ from .reading_order import MAX_FAILURES, ReadingOrder, waiting_counts
 from .records import Records
 from .replacing import CHECKS_PER_PIECE, CHECKS_PER_REQUEST, STAMP, moment
 from .search import Embedder
+from .speakers import credited
 from .transcripts import Transcripts, parse_audiences
 from .turns import TurnTickets
 from .vault import RECALL_PAGES, SYNC_PURPOSE, audience, parse_audiences as parse_vault_audiences, search as search_pages
@@ -206,6 +207,8 @@ def process_pending(memory, extractor, company_provider_approved=False):
             )
             facts = active_extractor(piece, memory.candidates(piece, scope_id=scope_id))
             answered = True
+            if scope_id == DEFAULT_SCOPE:
+                facts = credited(facts, text, end, memory.managers)
             reasons, replaced_by = confirm_replacements(memory, extractor, source["id"], facts, end) if scope_id == DEFAULT_SCOPE else (None, None)
             memory.apply(source["id"], facts, processed=end, scope_id=scope_id, reasons=reasons, replaced_by=replaced_by)
             if end >= len(text):
@@ -1009,6 +1012,7 @@ def create_default_app():
     if os.environ.get("ARCHIVUM_EMBED_MODEL"):
         memory.attach_embedder(Embedder(os.environ.get("ARCHIVUM_LLM_BASE_URL", ""), os.environ.get("ARCHIVUM_LLM_API_KEY", ""),
                                         os.environ["ARCHIVUM_EMBED_MODEL"]))
+    memory.managers = tuple(filter(None, map(str.strip, os.environ.get("ARCHIVUM_MANAGERS", "").split(","))))
     summarizer = Summarizer(extractor.url.removesuffix("/chat/completions"), extractor.api_key, extractor.model, extractor.extra_body)
     return create_app(
         memory,
