@@ -36,6 +36,7 @@ from archivum_v2.memory import Memory  # noqa: E402
 from archivum_v2.search import Embedder  # noqa: E402
 
 CASES = ROOT / "docs" / "v2" / "eval" / "memory_cases.json"
+PAIRS = CASES.with_name("replacement_pairs.json")
 KINDS = ("recall", "brief", "replaced", "history", "current", "fact", "no_fact")
 WORDING = ("fact", "no_fact")  # checks on what the model wrote
 
@@ -79,15 +80,21 @@ class Timed:
     """The live extractor, counting requests, seconds and characters sent."""
 
     def __init__(self, extract):
-        self.extract, self.seconds, self.characters = extract, [], 0
+        self.extract, self.seconds, self.checks, self.characters = extract, [], [], 0
 
-    def __call__(self, text, candidates):
+    def timed(self, log, call, *args):
         started = time.monotonic()
         try:
-            return self.extract(text, candidates)
+            return call(*args)
         finally:
-            self.seconds.append(time.monotonic() - started)
-            self.characters += len(text) + sum(len(c["text"]) for c in candidates)
+            log.append(time.monotonic() - started)
+
+    def __call__(self, text, candidates):
+        self.characters += len(text) + sum(len(c["text"]) for c in candidates)
+        return self.timed(self.seconds, self.extract, text, candidates)
+
+    def confirm(self, pairs):
+        return self.timed(self.checks, self.extract.confirm, pairs)
 
 
 def store(memory, name, session, live=None):
@@ -164,6 +171,21 @@ def evaluate(template, folder, cases, live=None, seconds=None):
     return rows, failed, left_out
 
 
+def judge_pairs(live, size=4):
+    """The model's answers on pairs of facts where it is known whether the new one replaces the old."""
+    pairs, wrong = json.loads(PAIRS.read_text()), {True: [], False: []}
+    for start in range(0, len(pairs), size):
+        group = pairs[start:start + size]
+        for pair, reason in zip(group, live.confirm([(pair["old"], pair["new"]) for pair in group])):
+            if bool(reason) != pair["replaces"]:
+                wrong[pair["replaces"]].append(f"{pair['old']} -> {pair['new']} ({reason})")
+    changes = sum(pair["replaces"] for pair in pairs)
+    print(f"real changes missed: {len(wrong[True])} of {changes}; true facts wrongly replaced: {len(wrong[False])} of {len(pairs) - changes}")
+    for line in wrong[True] + wrong[False]:
+        print(f"  {line}")
+    print(f"{len(live.checks)} model requests, {sum(live.checks):.0f} s")
+
+
 def new_template(folder, filler=400):
     memory = Memory(Path(folder) / "template.sqlite")
     synthetic.fill(memory, facts=filler, extra_entities=20, summaries=False)
@@ -182,6 +204,7 @@ def totals(rows):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--live", action="store_true", help="use ARCHIVUM_LLM_* and ARCHIVUM_EMBED_MODEL")
+    parser.add_argument("--pairs", action="store_true", help="only ask the model which of the known pairs are replacements (4 requests)")
     parser.add_argument("--goals", help="only these, such as 1,guard")
     parser.add_argument("--case", help="only cases whose name contains this")
     parser.add_argument("--seconds", type=float, help="start no further case after this long")
@@ -194,6 +217,9 @@ def main():
         cases = [case for case in cases if str(case["goal"]) in args.goals.split(",")]
     if args.case:
         cases = [case for case in cases if args.case in case["name"]]
+    if args.pairs:
+        return judge_pairs(Timed(Extractor(os.environ["ARCHIVUM_LLM_BASE_URL"], os.environ["ARCHIVUM_LLM_API_KEY"], os.environ["ARCHIVUM_LLM_MODEL"],
+                                           parse_extra_body(os.environ.get("ARCHIVUM_LLM_EXTRA_BODY")))))
     with tempfile.TemporaryDirectory() as folder:
         template = new_template(folder, args.filler)
         if args.live:
@@ -215,6 +241,7 @@ def main():
         print(f"  {'goal ' if goal != 'guard' else ''}{goal}: {passed}/{counted}")
     if live and live.seconds:
         print(f"  {len(live.seconds)} model requests, {sum(live.seconds):.0f} s, slowest {max(live.seconds):.1f} s, {live.characters} characters of text and facts")
+        print(f"  {len(live.checks)} replacement checks, {sum(live.checks):.0f} s")
     if left_out:
         print(f"  left out by the time limit: {', '.join(left_out)}")
     if failed:

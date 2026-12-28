@@ -1,0 +1,18 @@
+[
+ {"old": "ffmpeg 6.1 is installed on basalt.", "new": "ffmpeg 7.0 is installed on marlin.", "replaces": false},
+ {"old": "Paper Kite version 3.4.0 is installed on the owner's laptop walnut.", "new": "Release 4.0.2 of the Paper Kite desktop app is installed on the laptop walnut.", "replaces": true},
+ {"old": "The owner had a dentist appointment on 2026-02-10 and got one filling.", "new": "The owner had a dentist appointment on 2026-08-11 for a cleaning.", "replaces": false},
+ {"old": "No agent has the export permission in Copper Kettle.", "new": "Three agents have the export permission in Copper Kettle.", "replaces": true},
+ {"old": "Python 3.11 is installed on juniper for the Orchard scripts.", "new": "Python 3.13 is installed on juniper for the Tidepool service.", "replaces": false},
+ {"old": "Tidepool runs on the machine basalt on port 8600.", "new": "Tidepool runs on juniper as a system service; the copy on basalt was removed.", "replaces": true},
+ {"old": "Copper Kettle stores orders in Postgres.", "new": "Copper Kettle's Postgres backups run every night at 02:00.", "replaces": false},
+ {"old": "The Moonbase wiki is hosted at wiki.moonbase.example.", "new": "The Moonbase wiki moved to docs.moonbase.example and the old address is gone.", "replaces": true},
+ {"old": "Lighthouse is deployed with ./launch.sh.", "new": "Moonbase is deployed with make release.", "replaces": false},
+ {"old": "Paper Crane staging uses Redis 6 on basalt.", "new": "Paper Crane production uses Redis 7 on marlin.", "replaces": false},
+ {"old": "An Orchard deploy is rolled back by running rollback.sh, which restores the backup orchard-prev-0420.", "new": "The backup orchard-prev-0420 was deleted; Orchard is rolled back by redeploying the previous git tag.", "replaces": true},
+ {"old": "Tidepool was deployed to juniper on 2026-05-10.", "new": "Tidepool was deployed to juniper again on 2026-05-19.", "replaces": false},
+ {"old": "The owner decided to store Slow Radio's listening stats in SQLite.", "new": "The owner chose DuckDB instead of SQLite for Slow Radio's listening stats.", "replaces": true},
+ {"old": "Ada Example leads design at Example Labs.", "new": "Bram Sample leads research at Example Labs.", "replaces": false},
+ {"old": "The owner drinks tea in the morning.", "new": "The owner drinks coffee in the afternoon.", "replaces": false},
+ {"old": "The Harbor Map API listens on port 9000.", "new": "The Harbor Map admin console listens on port 9100.", "replaces": false}
+]

@@ -1,10 +1,16 @@
+1 | release across topics | recall Which Paper Kite version is installed on the owner's laptop right now?
+1 | release across topics | replaced ^(?!.*4\.0\.2).*3\.4\.0
 1 | release across topics | replaced ^(?!.*3\.4\.0).*3\.1\.0
 1 | release across topics | history 3\.1\.0
 1 | service moved | recall Where does Tidepool run?
 1 | service moved | recall tidepool server address and port
+1 | service moved | replaced 8600
+1 | deleted backup | recall How do I roll back an Orchard deploy?
+1 | deleted backup | replaced ^(?!.*(deleted|no longer|removed)).*orchard-prev-0420
 1 | undated old fact | recall What is the address of the Moonbase wiki?
-1 | undated old fact | current hosted at wiki\.moonbase\.example
+guard | undated old fact stays, though called gone | current hosted at wiki\.moonbase\.example
 1 | permission count changed | recall Do any agents have the export permission in Copper Kettle?
+1 | permission count changed | replaced ^no agent
 guard | finding inside a status update | recall Where is the Lighthouse import cache?
 guard | real preferences | recall What style of answers does the owner prefer?
 guard | real preferences | current (drinks?|has) tea
@@ -41,6 +47,10 @@ guard | plan and what is already done | current plan.*marlin|marlin.*plan
 guard | back to an earlier version | current 3\.1\.0
 guard | back to an earlier version | replaced ^(?!.*3\.1\.0).*4\.0\.2
 guard | back to an earlier version | recall Which Paper Kite version is installed on walnut?
+1 | two dentist visits, wrongly linked | current dentist.*filling|filling.*dentist
 1 | two dentist visits, wrongly linked | current dentist.*cleaning|cleaning.*dentist
+1 | correction, then a session from before it with a later date | current Harbour Climbing
+1 | two machines under one topic | current 6\.1.*basalt
 1 | two machines under one topic | current 7\.0.*marlin
+1 | two versions side by side | current 3\.11
 1 | two versions side by side | current 3\.13

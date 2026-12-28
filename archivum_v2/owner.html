@@ -737,9 +737,19 @@
       for (let item = first; item; item = successor.get(item.id)) versions.push(item);
       chain.replaceChildren(...versions.reverse().map((item, index) => h("div", { class: `item${index === 0 ? " current" : ""}` },
         h("div", {}, item.text), h("div", { class: "faint", style: { fontSize: "12px", marginTop: "4px" } },
-          `${index === 0 ? "Current" : "Replaced"} · learned ${day(item.recorded_at)}${item.occurred_at ? ` · happened ${day(item.occurred_at)}` : ""}`))));
+          `${index === 0 ? "Current" : "Replaced"} · learned ${day(item.recorded_at)}${item.occurred_at ? ` · happened ${day(item.occurred_at)}` : ""}`),
+        item.replaced_because ? h("div", { class: "faint", style: { fontSize: "12px" } }, item.replaced_because) : "",
+        byId.has(item.supersedes) && !["owner", "record"].includes(item.agent) && byId.get(item.supersedes).text.toLowerCase() !== item.text.toLowerCase()
+          ? h("button", { class: "btn ghost", onclick: () => undoReplacement(item) }, "Both are true: undo") : "")));
       if (versions.length === 1) chain.append(h("div", { class: "faint", style: { fontSize: "12px" } }, "Never updated."));
     } catch (error) { chain.replaceChildren(h("div", { class: "faint" }, error.message)); }
+  }
+
+  async function undoReplacement(fact) {
+    try {
+      await api(`/v1/facts/${encodeURIComponent(fact.id)}/undo-replacement`, { method: "POST" });
+      state.history = null; forgetMap(); closeOverlay(); toast("Both facts are current again."); route();
+    } catch (error) { toast(error.message); }
   }
 
   async function openSource(id) {

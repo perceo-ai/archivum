@@ -3,6 +3,7 @@ from datetime import datetime
 
 import httpx
 
+from .replacing import CHECK_PROMPT, check_message, read_answers
 from .topics import normalize_topic
 
 
@@ -21,8 +22,10 @@ PROMPT = (
     "Use hyphens inside names and properties. Never use vague one-word topics such as general, misc, "
     "infrastructure, preferences, hardware or notes. If no specific key fits, set topic to null. "
     "Facts about the same thing must reuse the same key.\n"
-    "Only supersede when the new fact clearly contradicts the same specific fact and has a "
-    "later known occurrence date; reuse its exact topic key. Otherwise leave supersedes null. "
+    "Set supersedes when source shows that an existing fact is no longer true because exactly the same thing changed: "
+    "it was moved, upgraded, deleted, switched or decided differently. The existing fact may be worded differently or have "
+    "another topic key; reuse its key when it fits. State the new situation in full. Never supersede a fact about "
+    "another machine, project, person or environment, or a separate event: those stay true. Otherwise leave supersedes null. "
     "Return an empty array if no facts."
 )
 
@@ -100,27 +103,7 @@ class Extractor:
         if self.source_context:
             payload["source_context"] = self.source_context
             prompt += "\n" + source_context_instruction(self.source_context)
-        body = {
-            "temperature": 0.2,
-            **self.extra_body,
-            "model": self.model,
-            # Not a strict schema: that would turn a reply that ignored the task into an
-            # empty fact list, losing the source silently instead of failing visibly.
-            "response_format": {"type": "json_object"},
-            "messages": [
-                {"role": "system", "content": prompt},
-                {"role": "user", "content": json.dumps(payload) + "\n\n" + reminder},
-            ],
-        }
-        response = httpx.post(
-            self.url,
-            headers={"Authorization": f"Bearer {self.api_key}"},
-            json=body,
-            timeout=120,
-        )
-        response.raise_for_status()
-        result = response.json()
-        content = parse_json_object(result["choices"][0]["message"]["content"])
+        content = self._ask(prompt, json.dumps(payload) + "\n\n" + reminder, timeout=120)
         facts = content["facts"]
         if not isinstance(facts, list):
             raise ValueError("provider did not return a fact list")
@@ -136,6 +119,27 @@ class Extractor:
                 fact["subject"] = fact_subject(fact.get("subject"))
             fact["occurred_at"] = valid_date(fact.get("occurred_at"))
         return facts
+
+    def confirm(self, pairs):
+        """For (old text, new text) pairs: why the new fact replaces the old, or None to keep both."""
+        return read_answers(self._ask(CHECK_PROMPT, check_message(pairs), timeout=60), len(pairs))
+
+    def _ask(self, prompt, message, timeout):
+        body = {
+            "temperature": 0.2,
+            **self.extra_body,
+            "model": self.model,
+            # Not a strict schema: that would turn a reply that ignored the task into an
+            # empty fact list, losing the source silently instead of failing visibly.
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {"role": "system", "content": prompt},
+                {"role": "user", "content": message},
+            ],
+        }
+        response = httpx.post(self.url, headers={"Authorization": f"Bearer {self.api_key}"}, json=body, timeout=timeout)
+        response.raise_for_status()
+        return parse_json_object(response.json()["choices"][0]["message"]["content"])
 
 
 def fact_subject(value):
