@@ -84,6 +84,15 @@ class Timed:
 
     def __init__(self, extract):
         self.extract, self.seconds, self.checks, self.characters = extract, [], [], 0
+        self.first_yes, self.first = set(), getattr(extract, "approved", None)
+        if self.first:
+            extract.approved = self.approved
+
+    def approved(self, pairs):
+        """What the first question approves, to see how much the second one turns down."""
+        reasons = self.first(pairs)
+        self.first_yes |= {(pair["old"], pair["new"]) for pair, reason in zip(pairs, reasons) if reason}
+        return reasons
 
     def timed(self, log, call, *args):
         started = time.monotonic()
@@ -207,8 +216,12 @@ def judge_pairs(live, size, pause=0, tuning=False):
     print(f"{'PASS' if passed else 'FAIL'}: true facts wrongly replaced {len(lost)} of {kept} (none allowed), not judged {len(unjudged - changes)} (none allowed); "
           f"real changes found {len(found)} of {len(changes)} (at least {needed} needed), not judged {len(unjudged & changes)}; "
           f"{len(refused)} refused without asking, {len(refused & changes)} of them real changes")
+    first_yes = {number for number, pair in enumerate(pairs) if (pair["old"], pair["new"]) in getattr(live, "first_yes", ())}
+    turned_down = first_yes - approved
+    print(f"the first question approved {len(first_yes)}, the second turned down {len(turned_down)} of them: "
+          f"{len(turned_down - changes)} true facts saved, {len(turned_down & changes)} real changes missed")
     # An approval whose reason says that something still holds is a mistake no code can see, so all are printed.
-    for name, numbers in (("wrongly replaced", lost), ("not judged", unjudged), ("missed", changes - approved - unjudged), ("approved", found)):
+    for name, numbers in (("wrongly replaced", lost), ("saved by the second question", turned_down - changes), ("not judged", unjudged), ("missed", changes - approved - unjudged), ("approved", found)):
         for number in sorted(numbers):
             print(f"  {name}: {pairs[number]['old']} -> {pairs[number]['new']} ({reasons.get(number)})")
     print(f"{len(live.checks)} checks of up to {size} pairs, {failed} failed, seconds each: {' '.join(f'{seconds:.1f}' for seconds in live.checks)}", flush=True)
