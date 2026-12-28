@@ -210,6 +210,7 @@ def process_pending(memory, extractor, company_provider_approved=False):
             facts = active_extractor(piece, candidates)
             answered = True
             if scope_id == DEFAULT_SCOPE:
+                memory.mark_put_together(facts, text[:end], candidates)  # before a sender's name is added
                 shown = {fact["text"].lower(): fact["id"] for fact in candidates}
                 facts = credited(facts, text, end, memory.managers, lambda stated: memory.owner_may_have_said(shown.get(stated.lower())))
             reasons, replaced_by = confirm_replacements(memory, extractor, source["id"], facts, end) if scope_id == DEFAULT_SCOPE else (None, None)

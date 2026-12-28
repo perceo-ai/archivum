@@ -16,6 +16,7 @@ from .entities import entity_key, entity_matches, named_in, normalize_name
 from .migrations import add_vault, run as run_migrations
 from .redaction import redact
 from .replacing import happened_order, is_later, may_be_past, moment, session_times
+from .put_together import RARE, RARE_SHARE, from_known
 from .repos import canonical_repo
 from .search import VectorIndex, normalized, passages, related, rrf
 from .session_schema import migrate as migrate_session_search
@@ -71,6 +72,8 @@ PERMISSIONS = ("sessions", "pages")
 RECORD_AGENT = "record"  # the source of a problem or fix that was recorded deliberately
 # The same test as `is_record`, as SQL over `facts f`.
 RECORD = f"f.kind IN ('problem', 'fix') AND (SELECT agent FROM sources WHERE id = f.source_id) = '{RECORD_AGENT}'"
+# For a row `fs` of fact_sources: the text says the fact itself; the model did not put it together from known ones.
+SAYS_IT = "NOT EXISTS (SELECT 1 FROM put_together p WHERE p.fact_id = fs.fact_id AND p.source_id = fs.source_id)"
 CURRENT = "NOT EXISTS (SELECT 1 FROM facts child WHERE child.scope_id = f.scope_id AND child.supersedes = f.id)"
 FACT_SELECT = (
     "SELECT f.*, s.agent, s.external_id, (SELECT GROUP_CONCAT(source_id) FROM fact_sources WHERE scope_id = f.scope_id AND fact_id = f.id) AS source_ids "
@@ -188,6 +191,7 @@ class Memory:
             # replacements: why a fact replaced another; undoing deletes the row. replacement_sources: the session that
             # led to it; a table of its own, because earlier versions write rows of four values to `replacements`.
             # restored_facts: what the owner made current again. replacement_checks: how long the model took to answer, without any content.
+            # put_together: facts that the model filled up from known ones; they hide no other fact.
             # `IF NOT EXISTS` and no new schema version: the previous release ignores these tables, so it can still open the file.
             database.executescript("""
                 CREATE TABLE IF NOT EXISTS replacements (
@@ -200,6 +204,11 @@ class Memory:
                 );
                 CREATE TABLE IF NOT EXISTS restored_facts (
                     fact_id TEXT PRIMARY KEY REFERENCES facts(id) ON DELETE CASCADE, restored_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS put_together (
+                    fact_id TEXT NOT NULL REFERENCES facts(id) ON DELETE CASCADE,
+                    source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+                    found_at TEXT NOT NULL, PRIMARY KEY (fact_id, source_id)
                 );
                 CREATE TABLE IF NOT EXISTS replacement_checks (
                     checked_at TEXT NOT NULL, pairs INTEGER NOT NULL, approved INTEGER NOT NULL, seconds REAL NOT NULL, error TEXT
@@ -709,12 +718,17 @@ class Memory:
         times = corrected + [(session_times(row["text"]) or (None, None))[1] for row in others if row["agent"] != "owner"]
         return said[0] > max(times) if said and all(times) else None
 
-    def _who(self, database, fact_id):
-        """Who spoke in each text that stated a fact, also in the same words with another date: that is a row of its own."""
+    def _who(self, database, fact_id, but=None, after=None):
+        """Who spoke in each text that stated a fact, also in the same words with another date: that is a row of its own.
+
+        With `after`, only in the texts that certainly began after that time, and not in the source `but`."""
+        def counts(row):
+            began = moment(row["recorded_at"]) if row["agent"] == "owner" else (session_times(row["text"]) or (None,))[0]
+            return row["id"] != but and began is not None and began > after
         rows = database.execute(
-            "SELECT DISTINCT s.id, s.text FROM facts f JOIN facts same ON same.scope_id = f.scope_id AND same.project_id IS f.project_id "
+            "SELECT DISTINCT s.id, s.agent, s.recorded_at, s.text FROM facts f JOIN facts same ON same.scope_id = f.scope_id AND same.project_id IS f.project_id "
             "AND same.text = f.text COLLATE NOCASE JOIN fact_sources fs ON fs.fact_id = same.id JOIN sources s ON s.id = fs.source_id WHERE f.id = ?", (fact_id,))
-        return [speakers(row["text"], managers=self.managers) for row in rows]
+        return [speakers(row["text"], managers=self.managers) for row in rows if after is None or counts(row)]
 
     def owner_may_have_said(self, fact_id):
         """Whether a stored fact comes from a text with a message that may be the owner's."""
@@ -764,7 +778,7 @@ class Memory:
     def _stated_after(database, fact_id, source_id, said):
         """A source that stated the fact in a session begun after the time `said`, or that is the owner's later correction."""
         for row in database.execute("SELECT s.id, s.agent, s.recorded_at FROM fact_sources fs JOIN sources s ON s.id = fs.source_id "
-                                    "WHERE fs.fact_id = ? AND s.id != ? ORDER BY s.recorded_at DESC", (fact_id, source_id)).fetchall():
+                                    f"WHERE fs.fact_id = ? AND s.id != ? AND {SAYS_IT} ORDER BY s.recorded_at DESC", (fact_id, source_id)).fetchall():
             stated = moment(row["recorded_at"])
             if not stated or stated <= said:
                 continue  # it arrived before that time, so it cannot have begun after it: no need to load its text
@@ -774,6 +788,13 @@ class Memory:
             if stated and stated > said:
                 return row["id"]
         return None
+
+    @staticmethod
+    def _said_by_a_text(database, fact_id):
+        """Whether any text says the fact itself, in any copy of it, instead of the model putting it together."""
+        return database.execute(
+            "SELECT 1 FROM facts f JOIN facts same ON same.scope_id = f.scope_id AND same.project_id IS f.project_id AND same.text = f.text COLLATE NOCASE "
+            f"JOIN fact_sources fs ON fs.fact_id = same.id WHERE f.id = ? AND {SAYS_IT}", (fact_id,)).fetchone() is not None
 
     def _newer_facts(self, database, source_id, source, fact, end, named=None):
         """(newer fact, the later session that stated it) for facts that may have replaced this one already: the current ones of
@@ -793,11 +814,14 @@ class Memory:
             return  # known to be old
         for row in rows:
             while row:
+                if not self._said_by_a_text(database, row["id"]):
+                    break  # it may be wrong, so it hides nothing
                 stated = None if may_be_past(row["text"], row["occurred_at"]) else self._stated_after(database, row["id"], source_id, said[1])
                 if not stated or happened_order(row["occurred_at"], fact.get("occurred_at")) == -1:
                     break  # not certainly later, so the place is unclear: keep both
-                # The owner's rule stays, whatever an agent said later. The owner may have ended it themself before that.
-                allowed = may_replace_by_speaker(text, [speakers(source["text"], end, self.managers)], row["text"], self._who(database, row["id"]))
+                # The owner's rule stays, whatever an agent said later, also in words the owner used before that rule.
+                # The owner may have ended it themself before that.
+                allowed = may_replace_by_speaker(text, [speakers(source["text"], end, self.managers)], row["text"], self._who(database, row["id"], source_id, said[1]))
                 first, replaced = self._first_copy(database, row["id"])
                 if not allowed and not replaced:
                     break
@@ -807,6 +831,23 @@ class Memory:
                 if database.execute("SELECT 1 FROM facts f JOIN sources s ON s.id = f.source_id WHERE f.id = ? AND s.agent = 'owner'", (first,)).fetchone():
                     break  # the owner corrected what comes next: it was wrong, so it says nothing about other facts
                 row = database.execute("SELECT * FROM facts WHERE id = ? AND kind NOT IN ('problem', 'fix')", (replaced,)).fetchone()
+
+    def mark_put_together(self, facts, said, known):
+        """Mark the private facts that hold details of a `known` fact which the text `said` does not have, and let them replace nothing."""
+        with self.connect() as database:
+            limit = max(RARE, RARE_SHARE * database.execute("SELECT COUNT(*) FROM facts_fts").fetchone()[0])
+
+            def is_rare(word):
+                return database.execute("SELECT COUNT(*) FROM facts_fts WHERE facts_fts MATCH ? AND scope_id = ?", (f'text:"{word}"', DEFAULT_SCOPE)).fetchone()[0] <= limit
+
+            for fact in facts if isinstance(facts, list) else []:
+                if not isinstance(fact, dict) or not isinstance(fact.get("text"), str):
+                    continue
+                # An update keeps the words of the fact it is about; that is no sign of a mistake. A repeat is judged like any other fact.
+                topic = self._redirect(database, normalize_topic(fact["topic"]), DEFAULT_SCOPE) if isinstance(fact.get("topic"), str) else None
+                updated = next((other["text"] for other in known if topic and other["id"] == fact.get("supersedes") and normalize_topic(other["topic"]) == topic), "")
+                if from_known(fact["text"], said, [other["text"] for other in known], is_rare, updated):
+                    fact.update(supersedes=None, put_together=True)
 
     def outdated(self, source_id, facts, end=None, limit=3):
         """(index, newer fact) for up to `limit` newer facts that may have replaced each fact of a private text read late."""
@@ -990,6 +1031,9 @@ class Memory:
                 return
             company, author = source_scope == "company", source["author_id"]
             members = self._members(database) if company else []
+            in_text = "FROM facts f JOIN fact_sources fs ON fs.fact_id = f.id WHERE fs.source_id = ? AND f.text = ? COLLATE NOCASE"
+            said_before = {index for index, fact in enumerate(facts) if fact.get("put_together") and database.execute(  # by an earlier piece
+                f"SELECT 1 {in_text} AND {SAYS_IT}", (source_id, redact(fact["text"].strip()))).fetchone()}
             said_at, newer = None if company else self._said_at(source, processed), {}
             for index, fact in enumerate(facts):
                 content = redact(fact["text"].strip())
@@ -1084,6 +1128,12 @@ class Memory:
                     linked = self._link_late(database, replacing, fact_id)
                     if linked:  # taken back when the later session is deleted
                         self._note_replacement(database, linked, fact_id, why, stated)
+            for index, fact in enumerate([] if company else facts):
+                for row in database.execute(f"SELECT f.id {in_text}", (source_id, redact(fact["text"].strip()))).fetchall():
+                    if fact.get("put_together") and index not in said_before:
+                        database.execute("INSERT OR IGNORE INTO put_together VALUES (?, ?, ?)", (row["id"], source_id, timestamp()))
+                    else:
+                        database.execute("DELETE FROM put_together WHERE fact_id = ? AND source_id = ?", (row["id"], source_id))
             size = len(source["text"])  # not SQL length(), which stops at a NUL character
             self._sync_index(database)
             finished = processed is None or processed >= size

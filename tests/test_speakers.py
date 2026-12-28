@@ -3,6 +3,7 @@ import time
 import pytest
 
 from archivum_v2.api import process_pending
+from archivum_v2.automatic import is_from_agents
 from archivum_v2.memory import Memory
 from archivum_v2.speakers import OWNER, credited, is_will, speaker, speakers
 
@@ -286,3 +287,20 @@ def test_the_time_to_find_a_sender_grows_with_length_only(part):
         began = time.process_time()
         speakers(turn(("user", start + part * (300000 // len(part)))), None, ("Willow Example",))
         assert time.process_time() - began < 2
+
+
+@pytest.mark.parametrize("order", [(1, 6, 5), (6, 1, 5), (1, 5, 6), (5, 6, 1)])
+@pytest.mark.parametrize("repeats", [MANAGER, PEER])
+def test_an_agent_that_repeats_an_old_rule_does_not_hide_the_owners_newer_one(tmp_path, order, repeats):
+    memory = Memory(tmp_path / "brain.sqlite")
+    said = {1: (THEMSELF, OWNERS), 5: (THEMSELF, FREELY), 6: (repeats, OWNERS)}
+    for day in order:
+        read(memory, day, *said[day])
+    assert FREELY["text"] in shown(memory)
+
+
+@pytest.mark.parametrize("part", ["<cross-session-message>", "<task-notification>", "</task-notification><task-notification>"])
+def test_agents_messages_are_found_in_time_that_grows_with_length_only(part):
+    began = time.process_time()
+    assert not is_from_agents(turn(("user", part * (300000 // len(part)))))
+    assert time.process_time() - began < 2
