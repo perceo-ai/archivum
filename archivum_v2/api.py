@@ -157,14 +157,14 @@ class Ingest(BaseModel):
 
 def next_piece(text, start, limit=PIECE_CHARS):
     """End offset of the next piece to extract. The next one begins with a message, and so with its time, when one
-    starts in the second half; else after a line break, a sentence or at least a word."""
+    starts in the second half; else it ends there after a line break, a sentence or at least a word."""
     end, half = start + limit, start + limit // 2
     if end >= len(text):
         return len(text)
     messages = [found.start() for found in STAMP.finditer(text, half, end)]
     if messages:
         return messages[-1]
-    for mark, first in (("\n", start), (". ", half), (" ", half)):
+    for mark, first in (("\n", half), (". ", half), (" ", half), ("\n", start)):
         at = text.rfind(mark, first, end)
         if at > start:
             return at + len(mark)

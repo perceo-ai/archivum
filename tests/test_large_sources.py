@@ -82,6 +82,12 @@ def test_a_long_line_is_cut_between_sentences_or_at_least_between_words(line):
         assert piece.endswith(". " if "." in line else " ")
 
 
+def test_a_long_line_stays_with_the_short_one_that_says_who_speaks():
+    start = "[2026-03-04T09:00:00.000Z] user: Here is the log:\n"
+    first = cut(start + "The old map hangs in the hall. " * 2000)[0]
+    assert first.startswith(start) and len(first) > PIECE_CHARS // 2 and first.endswith(". ")
+
+
 def test_large_source_is_extracted_in_pieces_and_kept_whole(tmp_path):
     memory = Memory(tmp_path / "brain.sqlite")
     text = transcript(200946)
