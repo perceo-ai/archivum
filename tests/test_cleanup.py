@@ -196,7 +196,7 @@ def test_the_map_shows_the_new_words(memory):
 
 def test_the_commands(memory, tmp_path, capsys):
     path, file, before = str(memory.path), tmp_path / "plan.json", everything(memory)
-    main(["plan", path, str(file)])
+    main(["plan", path, str(file), "--kind", "informed"])
     assert stat.S_IMODE(file.stat().st_mode) == 0o600 and capsys.readouterr().out == "1 facts would change\n"
     main(["try", path, str(file)])
     result = json.loads(capsys.readouterr().out)
@@ -207,3 +207,76 @@ def test_the_commands(memory, tmp_path, capsys):
     assert run in capsys.readouterr().out
     main(["undo", path, run])
     assert everything(memory) == before
+
+
+ALONE = "From Willow (agent manager). For Orchard do it like this."
+WISH, WILLOWS = "The owner wants no pushes on Mondays.", "Willow wants no pushes on Mondays."
+
+
+def credits(memory):
+    with memory.connect() as database:
+        return {change["old"]: change["new"] for change in plan(database, ("Willow", "Berlin"), "credit")}
+
+
+@pytest.mark.parametrize("old, new", [
+    (WISH, WILLOWS),
+    ("The owner Willow approved the Orchard icon.", "Willow approved the Orchard icon."),
+    ("The owner's rule is to batch pushes.", "Willow's rule is to batch pushes."),
+])
+def test_a_managers_own_wish_is_credited_to_them(memory, old, new):
+    tell(memory, "alone", ALONE, old)
+    assert credits(memory) == {old: new}
+
+
+AND = "\n[2026-08-01T10:00:30.000Z] user: "
+
+
+@pytest.mark.parametrize("message, wish", [
+    (OWNER, WISH),
+    (None, WISH),
+    (ALONE + " The owner said so.", WISH),  # may pass on the owner's decision
+    (ALONE + " Your user said so.", WISH),
+    (ALONE + "\n[2026-08-01T10:00:30.000Z] assistant: As the owner decided.", WISH),
+    (ALONE + "\n[2026-08-01T10:00:30.000Z] assistant: You chose Mondays in the dialog.", WISH),
+    (ALONE + AND + "From Berlin (agent manager). Yes.", WISH),
+    (ALONE + AND + "[Archductor] Sent automatically\n\nContinue.", WISH),
+    (ALONE + AND + OWNER, WISH),
+    ("From Ada (agent manager). For Orchard do it like this.", WISH),  # not one of the managers the server knows
+    ("[Archductor] Sent by agent: berlin-review (chat #7)\n\nDo it like this.", WISH),
+    ("[Archivum] Summary of the session\nDo it like this.", WISH),
+    (ALONE, "The owner Willow wants the owner to be asked first."),
+    (ALONE, "Orchard has a rule about Mondays."),
+])
+def test_what_may_be_the_owners_or_another_ones_stays(memory, message, wish):
+    tell(memory, "more", message, wish)
+    assert credits(memory) == {}
+
+
+def test_a_wish_that_the_owner_or_another_manager_also_stated_stays(memory):
+    for name, message in (("a", ALONE), ("b", ALONE.replace("Willow", "Berlin"))):
+        tell(memory, name, message, WISH)
+    tell(memory, "c", ALONE, "The owner wants tea at four.")
+    tell(memory, "d", OWNER, "The owner wants tea at four.", day="2026-08-02", occurred_at="2026-08-02")  # a row of its own
+    assert credits(memory) == {}
+
+
+def test_credits_are_undone_like_the_other_kind(memory):
+    tell(memory, "alone", ALONE, WISH)
+    before = everything(memory)
+    informed, _ = apply(memory, planned(memory))
+    with memory.connect() as database:
+        changes = plan(database, ("Willow",), "credit")
+    credit, done = apply(memory, changes)
+    assert done == {"changed": 1} and {NEW, WILLOWS} <= current(memory)
+    tell(memory, "later", ALONE, WILLOWS, day="2026-08-02")
+    undo(memory, credit)
+    assert {NEW, WISH, WILLOWS} <= current(memory)  # the later text said so itself
+    memory.delete_source(source(memory, "later"))
+    undo(memory, informed)
+    assert everything(memory) == before
+
+
+def test_plan_needs_a_kind(memory, tmp_path, capsys):
+    for arguments in (["plan", str(memory.path), str(tmp_path / "plan.json")], ["runs", str(memory.path), "--kind", "credit"]):
+        with pytest.raises(SystemExit):
+            main(arguments)
