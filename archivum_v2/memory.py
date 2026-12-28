@@ -706,17 +706,13 @@ class Memory:
         times = corrected + [(session_times(row["text"]) or (None, None))[1] for row in others if row["agent"] != "owner"]
         return said[0] > max(times) if said and all(times) else None
 
-    @staticmethod
-    def _restored(database, scope_id, text):
-        return database.execute("SELECT 1 FROM restored_facts r JOIN facts f ON f.id = r.fact_id WHERE f.scope_id = ? AND f.text = ? COLLATE NOCASE",
-                                (scope_id, text)).fetchone()
-
     def _may_replace(self, database, source_id, source, fact, topic, old, end):
         """Whether a private fact from this piece is certainly later than `old`, a current fact it wants to replace.
 
         Never when the owner restored `old` before: the model would likely make the same mistake again. Its text is
         compared, because restating a fact with a newer date gives it a new row."""
-        if self._restored(database, old["scope_id"], old["text"]):
+        if database.execute("SELECT 1 FROM restored_facts r JOIN facts f ON f.id = r.fact_id WHERE f.scope_id = ? AND f.text = ? COLLATE NOCASE",
+                            (old["scope_id"], old["text"])).fetchone():
             return False
         same_topic = bool(topic) and topic == normalize_topic(old["topic"])
         happened = happened_order(fact.get("occurred_at"), old["occurred_at"])
@@ -757,12 +753,12 @@ class Memory:
         """(current fact, the later session that stated it) for facts of the same topic that may have replaced this one already."""
         text, said = redact(fact["text"].strip()), session_times(source["text"], source["processed"], end)
         topic = self._redirect(database, normalize_topic(fact.get("topic")), source["scope_id"])
-        if not topic or not said or fact.get("kind") in ("problem", "fix") or self._restored(database, source["scope_id"], text):
+        if not topic or not said or fact.get("kind") in ("problem", "fix"):
             return
         rows = database.execute(f"SELECT * FROM facts f WHERE f.scope_id = ? AND f.project_id IS ? AND f.topic = ? AND f.kind NOT IN ('problem', 'fix') AND {CURRENT} "
                                 "ORDER BY f.recorded_at DESC", (source["scope_id"], source["project_id"], topic)).fetchall()
         if any(row["text"].lower() == text.lower() for row in rows) or self._replaced_before(database, source_id, source, text, end):
-            return  # stored already, or known to be old
+            return  # stored already, also when the owner restored it, or known to be old
         for row in rows:
             stated = self._stated_after(database, row["id"], source_id, said[1])
             if stated and happened_order(row["occurred_at"], fact.get("occurred_at")) != -1 and self._first_copy(database, row["id"]):

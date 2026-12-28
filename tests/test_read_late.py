@@ -116,6 +116,47 @@ def test_a_fact_the_owner_restored_is_not_replaced_again(memory):
     assert model.asked == [] and {text.lower() for text in current(memory)} == {OLD["text"].lower(), NEW["text"].lower()}
 
 
+def test_a_restored_fact_that_the_owner_then_corrected_stays_as_corrected(memory):
+    read(memory, "evening", EVENING, NEW)
+    read(memory, "morning", MORNING, OLD)
+    memory.undo_replacement(fact_id(memory, NEW))
+    memory.correct(fact_id(memory, OLD), "The tide app also runs on basalt")
+    _, model = read(memory, "another morning", "2026-03-04T08:00:00.000Z", OLD)
+    assert model.asked == [] and current(memory) == {NEW["text"], "The tide app also runs on basalt"}
+
+
+def test_a_newer_fact_that_was_itself_replaced_is_not_used(memory):
+    read(memory, "noon", NOON, {**NEW, "text": "The tide app runs on slate"})
+    read(memory, "evening", EVENING, {**NEW, "supersedes": "The tide app runs on slate"})
+    _, model = read(memory, "morning", MORNING, OLD)
+    assert model.asked == [] and current(memory) == {NEW["text"], OLD["text"]}
+
+
+def test_a_newer_session_that_began_before_the_older_text_is_not_certainly_later(memory):
+    read(memory, "long", None, NEW, text=f"[{MORNING}] user: begin\n[{EVENING}] user: end")
+    _, model = read(memory, "noon", NOON, OLD)
+    assert model.asked == [] and current(memory) == {OLD["text"], NEW["text"]}
+
+
+def test_a_text_that_fails_halfway_keeps_what_was_linked(memory, monkeypatch):
+    monkeypatch.setattr("archivum_v2.api.PIECE_CHARS", 60)
+    read(memory, "evening", EVENING, NEW)
+    source = memory.capture("claude", "morning", f"[{MORNING}] user: moved it" + "\n" + "x" * 100)
+    model = Model(OLD)
+
+    def fails_after_the_first(text, candidates):
+        if not text.startswith("["):
+            raise ValueError("unreadable answer")
+        return model(text, candidates)
+
+    fails_after_the_first.confirm = model.confirm
+    process_pending(memory, fails_after_the_first)
+    assert memory.source_status(source) == "failed" and current(memory) == {NEW["text"]}
+    process_pending(memory, model)  # the rest repeats the fact: known to be old, so nothing is asked again
+    assert memory.source_status(source) == "done" and len(model.asked) == 1
+    assert current(memory) == {NEW["text"]} and len(link(memory)) == 1
+
+
 def test_deleting_the_newer_session_makes_the_older_fact_current(memory):
     evening, _ = read(memory, "evening", EVENING, NEW)
     read(memory, "morning", MORNING, OLD)

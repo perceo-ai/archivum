@@ -99,9 +99,7 @@ class Timed:
 
 def store(memory, name, session, live=None):
     if "correct" in session:
-        everything = memory.history()  # the fact may be older than the newest hundred
-        replaced = {fact["supersedes"] for fact in everything}
-        found = [fact for fact in everything if fact["id"] not in replaced and matches(session["correct"], fact["text"])]
+        found = [fact for fact in memory.recall(limit=100) if matches(session["correct"], fact["text"])]
         if found:
             memory.correct(found[0]["id"], session["text"])
         return
@@ -206,6 +204,8 @@ def judge_pairs(live, size, pause=0):
 def new_template(folder, filler=400):
     memory = Memory(Path(folder) / "template.sqlite")
     synthetic.fill(memory, facts=filler, extra_entities=20, summaries=False)
+    with memory.connect() as database:  # facts are dated by when they were said: the filler is older than every case
+        database.execute("UPDATE facts SET recorded_at = datetime(recorded_at, '-5 years') || '+00:00'")
     return memory
 
 
