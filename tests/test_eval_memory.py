@@ -132,20 +132,3 @@ def test_the_pair_check_does_not_ask_what_the_server_refuses(capsys):
     undated = [pair["new"] for pair in asked if not pair["new_date"]]
     assert undated and all("now" in text for text in undated)
     assert "6 refused without asking, 0 of them real changes" in capsys.readouterr().out
-
-
-def test_the_pair_check_shows_what_the_second_question_turned_down(capsys):
-    known = {(pair["old"], pair["new"]): pair["replaces"] for pair in PAIRS}
-    tea = next(pair["old"] for pair in PAIRS if pair["old"].startswith("The owner drinks tea"))
-    kite = next(pair["old"] for pair in PAIRS if pair["replaces"])
-
-    class Two:
-        def approved(self, pairs):
-            return ["Yes." if known[pair["old"], pair["new"]] or pair["old"] == tea else "" for pair in pairs]
-
-        def confirm(self, pairs):
-            return [reason and pair["old"] not in (tea, kite) and reason or "" for pair, reason in zip(pairs, self.approved(pairs))]
-    assert eval_memory.judge_pairs(eval_memory.Timed(Two()), 4) is True
-    shown = capsys.readouterr().out
-    assert f"the first question approved {CHANGES + 1}, the second turned down 2 of them: 1 true facts saved, 1 real changes missed" in shown
-    assert f"saved by the second question: {tea}" in shown

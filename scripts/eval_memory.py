@@ -84,15 +84,6 @@ class Timed:
 
     def __init__(self, extract):
         self.extract, self.seconds, self.checks, self.characters = extract, [], [], 0
-        self.first_yes, self.first = set(), getattr(extract, "approved", None)
-        if self.first:
-            extract.approved = self.approved
-
-    def approved(self, pairs):
-        """What the first question approves, to see how much the second one turns down."""
-        reasons = self.first(pairs)
-        self.first_yes |= {(pair["old"], pair["new"]) for pair, reason in zip(pairs, reasons) if reason}
-        return reasons
 
     def timed(self, log, call, *args):
         started = time.monotonic()
@@ -216,15 +207,11 @@ def judge_pairs(live, size, pause=0, tuning=False):
     print(f"{'PASS' if passed else 'FAIL'}: true facts wrongly replaced {len(lost)} of {kept} (none allowed), not judged {len(unjudged - changes)} (none allowed); "
           f"real changes found {len(found)} of {len(changes)} (at least {needed} needed), not judged {len(unjudged & changes)}; "
           f"{len(refused)} refused without asking, {len(refused & changes)} of them real changes")
-    first_yes = {number for number, pair in enumerate(pairs) if (pair["old"], pair["new"]) in getattr(live, "first_yes", ())}
-    turned_down = first_yes - approved
-    print(f"the first question approved {len(first_yes)}, the second turned down {len(turned_down)} of them: "
-          f"{len(turned_down - changes)} true facts saved, {len(turned_down & changes)} real changes missed")
     # An approval whose reason says that something still holds is a mistake no code can see, so all are printed.
-    for name, numbers in (("wrongly replaced", lost), ("saved by the second question", turned_down - changes), ("not judged", unjudged), ("missed", changes - approved - unjudged), ("approved", found)):
+    for name, numbers in (("wrongly replaced", lost), ("not judged", unjudged), ("missed", changes - approved - unjudged), ("approved", found)):
         for number in sorted(numbers):
             print(f"  {name}: {pairs[number]['old']} -> {pairs[number]['new']} ({reasons.get(number)})")
-    print(f"{len(live.checks)} checks of up to {size} pairs, {failed} failed, seconds each: {' '.join(f'{seconds:.1f}' for seconds in live.checks)}", flush=True)
+    print(f"{len(live.checks)} requests of up to {size} pairs, {failed} failed, seconds each: {' '.join(f'{seconds:.1f}' for seconds in live.checks)}", flush=True)
     return passed
 
 
@@ -251,7 +238,6 @@ def main():
     parser.add_argument("--pairs", action="store_true", help="only ask the model which of the known pairs are replacements")
     parser.add_argument("--size", type=int, default=2, help="with --pairs: pairs in one request")
     parser.add_argument("--tuning", action="store_true", help="with --pairs: leave out the pairs that are held back")
-    parser.add_argument("--second", action="store_true", help="with --pairs: ask only the second question, about every pair, to see how good it is alone")
     parser.add_argument("--pause", type=float, default=0, help="with --pairs: seconds between requests")
     parser.add_argument("--goals", help="only these, such as 1,guard")
     parser.add_argument("--case", help="only cases whose name contains this")
@@ -268,11 +254,8 @@ def main():
     if args.pairs:
         logging.basicConfig(stream=sys.stdout, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
         logging.getLogger("archivum").setLevel(logging.INFO)  # one line for each request: seconds, tokens, cut off
-        extractor = Extractor(os.environ["ARCHIVUM_LLM_BASE_URL"], os.environ["ARCHIVUM_LLM_API_KEY"], os.environ["ARCHIVUM_LLM_MODEL"],
-                              parse_extra_body(os.environ.get("ARCHIVUM_LLM_EXTRA_BODY")))
-        if args.second:
-            extractor.confirm = extractor.nothing_left
-        passed = judge_pairs(Timed(extractor), args.size, args.pause, args.tuning)
+        passed = judge_pairs(Timed(Extractor(os.environ["ARCHIVUM_LLM_BASE_URL"], os.environ["ARCHIVUM_LLM_API_KEY"], os.environ["ARCHIVUM_LLM_MODEL"],
+                                           parse_extra_body(os.environ.get("ARCHIVUM_LLM_EXTRA_BODY")))), args.size, args.pause, args.tuning)
         sys.exit(0 if passed else 1)
     with tempfile.TemporaryDirectory() as folder:
         template = new_template(folder, args.filler)
