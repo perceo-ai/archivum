@@ -524,6 +524,13 @@ def test_the_second_answer_is_a_yes_only_if_no_part_of_the_old_fact_is_left(verd
     assert [reason and "yes" for reason in read] == [answer]
 
 
+def test_a_part_that_is_changed_into_nothing_counts_as_left():
+    for verdict, answer in (("changed", ""), ("repeated", ""), ("ended", "yes")):  # a detail can end without a word about it
+        for says in ({"new": ""}, {"new": " "}, {"new": None}):
+            read = read_left({"answers": [{"n": 1, "parts": [part("changed"), {**part(verdict, "a rule"), **says}]}]}, 1)
+            assert [reason and "yes" for reason in read] == [answer]
+
+
 def test_a_second_answer_that_is_unclear_is_no_answer():
     good = {"n": 1, "parts": [part("changed")]}
     for unclear in ({}, {"parts": None}, {"parts": ["changed"]}, {"parts": [{"verdict": "changed"}]}, {"parts": [part("changed", "")]}):

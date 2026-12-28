@@ -183,7 +183,8 @@ def nothing_left(answer):
     if not isinstance(parts, list) or not parts or not all(isinstance(part, dict) and named(part.get("part")) for part in parts):
         return None
     verdicts = [part.get("verdict") for part in parts]
-    if "left" in verdicts:
+    # "changed" without what it changed to contradicts itself: the new fact then says nothing about that part.
+    if "left" in verdicts or any(part["verdict"] in ("changed", "repeated") and not named(part.get("new")) for part in parts if "verdict" in part):
         return ""
     if not all(verdict in ("changed", "repeated", "ended") for verdict in verdicts):
         return None
