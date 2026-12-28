@@ -3,8 +3,10 @@ import itertools
 import json
 import logging
 import os
+import re
 import time
 from contextlib import asynccontextmanager, contextmanager, suppress
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Annotated
 
@@ -19,8 +21,9 @@ from .extraction import Extractor, parse_extra_body
 from .knowledge_map import KnowledgeMap, fact_versions, topic_facts
 from .memory import DEFAULT_SCOPE, DEFAULT_USER, Memory, NotYourClaim, SourceConflict, canonical_repo, is_record
 from .oauth import agent_name, consent_page, create_remote_mcp
+from .reading_order import MAX_FAILURES, ReadingOrder, waiting_counts
 from .records import Records
-from .replacing import CHECKS_PER_PIECE
+from .replacing import CHECKS_PER_PIECE, CHECKS_PER_REQUEST, moment
 from .search import Embedder
 from .transcripts import Transcripts, parse_audiences
 from .turns import TurnTickets
@@ -31,6 +34,13 @@ from .web_login import PrivateResponses, WebLogin, consent_purpose, login_router
 
 # A local model reads and answers this well within the extractor's request timeout. At 50,000 it did not always.
 PIECE_CHARS = 20000
+# A text that times out goes on in pieces half as long, and half again, down to this length.
+MIN_PIECE_CHARS = 2500
+# A round takes in new texts as they arrive, so it ends after this long in any case: failed texts,
+# embeddings and summaries wait for the next one.
+ROUND_TIME = timedelta(hours=1)
+GAVE_UP = "extraction stopped: the model keeps timing out"
+TIMED_OUT = re.compile(r"extraction failed: ReadTimeout(?: in pieces of (\d+))?")
 BRIEF_CHARS = 4000
 OWNER_PROFILE_CHARS = 600
 BRIEF_FACTS = 10
@@ -153,60 +163,93 @@ def next_piece(text, start, limit=PIECE_CHARS):
     return line_break + 1 if line_break > start else end
 
 
+def piece_limit(source):
+    """Shorter pieces for a text whose last failure was a timeout, which says how long its pieces were."""
+    timed_out = TIMED_OUT.fullmatch(source["error"] or "")
+    return max(MIN_PIECE_CHARS, int(timed_out[1] or PIECE_CHARS) // 2) if timed_out else PIECE_CHARS
+
+
 def process_pending(memory, extractor, company_provider_approved=False):
-    for source in memory.pending(due_only=True):
-        scope_id = source.get("scope_id", DEFAULT_SCOPE)
+    def readable():
         # Approval covers company text only, never another person's private scope.
-        if scope_id != DEFAULT_SCOPE and not (scope_id == "company" and company_provider_approved):
-            continue
+        scopes = {DEFAULT_SCOPE, "company"} if company_provider_approved else {DEFAULT_SCOPE}
+        return [source for source in memory.pending(due_only=True) if source["scope_id"] in scopes and source["error"] != GAVE_UP]
+
+    answered, failed, order = False, set(), ReadingOrder()
+    began, waiting = time.monotonic(), readable()
+    if memory.piece_limits:  # forget the sizes kept for texts that were deleted
+        left = {source["id"] for source in memory.pending()}
+        memory.piece_limits = {source_id: limit for source_id, limit in memory.piece_limits.items() if source_id in left}
+    while waiting and time.monotonic() - began < ROUND_TIME.total_seconds():
+        source = order.next(waiting, datetime.now(timezone.utc))
         text, start = source["text"], source["processed"]
+        limit, failures = min(piece_limit(source), memory.piece_limits.get(source["id"], PIECE_CHARS)), source["attempts"]
+        memory.piece_limits[source["id"]] = limit
         try:
             # Progress is saved per piece, so a failure repeats only the piece that failed,
             # and later pieces can supersede facts from earlier ones.
-            while start < len(text):
-                end = next_piece(text, start)
-                piece = text[start:end]
-                scope_id = source.get("scope_id", "private:owner")
-                active_extractor = (
-                    extractor.with_context(source_context(source))
-                    if scope_id != DEFAULT_SCOPE and hasattr(extractor, "with_context")
-                    else extractor
-                )
-                facts = active_extractor(piece, memory.candidates(piece, scope_id=scope_id))
-                reasons = confirm_replacements(memory, extractor, source["id"], facts, end) if scope_id == DEFAULT_SCOPE else None
-                memory.apply(source["id"], facts, processed=end, scope_id=scope_id, reasons=reasons)
-                start = end
+            end = next_piece(text, start, limit)
+            piece = text[start:end]
+            scope_id = source.get("scope_id", "private:owner")
+            active_extractor = (
+                extractor.with_context(source_context(source))
+                if scope_id != DEFAULT_SCOPE and hasattr(extractor, "with_context")
+                else extractor
+            )
+            facts = active_extractor(piece, memory.candidates(piece, scope_id=scope_id))
+            answered = True
+            reasons, replaced_by = confirm_replacements(memory, extractor, source["id"], facts, end) if scope_id == DEFAULT_SCOPE else (None, None)
+            memory.apply(source["id"], facts, processed=end, scope_id=scope_id, reasons=reasons, replaced_by=replaced_by)
+            if end >= len(text):
+                memory.piece_limits.pop(source["id"], None)
         except Exception as error:
-            memory.failure(source["id"], f"extraction failed: {type(error).__name__}",
+            problem = f"extraction failed: {type(error).__name__}"
+            if isinstance(error, httpx.ReadTimeout):
+                problem += f" in pieces of {limit}"
+                if answered and limit == MIN_PIECE_CHARS and failures + 1 >= MAX_FAILURES:
+                    problem = GAVE_UP
+            failed.add(source["id"])  # tried again in the next round at the earliest
+            memory.failure(source["id"], problem,
                            back_off=not isinstance(error, httpx.ConnectError))
+        waiting = [source for source in readable() if source["id"] not in failed]  # also what has arrived since
 
 
 def confirm_replacements(memory, extractor, source_id, facts, end):
     """Ask the model again, about each proposed replacement by itself, and drop those it does not confirm.
-    Returns a reason for each fact, or None for an extractor that cannot be asked."""
+    A text read late can hold facts that a newer one has already replaced, so those pairs are asked about too.
+    Returns a reason for each fact, or None for an extractor that cannot be asked, and which facts are already
+    replaced: {index: (newer fact's id, reason)}."""
     confirm = getattr(extractor, "confirm", None)
     if not confirm or not isinstance(facts, list):
-        return None
-    proposed = memory.replaceable(source_id, facts, end)  # only these cost a request
-    asked, reasons = proposed[:CHECKS_PER_PIECE], [None] * len(facts)
-    if asked:
-        pairs = [{"old": old["text"], "old_date": old["occurred_at"], "new": facts[index]["text"], "new_date": facts[index].get("occurred_at")}
-                 for index, old in asked]
+        return None, None
+    # Only these cost a request.
+    asked = [(index, old, False) for index, old in memory.replaceable(source_id, facts, end)]
+    asked = (asked + [(index, newer, True) for index, newer in memory.outdated(source_id, facts, end)])[:CHECKS_PER_PIECE]
+    reasons, replaced_by = [None] * len(facts), {}
+    for start in range(0, len(asked), CHECKS_PER_REQUEST):
+        group, pairs, answers = asked[start:start + CHECKS_PER_REQUEST], [], []
+        for index, stored, read_late in group:
+            old, new = (facts[index], stored) if read_late else (stored, facts[index])
+            pairs.append({"old": old["text"], "old_date": old.get("occurred_at"), "new": new["text"], "new_date": new.get("occurred_at")})
         started, failure = time.monotonic(), None
         try:
-            for (index, _), reason in zip(asked, confirm(pairs)):
-                reasons[index] = reason
+            answers = confirm(pairs)
+            for (index, stored, read_late), reason in zip(group, answers):
+                if not read_late:
+                    reasons[index] = reason
+                elif reason:
+                    replaced_by.setdefault(index, (stored["id"], reason))
         except Exception as error:  # the new facts matter more than what they replace: store them, keep the old
             failure = type(error).__name__
             log.warning("replacement check failed: %s", failure)
         try:
-            memory.count_check(len(pairs), sum(map(bool, reasons)), time.monotonic() - started, failure)
+            memory.count_check(len(pairs), sum(map(bool, answers)), time.monotonic() - started, failure)
         except Exception as error:  # only a measurement: never repeat an extraction for it
             log.warning("replacement check not recorded: %s", type(error).__name__)
     for fact, reason in zip(facts, reasons):
         if isinstance(fact, dict) and not reason:
             fact["supersedes"] = None
-    return reasons
+    return reasons, replaced_by
 
 
 def source_context(source):
@@ -678,6 +721,13 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
         if preview > 0:
             listed = [{**source, "size": len(source["text"]), "text": source["text"][:preview]} for source in listed]
         return listed
+
+    @app.get("/v1/sources/waiting", dependencies=[Depends(private_owner)])
+    def waiting():
+        """How many private texts wait to be read, since when, and how many are no longer tried. Counts and times only."""
+        unread = [source for source in memory.pending() if source["scope_id"] == DEFAULT_SCOPE]
+        tried = [source for source in unread if source["error"] != GAVE_UP]
+        return {**waiting_counts(tried), "stopped": len(unread) - len(tried)}
 
     @app.get("/v1/sources/{source_id}", dependencies=[Depends(owner)])
     def source(source_id: str, principal=Depends(owner)):

@@ -73,7 +73,33 @@ memory, not browser storage; to stay signed in, see
 sources are extracted in pieces of up to 20,000 characters, saving progress after each,
 while the stored source stays whole. Failures remain visible and are retried: once
 on the next cycle, then after waits that double up to an hour. An unreachable provider
-is retried every cycle. A `202` response means queued, not extracted.
+is retried every cycle. A text that times out goes on in pieces half as long, down to
+2,500 characters. If it still times out after 20 failures in a row (about 13 hours), the
+service stops trying, unless the model answers no other text either: the text stays stored
+and is shown as failed with "extraction stopped". A `202` response means queued, not extracted.
+
+Private sessions with typed messages are read first, each in the order it arrived. Turns that another agent or a
+background task started come after them, and turns that an automatic Archductor watch notice started last. Once
+one of those others has waited two hours, every third turn goes to them although typed ones are waiting, and
+of these turns every sixth to an automatic one that has waited that long. That is a share of the turns, not a
+limit on the wait: while more arrives than can be read, automatic turns can wait for many hours. None is ever
+skipped. Only messages that `archivum_v2/automatic.py` recognises as a whole count as automatic or from agents;
+anything else, notes and company sources count as typed. A message typed while such a turn is running does not count
+when the hooks did not record it.
+`GET /v1/sources/waiting` tells the owner how many texts of each kind wait and when the oldest arrived, so a growing
+backlog of automatic turns is noticed.
+
+A long source does not hold up others of its kind: before each further piece up to five turns go to other
+waiting sources, also to ones that have arrived since. All long sources of a kind share these turns, and each is
+read to its end. A round of reading takes in what arrives meanwhile and ends after about an hour; then failed
+sources that are due, embeddings and summaries have their turn. Sources that failed 19 times in a row come last, so
+while more than an hour of other work waits they are not tried again; they stay stored.
+
+In private memory "newest first" follows when a fact was said, not when it was read, so an older turn
+read late does not come before newer facts, and it never replaces one. When such a text says something
+that a newer fact may have made out of date (one on the same topic, or one the model itself took it to replace),
+the model is asked about the two, and only a
+clear yes stores the older fact as already replaced; it can be undone like any other replacement.
 
 Extraction requests use a temperature of 0.2 unless `ARCHIVUM_LLM_EXTRA_BODY` sets another.
 
@@ -423,7 +449,8 @@ uv run python -m archivum_v2.install install codex   # with the Codex token
 The first time, the installer saves the address and token in
 `~/.local/share/archivum-v2/<agent>.env` (mode `0600`) and points the hooks at
 `~/.local/share/archivum-v2/bin/python-<agent>`, a small launcher that loads them, so
-the hooks work however the agent is started. Running it again keeps what is saved and
+the hooks work however the agent is started. It always runs the installed version, also when the
+agent works in an Archivum checkout. Running it again keeps what is saved and
 needs nothing set; to change the address or token, edit that file. It installs nothing if
 it has neither, and it keeps a launcher of your own if that supplies both. A session that
 sets both variables itself uses its own.

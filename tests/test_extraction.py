@@ -4,7 +4,7 @@ import httpx
 import pytest
 
 from archivum_v2.api import process_pending
-from archivum_v2.extraction import PROMPT, REMINDER, Extractor, parse_extra_body
+from archivum_v2.extraction import PRIVATE_PROMPT, PROMPT, REMINDER, Extractor, parse_extra_body
 from archivum_v2.memory import Memory
 from archivum_v2.topics import normalize_topic
 
@@ -13,7 +13,7 @@ def test_provider_response_is_validated_and_unknown_ids_cannot_supersede(monkeyp
     requests = []
     def post(url, **kwargs):
         requests.append((url, kwargs))
-        content = {"facts": [{"text": "Owner likes tea", "topic": "owner:drink", "occurred_at": "2026-01-01", "supersedes": "invented"}]}
+        content = {"facts": [{"f": "Owner likes tea", "t": "owner:drink", "d": "2026-01-01", "s": "invented"}]}
         return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(content)}}]}, request=httpx.Request("POST", url))
     monkeypatch.setattr(httpx, "post", post)
     extract = Extractor("https://provider.example/v1", "not-a-real-key", "model")
@@ -32,7 +32,7 @@ def test_malformed_provider_response_is_rejected(monkeypatch):
 
 
 def test_fenced_json_and_list_supersedes_from_local_models_are_accepted(monkeypatch):
-    content = '```json\n{"facts": [{"text": "Server moved", "topic": "Machine: Core VM : Services", "occurred_at": null, "supersedes": []}]}\n```'
+    content = '```json\n{"facts": [{"f": "Server moved", "t": "Machine: Core VM : Services", "d": null, "s": []}]}\n```'
     def post(url, **kwargs):
         return httpx.Response(200, json={"choices": [{"message": {"content": content}}]}, request=httpx.Request("POST", url))
     monkeypatch.setattr(httpx, "post", post)
@@ -73,7 +73,7 @@ def test_task_is_restated_after_the_source_and_candidates_are_trimmed(monkeypatc
     Extractor("https://provider.example/v1", "test", "model", {"temperature": 0.7})(source, [])
     content = requests[0]["messages"][1]["content"]
     data, end = json.JSONDecoder().raw_decode(content)
-    assert data == {"existing_facts": [{"id": "f1", "text": "Owner likes tea", "topic": "owner:drink", "occurred_at": None}], "source": source}
+    assert data == {"existing_facts": [{"id": "k1", "text": "Owner likes tea", "topic": "owner:drink"}], "source": source}
     assert content[end:].strip() == REMINDER
     assert [request["temperature"] for request in requests] == [0.2, 0.7]
 
@@ -119,11 +119,11 @@ def test_private_context_never_changes_the_private_prompt(monkeypatch):
         return httpx.Response(200, json={"choices": [{"message": {"content": '{"facts": []}'}}]}, request=httpx.Request("POST", url))
     monkeypatch.setattr(httpx, "post", post)
     Extractor("https://provider.example/v1", "test", "model")("I like tea", [])
-    assert requests[0]["messages"][0]["content"] == PROMPT
+    assert requests[0]["messages"][0]["content"] == PRIVATE_PROMPT
     assert requests[0]["messages"][1]["content"].endswith(REMINDER)
 
 
-def test_private_process_pending_uses_main_prompt_shape(monkeypatch, tmp_path):
+def test_private_process_pending_uses_the_private_prompt(monkeypatch, tmp_path):
     requests = []
     def post(url, **kwargs):
         requests.append(kwargs["json"])
@@ -136,7 +136,7 @@ def test_private_process_pending_uses_main_prompt_shape(monkeypatch, tmp_path):
 
     content = requests[0]["messages"][1]["content"]
     data, end = json.JSONDecoder().raw_decode(content)
-    assert requests[0]["messages"][0]["content"] == PROMPT
+    assert requests[0]["messages"][0]["content"] == PRIVATE_PROMPT
     assert data == {"existing_facts": [], "source": "I prefer byte-identical prompts"}
     assert "source_context" not in data
     assert content[end:].strip() == REMINDER
@@ -219,10 +219,10 @@ def test_fake_extractor_topics_are_normalized_when_stored(tmp_path):
 
 def test_partial_or_malformed_dates_become_null_instead_of_failing_the_source(monkeypatch):
     content = {"facts": [
-        {"text": "a", "topic": None, "occurred_at": "2026-09", "supersedes": None},
-        {"text": "b", "topic": None, "occurred_at": "last week", "supersedes": None},
-        {"text": "c", "topic": None, "occurred_at": "2026-09-14", "supersedes": None},
-        {"text": "d", "topic": None, "occurred_at": 2026, "supersedes": None},
+        {"f": "a", "d": "2026-09"},
+        {"f": "b", "d": "last week"},
+        {"f": "c", "d": "2026-09-14"},
+        {"f": "d", "d": 2026},
     ]}
     def post(url, **kwargs):
         return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(content)}}]}, request=httpx.Request("POST", url))

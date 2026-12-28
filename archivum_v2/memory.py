@@ -15,7 +15,7 @@ from .claims import claim_subject, claim_topic, may_replace, member_key
 from .entities import entity_key, entity_matches, named_in, normalize_name
 from .migrations import add_vault, run as run_migrations
 from .redaction import redact
-from .replacing import happened_order, is_later, moment, session_times
+from .replacing import happened_order, is_later, may_be_past, moment, session_times
 from .repos import canonical_repo
 from .search import VectorIndex, normalized, passages, related, rrf
 from .session_schema import migrate as migrate_session_search
@@ -106,6 +106,7 @@ class Memory:
         self.path = Path(path)
         self.embedder, self.vectors = None, VectorIndex()
         self.company_provider_approved = False
+        self.piece_limits = {}  # source id -> piece size, for texts that are partly read: a success clears the error that says it
         self._versions = itertools.count(1)  # next() is atomic, unlike += from several threads
         self._vector_version = 0
         self._local = threading.local()
@@ -182,14 +183,18 @@ class Memory:
                 );
                 CREATE TABLE IF NOT EXISTS entity_redirects (from_key TEXT PRIMARY KEY, to_key TEXT NOT NULL, created_at TEXT NOT NULL);
             """)
-            # replacements: why a fact replaced another; undoing deletes the row. restored_facts: what the owner
-            # made current again. replacement_checks: how long the model took to answer, without any content.
+            # replacements: why a fact replaced another; undoing deletes the row. replacement_sources: the session that
+            # led to it; a table of its own, because earlier versions write rows of four values to `replacements`.
+            # restored_facts: what the owner made current again. replacement_checks: how long the model took to answer, without any content.
             # `IF NOT EXISTS` and no new schema version: the previous release ignores these tables, so it can still open the file.
             database.executescript("""
                 CREATE TABLE IF NOT EXISTS replacements (
                     fact_id TEXT PRIMARY KEY REFERENCES facts(id) ON DELETE CASCADE,
                     old_id TEXT NOT NULL REFERENCES facts(id) ON DELETE CASCADE,
                     reason TEXT, replaced_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS replacement_sources (
+                    fact_id TEXT PRIMARY KEY REFERENCES facts(id) ON DELETE CASCADE, old_id TEXT NOT NULL, source_id TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS restored_facts (
                     fact_id TEXT PRIMARY KEY REFERENCES facts(id) ON DELETE CASCADE, restored_at TEXT NOT NULL
@@ -681,6 +686,12 @@ class Memory:
                              (str(error)[:500], attempts, retry_at, source_id))
 
     @staticmethod
+    def _said_at(source, end):
+        """When the piece up to `end` was said: its last message, or the text's arrival if that is earlier or no time is given."""
+        said, arrived = session_times(source["text"], source["processed"], end), moment(source["recorded_at"])
+        return min(time for time in (said and said[1], arrived, datetime.now(timezone.utc)) if time)
+
+    @staticmethod
     def _said_later(database, fact, source_id, text, start, end):
         """Whether text[start:end] was said after everything that stated `fact`. None when a time is missing."""
         others = database.execute(
@@ -703,6 +714,8 @@ class Memory:
         compared, because restating a fact with a newer date gives it a new row."""
         if database.execute("SELECT 1 FROM restored_facts r JOIN facts f ON f.id = r.fact_id WHERE f.scope_id = ? AND f.text = ? COLLATE NOCASE",
                             (old["scope_id"], old["text"])).fetchone():
+            return False
+        if may_be_past(fact["text"], fact.get("occurred_at")):
             return False
         same_topic = bool(topic) and topic == normalize_topic(old["topic"])
         happened = happened_order(fact.get("occurred_at"), old["occurred_at"])
@@ -729,21 +742,171 @@ class Memory:
                         found.append((index, dict(old)))
         return found
 
+    @staticmethod
+    def _stated_after(database, fact_id, source_id, said):
+        """A source that stated the fact in a session begun after the time `said`, or that is the owner's later correction."""
+        for row in database.execute("SELECT s.id, s.agent, s.recorded_at FROM fact_sources fs JOIN sources s ON s.id = fs.source_id "
+                                    "WHERE fs.fact_id = ? AND s.id != ? ORDER BY s.recorded_at DESC", (fact_id, source_id)).fetchall():
+            stated = moment(row["recorded_at"])
+            if not stated or stated <= said:
+                continue  # it arrived before that time, so it cannot have begun after it: no need to load its text
+            if row["agent"] != "owner":
+                text = database.execute("SELECT text FROM sources WHERE id = ?", (row["id"],)).fetchone()["text"]
+                stated = (session_times(text) or (None,))[0]
+            if stated and stated > said:
+                return row["id"]
+        return None
+
+    def _newer_facts(self, database, source_id, source, fact, end, named=None):
+        """(current fact, the later session that stated it) for facts that may have replaced this one already: those of the
+        same topic, and under any topic the fact `named` that the model took this one to replace, not knowing which is older."""
+        text, said = redact(fact["text"].strip()), session_times(source["text"], source["processed"], end)
+        topic = self._redirect(database, normalize_topic(fact.get("topic")), source["scope_id"])
+        if not said or fact.get("kind") in ("problem", "fix"):
+            return
+        if database.execute(f"SELECT 1 FROM facts f WHERE f.scope_id = ? AND f.project_id IS ? AND f.text = ? COLLATE NOCASE "
+                            f"AND ({CURRENT} OR f.id IN (SELECT fact_id FROM restored_facts))", (source["scope_id"], source["project_id"], text)).fetchone():
+            return  # stored already, under any topic, also when the owner restored it
+        rows = database.execute(f"SELECT * FROM facts f WHERE f.scope_id = ? AND f.project_id IS ? AND (f.topic = ? OR f.id = ?) AND f.kind NOT IN ('problem', 'fix') "
+                                f"AND {CURRENT} ORDER BY f.id IS ? DESC, f.recorded_at DESC",
+                                (source["scope_id"], source["project_id"], topic, named, named)).fetchall()
+        if self._replaced_before(database, source_id, source, text, end):
+            return  # known to be old
+        for row in rows:
+            if may_be_past(row["text"], row["occurred_at"]):
+                continue
+            stated = self._stated_after(database, row["id"], source_id, said[1])
+            if stated and happened_order(row["occurred_at"], fact.get("occurred_at")) != -1 and self._room_below(database, row["id"], source_id, source, end):
+                yield row, stated
+
+    def outdated(self, source_id, facts, end=None, limit=3):
+        """(index, newer fact) for up to `limit` newer facts that may have replaced each fact of a private text read late."""
+        found = []
+        with self.connect() as database:
+            source = database.execute("SELECT text, scope_id, project_id, processed FROM sources WHERE id = ?", (source_id,)).fetchone()
+            for index, fact in enumerate(facts if source else []):
+                if isinstance(fact, dict) and isinstance(fact.get("text"), str):
+                    named = fact["supersedes"] if isinstance(fact.get("supersedes"), str) else None
+                    found += [(index, dict(newer)) for newer, _ in itertools.islice(self._newer_facts(database, source_id, source, fact, end, named), limit)]
+        return found
+
     def count_check(self, pairs, approved, seconds, error):
         with self.connect() as database:
             database.execute("INSERT INTO replacement_checks VALUES (?, ?, ?, ?, ?)", (timestamp(), pairs, approved, round(seconds, 2), error))
 
     @staticmethod
-    def _link_stored(database, stored_id, old_id):
-        """Let a fact that is already stored replace `old_id`. False when it already replaced another one."""
+    def _first_copy(database, stored_id):
+        """The oldest copy of a stored statement, the one that can replace another fact, and the other fact it already replaced or None."""
         first = database.execute("SELECT id, text, supersedes FROM facts WHERE id = ?", (stored_id,)).fetchone()
         while first["supersedes"]:  # back through copies of the same statement with older dates
             before = database.execute("SELECT id, text, supersedes FROM facts WHERE id = ?", (first["supersedes"],)).fetchone()
             if before["text"].lower() != first["text"].lower():
-                return False
+                break
             first = before
-        database.execute("UPDATE facts SET supersedes = ? WHERE id = ?", (old_id, first["id"]))
-        return first["id"]
+        return first["id"], first["supersedes"]
+
+    def _room_below(self, database, stored_id, source_id, source, end):
+        """Whether a fact from this piece can become the one that `stored_id` replaced: nothing is there yet, or something certainly older."""
+        _, replaced = self._first_copy(database, stored_id)
+        return not replaced or self._said_later(database, {"id": replaced}, source_id, source["text"], source["processed"], end) is True
+
+    def _link_stored(self, database, stored_id, old_id):
+        """Let a fact that is already stored replace `old_id`. None when it already replaced another one."""
+        first, replaced = self._first_copy(database, stored_id)
+        if replaced:
+            return None
+        database.execute("UPDATE facts SET supersedes = ? WHERE id = ?", (old_id, first))
+        return first
+
+    def _link_late(self, database, stored_id, late_id):
+        """Let a stored fact replace one that was read late. What it replaced so far becomes what the late one replaced,
+        with the same reason and the same session behind it. None when the late one replaced something else itself."""
+        first, replaced = self._first_copy(database, stored_id)
+        if replaced:
+            if database.execute("SELECT supersedes FROM facts WHERE id = ?", (late_id,)).fetchone()["supersedes"]:
+                return None
+            database.execute("UPDATE facts SET supersedes = ? WHERE id = ?", (replaced, late_id))
+            for table in ("replacements", "replacement_sources"):
+                database.execute(f"UPDATE {table} SET fact_id = ? WHERE fact_id = ?", (late_id, first))
+        database.execute("UPDATE facts SET supersedes = ? WHERE id = ?", (late_id, first))
+        return first
+
+    @staticmethod
+    def _note_replacement(database, fact_id, old_id, reason, source_id):
+        database.execute("INSERT INTO replacements VALUES (?, ?, ?, ?)", (fact_id, old_id, redact(reason) if reason else None, timestamp()))
+        database.execute("INSERT OR REPLACE INTO replacement_sources VALUES (?, ?, ?)", (fact_id, old_id, source_id))
+
+    @staticmethod
+    def _take_back_replacements(database, source_id):
+        """Forget the replacements that a source led to, before it is deleted.
+
+        The old fact becomes current again, unless something else has replaced the new fact since."""
+        for row in database.execute("SELECT r.fact_id FROM replacements r JOIN replacement_sources rs ON rs.fact_id = r.fact_id AND rs.old_id = r.old_id "
+                                    "WHERE rs.source_id = ? ORDER BY r.rowid DESC", (source_id,)).fetchall():
+            database.execute("DELETE FROM replacements WHERE fact_id = ?", (row["fact_id"],))
+            database.execute("DELETE FROM replacement_sources WHERE fact_id = ?", (row["fact_id"],))
+            last = row["fact_id"]
+            while last:  # forward through newer copies of the same statement
+                fact, last = last, None
+                following = database.execute("SELECT child.id, child.text = f.text COLLATE NOCASE AS same FROM facts child JOIN facts f ON f.id = child.supersedes "
+                                             "WHERE f.id = ?", (fact,)).fetchone()
+                if following and following["same"]:
+                    last = following["id"]
+            if not following:
+                database.execute("UPDATE facts SET supersedes = NULL WHERE id = ?", (row["fact_id"],))
+
+    @staticmethod
+    def _said_last(database, fact_id):
+        """When a private statement was last made, by any session or by the owner, in any copy of it. None when a time is missing."""
+        rows = database.execute("SELECT s.agent, s.text, s.recorded_at FROM facts f JOIN facts same ON same.scope_id = f.scope_id AND same.project_id IS f.project_id "
+                                "AND same.text = f.text COLLATE NOCASE JOIN fact_sources fs ON fs.fact_id = same.id JOIN sources s ON s.id = fs.source_id "
+                                "WHERE f.id = ?", (fact_id,)).fetchall()
+        times = [moment(row["recorded_at"]) if row["agent"] == "owner" else (session_times(row["text"]) or (None, None))[1] for row in rows]
+        return max(times) if times and all(times) else None
+
+    def _take_back_if_older(self, database, fact_id):
+        """After a session was deleted: a fact that is now only stated before the one it replaced no longer replaces it."""
+        first, replaced = self._first_copy(database, fact_id)
+        said, before = (self._said_last(database, first), self._said_last(database, replaced)) if replaced else (None, None)
+        if said and before and before > said:
+            database.execute("UPDATE facts SET supersedes = NULL WHERE id = ?", (first,))
+            for table in ("replacements", "replacement_sources"):
+                database.execute(f"DELETE FROM {table} WHERE fact_id = ?", (first,))
+
+    @staticmethod
+    def _keep_shown(database, fact):
+        """After the restored `fact` was deleted: when every other copy of the statement is replaced, make the newest current."""
+        copies = database.execute(
+            "SELECT child.id AS next, child.text = f.text COLLATE NOCASE AS same FROM facts f LEFT JOIN facts child ON child.supersedes = f.id "
+            "WHERE f.scope_id = ? AND f.project_id IS ? AND f.text = ? COLLATE NOCASE ORDER BY f.recorded_at DESC",
+            (fact["scope_id"], fact["project_id"], fact["text"])).fetchall()
+        hidden_by = [copy["next"] for copy in copies if copy["next"] and not copy["same"]]
+        if hidden_by and all(copy["next"] for copy in copies):
+            database.execute("UPDATE facts SET supersedes = NULL WHERE id = ?", (hidden_by[0],))
+            for table in ("replacements", "replacement_sources"):
+                database.execute(f"DELETE FROM {table} WHERE fact_id = ?", (hidden_by[0],))
+
+    @staticmethod
+    def _hand_on_reason(database, fact_id, replaced):
+        """Before a fact is deleted: whatever follows it now follows what it had replaced, and keeps a reason for that."""
+        for child in database.execute("SELECT id FROM facts WHERE supersedes = ?", (fact_id,)).fetchall():
+            own = database.execute("SELECT 1 FROM replacements WHERE fact_id = ? AND old_id = ?", (child["id"], fact_id)).fetchone()
+            for table in ("replacements", "replacement_sources"):
+                if own and replaced:
+                    database.execute(f"UPDATE {table} SET old_id = ? WHERE fact_id = ?", (replaced, child["id"]))
+                elif not own:  # a newer copy of the same statement
+                    database.execute(f"DELETE FROM {table} WHERE fact_id = ?", (child["id"],))
+                    database.execute(f"UPDATE {table} SET fact_id = ? WHERE fact_id = ? AND old_id IS ?", (child["id"], fact_id, replaced))
+
+    def _replaced_before(self, database, source_id, source, text, end):
+        """The replaced fact with this very text, when this piece was said before what replaced it: old news, not a change back."""
+        rows = database.execute(
+            "SELECT f.id, child.id AS next FROM facts f JOIN facts child ON child.supersedes = f.id AND child.scope_id = f.scope_id "
+            "WHERE f.scope_id = ? AND f.project_id IS ? AND f.text = ? COLLATE NOCASE", (source["scope_id"], source["project_id"], text)).fetchall()
+        for row in rows:
+            if self._said_later(database, {"id": row["next"]}, source_id, source["text"], source["processed"], end) is False:
+                return row["id"]
+        return None
 
     def undo_replacement(self, fact_id):
         """Make the fact that `fact_id` replaced current again, beside it, and keep it from being replaced
@@ -762,14 +925,23 @@ class Memory:
             database.execute("UPDATE facts SET supersedes = NULL WHERE id = ?", (fact_id,))
             database.execute("DELETE FROM replacements WHERE fact_id = ?", (fact_id,))
             database.execute("INSERT OR IGNORE INTO restored_facts VALUES (?, ?)", (row["supersedes"], timestamp()))
+            # An unclear session may have brought the same statement back already: make them versions of one fact.
+            copy = database.execute(f"SELECT f.id FROM facts f JOIN facts old ON old.id = ? WHERE f.scope_id = old.scope_id AND f.project_id IS old.project_id "
+                                    f"AND f.id != old.id AND f.text = old.text COLLATE NOCASE AND f.kind NOT IN ('problem', 'fix') AND {CURRENT}", (row["supersedes"],)).fetchone()
+            restored = row["supersedes"]
+            if copy and not self._link_stored(database, restored, copy["id"]) and self._link_stored(database, copy["id"], restored):
+                restored = copy["id"]
             self._sync_index(database)
-            return row["supersedes"]
+            return restored
 
-    def apply(self, source_id, facts, processed=None, scope_id=None, reasons=None):
+    def apply(self, source_id, facts, processed=None, scope_id=None, reasons=None, replaced_by=None):
         """Store facts for a source and finish it.
 
         `reasons` holds, for each fact, why the replacement it proposes was confirmed. Without a
         reason a private fact can only replace one with the same topic.
+
+        `replaced_by` maps the index of a private fact to (id of a newer fact, reason): what a text
+        read late says was confirmed to be out of date, so it is stored as already replaced.
 
         `processed` says how many characters of its text have been extracted so far; until that
         covers the whole text the source stays pending and resumes from there.
@@ -784,7 +956,7 @@ class Memory:
                 raise ValueError("supersedes must be a fact id")
         with self.connect() as database:
             database.execute("BEGIN IMMEDIATE")
-            source = database.execute("SELECT status, text, scope_id, author_id, project_id, processed FROM sources WHERE id = ?", (source_id,)).fetchone()
+            source = database.execute("SELECT status, text, scope_id, author_id, project_id, processed, recorded_at FROM sources WHERE id = ?", (source_id,)).fetchone()
             if source is None:
                 raise ValueError("unknown source")
             source_scope = source["scope_id"]
@@ -794,6 +966,7 @@ class Memory:
                 return
             company, author = source_scope == "company", source["author_id"]
             members = self._members(database) if company else []
+            said_at, newer = None if company else self._said_at(source, processed), {}
             for index, fact in enumerate(facts):
                 content = redact(fact["text"].strip())
                 named = redact(fact["topic"]) if isinstance(fact.get("topic"), str) else None
@@ -829,6 +1002,9 @@ class Memory:
                         predecessor_id = None
                 elif not self._may_replace(database, source_id, source, fact, topic, predecessor, processed):
                     predecessor_id = None
+                if index in (replaced_by or {}) and not company:  # looked up again: things may have changed during the request
+                    wanted, why = replaced_by[index]
+                    newer.update({index: (row["id"], stated, why) for row, stated in self._newer_facts(database, source_id, source, fact, processed, wanted) if row["id"] == wanted})
                 kind, status = fact.get("kind") or "fact", fact.get("status")
                 if predecessor and predecessor["kind"] in ("problem", "fix"):
                     predecessor_id = None  # extraction never replaces these; people correct or resolve them
@@ -838,8 +1014,13 @@ class Memory:
                     if replacing_id and replacing_id != existing["id"] and existing["kind"] not in ("problem", "fix"):
                         linked = self._link_stored(database, existing["id"], replacing_id)
                         if linked:
-                            database.execute("INSERT INTO replacements VALUES (?, ?, ?, ?)", (linked, replacing_id, redact(reason) if reason else None, timestamp()))
+                            self._note_replacement(database, linked, replacing_id, reason, source_id)
                     predecessor_id = replacing_id = None
+                if not existing and not company:
+                    past = self._replaced_before(database, source_id, source, content, processed)
+                    if past:
+                        database.execute("INSERT OR IGNORE INTO fact_sources(scope_id, fact_id, source_id) VALUES (?, ?, ?)", (source_scope, past, source_id))
+                        continue
                 if existing:
                     existing_time = event_time(existing["occurred_at"])
                     if not new_time or (existing_time and new_time <= existing_time):
@@ -860,7 +1041,8 @@ class Memory:
                         source_scope,
                         content,
                         fact.get("occurred_at"),
-                        timestamp(),
+                        # Newest first means said last, not read last. The microseconds keep the order within one text.
+                        (said_at + timedelta(microseconds=source["processed"] + index)).isoformat() if said_at else timestamp(),
                         source_id,
                         predecessor_id,
                         topic,
@@ -872,8 +1054,12 @@ class Memory:
                 )
                 database.execute("INSERT INTO fact_sources(scope_id, fact_id, source_id) VALUES (?, ?, ?)", (source_scope, fact_id, source_id))
                 if replacing_id:
-                    database.execute("INSERT INTO replacements VALUES (?, ?, ?, ?)",
-                                     (fact_id, replacing_id, redact(reason) if reason else None, timestamp()))
+                    self._note_replacement(database, fact_id, replacing_id, reason, source_id)
+                if index in newer:
+                    replacing, stated, why = newer[index]
+                    linked = self._link_late(database, replacing, fact_id)
+                    if linked:  # taken back when the later session is deleted
+                        self._note_replacement(database, linked, fact_id, why, stated)
             size = len(source["text"])  # not SQL length(), which stops at a NUL character
             self._sync_index(database)
             finished = processed is None or processed >= size
@@ -1374,7 +1560,11 @@ class Memory:
                 "SELECT 1 FROM sources WHERE id = ? AND scope_id = ?", (source_id, require_scope(scope_id))
             ).fetchone():
                 return
+            stated = [row["id"] for row in database.execute(
+                "SELECT DISTINCT same.id FROM fact_sources fs JOIN facts f ON f.id = fs.fact_id JOIN facts same ON same.scope_id = f.scope_id "
+                "AND same.project_id IS f.project_id AND same.text = f.text COLLATE NOCASE WHERE fs.source_id = ? AND f.scope_id = ?", (source_id, DEFAULT_SCOPE))]
             database.execute("DELETE FROM fact_sources WHERE source_id = ?", (source_id,))
+            self._take_back_replacements(database, source_id)
             for row in database.execute("SELECT id FROM facts WHERE source_id = ?", (source_id,)).fetchall():
                 alternative = database.execute("SELECT source_id FROM fact_sources WHERE fact_id = ? ORDER BY source_id LIMIT 1", (row["id"],)).fetchone()
                 if alternative:
@@ -1382,8 +1572,18 @@ class Memory:
                     continue
                 # Read the live predecessor: an earlier iteration may have deleted the original one.
                 supersedes = database.execute("SELECT supersedes FROM facts WHERE id = ?", (row["id"],)).fetchone()["supersedes"]
+                shown = database.execute(f"SELECT f.* FROM facts f JOIN restored_facts r ON r.fact_id = f.id WHERE f.id = ? AND {CURRENT}", (row["id"],)).fetchone()
+                self._hand_on_reason(database, row["id"], supersedes)
                 database.execute("UPDATE facts SET supersedes = ? WHERE supersedes = ?", (supersedes, row["id"]))
+                # What the owner restored stays protected through any other copy of the same statement.
+                database.execute("INSERT OR IGNORE INTO restored_facts SELECT other.id, r.restored_at FROM restored_facts r JOIN facts f ON f.id = r.fact_id "
+                                 "JOIN facts other ON other.scope_id = f.scope_id AND other.id != f.id AND other.text = f.text COLLATE NOCASE WHERE f.id = ?", (row["id"],))
                 database.execute("DELETE FROM facts WHERE id = ?", (row["id"],))
+                if shown:
+                    self._keep_shown(database, shown)
+            for fact_id in stated:
+                if database.execute("SELECT 1 FROM facts WHERE id = ?", (fact_id,)).fetchone():
+                    self._take_back_if_older(database, fact_id)
             database.execute("DELETE FROM sources WHERE id = ?", (source_id,))
             self._sync_index(database)
 

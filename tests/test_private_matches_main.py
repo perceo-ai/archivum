@@ -155,10 +155,12 @@ def test_private_prompt_dedup_capture_pause_and_recall_match_pinned_baseline(tmp
     baseline = run_probe(materialize_private_baseline(tmp_path), tmp_path / "baseline-run")
     current = run_probe(os.getcwd(), tmp_path / "current-run")
 
-    # The prompt's rule for replacing a fact was changed on purpose; everything before it is as pinned.
+    # The answer format and the rule for replacing a fact were changed on purpose; everything before them is as pinned.
     old_prompt, new_prompt = baseline["prompt"].pop("system"), current["prompt"].pop("system")
-    before = old_prompt[: old_prompt.index("Only supersede when")]
-    assert new_prompt.startswith(before + "Set supersedes when")
+    before = old_prompt[: old_prompt.index("Return JSON")]
+    assert new_prompt.startswith(before + "Return JSON on one line")
+    topics = old_prompt[old_prompt.index(" is a specific lowercase key") : old_prompt.index("If no specific key fits")]
+    assert topics in new_prompt
     assert current == baseline
 
 

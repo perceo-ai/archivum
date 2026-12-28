@@ -63,6 +63,22 @@ DATA_RUN = re.compile(r"(?:data:[\w.+/-]+;base64,)?(?:(?<![A-Za-z0-9+/_=-])|(?<=
 DATA_LINES = re.compile(r"(?:data:[\w.+/-]+;base64,\s*)?(?<![A-Za-z0-9+/=])(?:[A-Za-z0-9+/]{60,200}={0,2}\r?\n){10,}(?:[A-Za-z0-9+/]+={0,2})?")
 
 
+def typed_during_turn(line):
+    """The line itself, or a message the person typed while the agent worked, as the ordinary message it would have been.
+
+    Claude Code records those only as an attachment. Messages from other agents and notices stay out."""
+    if b'"queued_command"' not in line:
+        return line
+    record = json.loads(line)
+    sent = record.get("attachment") if isinstance(record, dict) and record.get("type") == "attachment" else None
+    if not isinstance(sent, dict) or sent.get("type") != "queued_command" or sent.get("commandMode") != "prompt" or sent.get("isMeta") or record.get("isMeta"):
+        return line
+    origin = sent.get("origin")  # an app that hosts the agent gives none
+    if origin is not None and not (isinstance(origin, dict) and origin.get("kind") == "human"):
+        return line
+    return json.dumps({"type": "user", "timestamp": record.get("timestamp"), "message": {"role": "user", "content": sent.get("prompt")}}).encode()
+
+
 def read_record(transcript):
     """(record, whether it is oversized). An empty record that is oversized was too large to hold;
     one without its line end is still being written."""
@@ -323,7 +339,7 @@ class Spool:
                     passed = passed or oversized
                     line = readable(line)
                     try:
-                        line = without_data(line) if oversized else line
+                        line = typed_during_turn(without_data(line) if oversized else line)
                         text = extract_line(line, redact_content=False)
                     except Exception:  # its line is complete, so it stays unreadable: it must not hold up the rest
                         unreadable += 1
@@ -543,7 +559,7 @@ def last_reply(path):
         return None
     for line in reversed(lines):
         try:
-            text = extract_line(line, redact_content=False)
+            text = extract_line(typed_during_turn(line), redact_content=False)
         except (ValueError, AttributeError):  # cut off, still being written, or not a message
             continue
         if text:
