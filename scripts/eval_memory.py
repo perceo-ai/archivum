@@ -171,35 +171,38 @@ def evaluate(template, folder, cases, live=None, seconds=None):
     return rows, failed, left_out
 
 
-CHANGES_NEEDED = 5  # of the 7 real changes: a model that never says yes is safe but useless
+CHANGES_NEEDED = 10  # of the 14 real changes: a model that never says yes is safe but useless
+TRIES = 4  # for each pair, while requests fail or answers are missing
 
 
 def judge_pairs(live, size, pause=0):
     """The model's answers on pairs of facts where it is known whether the new one replaces the old.
-    True when it never replaced a fact that is still true and found enough of the real changes.
+    True when it judged every fact that is still true, replaced none of them and found enough of the real changes.
     `size` is how many pairs one request asks about, `pause` the seconds between requests."""
-    pairs, wrong, unanswered = json.loads(PAIRS.read_text()), {True: [], False: []}, 0
-    unjudged = 0  # true facts in failed requests: kept, but the model did not decide it
-    for start in range(0, len(pairs), size):
-        group = pairs[start:start + size]
-        time.sleep(pause if start else 0)
-        try:
-            reasons = live.confirm([{name: pair[name] for name in ("old", "old_date", "new", "new_date")} for pair in group])
-        except Exception as error:  # as on the server, both facts would stay
-            reasons, unanswered = [None] * len(group), unanswered + 1
-            unjudged += sum(not pair["replaces"] for pair in group)
-            print(f"request failed: {type(error).__name__}", flush=True)
-        for pair, reason in zip(group, reasons):
-            if bool(reason) != pair["replaces"]:
-                wrong[pair["replaces"]].append(f"{pair['old']} -> {pair['new']} ({reason})")
-    changes = sum(pair["replaces"] for pair in pairs)
-    found, passed = changes - len(wrong[True]), not wrong[False] and changes - len(wrong[True]) >= CHANGES_NEEDED
-    print(f"{'PASS' if passed else 'FAIL'}: true facts wrongly replaced {len(wrong[False])} of {len(pairs) - changes} (none allowed; {unjudged} not judged); "
-          f"real changes found {found} of {changes} (at least {CHANGES_NEEDED} needed)")
-    for name, lines in (("wrongly replaced", wrong[False]), ("missed", wrong[True])):
-        for line in lines:
-            print(f"  {name}: {line}")
-    print(f"{len(live.checks)} requests of up to {size} pairs, {unanswered} failed, seconds each: {' '.join(f'{seconds:.1f}' for seconds in live.checks)}", flush=True)
+    pairs, reasons, failed = json.loads(PAIRS.read_text()), {}, 0
+    for attempt in range(TRIES):
+        waiting = [number for number in range(len(pairs)) if reasons.get(number) is None]
+        for start in range(0, len(waiting), size):
+            group = waiting[start:start + size]
+            time.sleep(pause)
+            try:
+                answers = live.confirm([{name: pairs[number][name] for name in ("old", "old_date", "new", "new_date")} for number in group])
+                reasons.update(zip(group, answers))
+            except Exception as error:
+                failed += 1
+                print(f"request failed: {type(error).__name__}", flush=True)
+    changes = {number for number, pair in enumerate(pairs) if pair["replaces"]}
+    approved = {number for number, reason in reasons.items() if reason}
+    unjudged = {number for number in range(len(pairs)) if reasons.get(number) is None}
+    kept, lost, found = len(pairs) - len(changes), approved - changes, approved & changes
+    passed = not lost and not unjudged - changes and len(found) >= CHANGES_NEEDED
+    print(f"{'PASS' if passed else 'FAIL'}: true facts wrongly replaced {len(lost)} of {kept} (none allowed), not judged {len(unjudged - changes)} (none allowed); "
+          f"real changes found {len(found)} of {len(changes)} (at least {CHANGES_NEEDED} needed), not judged {len(unjudged & changes)}")
+    # An approval whose reason says that something still holds is a mistake no code can see, so all are printed.
+    for name, numbers in (("wrongly replaced", lost), ("not judged", unjudged), ("missed", changes - approved - unjudged), ("approved", found)):
+        for number in sorted(numbers):
+            print(f"  {name}: {pairs[number]['old']} -> {pairs[number]['new']} ({reasons.get(number)})")
+    print(f"{len(live.checks)} requests of up to {size} pairs, {failed} failed, seconds each: {' '.join(f'{seconds:.1f}' for seconds in live.checks)}", flush=True)
     return passed
 
 

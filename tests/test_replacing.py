@@ -145,11 +145,46 @@ def test_deleting_a_source_deletes_the_reason_and_restores_the_older_fact(memory
 def test_an_answer_must_name_both_facts_and_give_a_reason():
     good = {"n": 1, "old": "tide app on basalt", "new": "tide app on juniper", "lost": [], "why": "It moved.", "replaces": True}
     assert read_answers({"answers": [good]}, 1) == ["Old: tide app on basalt. New: tide app on juniper. It moved."]
-    for change in ({"old": ""}, {"new": None}, {"why": " "}, {"lost": ["at most 2 GB each"]}, {"lost": None}, {"lost": ""}, {"replaces": False}, {"replaces": "true"}, {"n": 2}, {"n": "1"}):
-        assert read_answers({"answers": [{**good, **change}]}, 1) == [None]
+    for change in ({"old": ""}, {"new": None}, {"why": " "}, {"lost": None}, {"lost": ""}, {"replaces": "true"}, {"n": 2}, {"n": "1"}):
+        assert read_answers({"answers": [{**good, **change}]}, 1) == [None]  # no readable answer
+    for change in ({"lost": ["at most 2 GB each"]}, {"lost": [""]}, {"replaces": False}):
+        assert read_answers({"answers": [{**good, **change}]}, 1) == [""]  # both facts stay
     assert read_answers({"answers": [good, {**good, "replaces": False}]}, 1) == [None]
     assert read_answers({"answers": [{name: value for name, value in good.items() if name != "lost"}]}, 1) == [None]
     assert read_answers({"answers": [good]}, 2) == ["Old: tide app on basalt. New: tide app on juniper. It moved.", None]
+
+
+@pytest.mark.parametrize("fence", ["{}", "```json\n{}\n```", "Here it is: {}"])
+def test_an_answer_that_gives_a_name_twice_is_not_read(monkeypatch, fence):
+    first = '{"n": 1, "old": "a", "new": "b", "lost": ["at most 2 GB each"], "lost": [], "why": "It moved.", "replaces": true}'
+    second = '{"n": 2, "old": "c", "new": "d", "lost": [], "why": "It moved.", "replaces": true}'
+    content = fence.replace("{}", '{"answers": [' + first + ", " + second + "]}")
+    monkeypatch.setattr(httpx, "post", lambda url, **kwargs: httpx.Response(200, json={"choices": [{"message": {"content": content}}]}, request=httpx.Request("POST", url)))
+    pair = {"old": "a", "old_date": None, "new": "b", "new_date": None}
+    assert Extractor("https://provider.example/v1", "test", "model").confirm([pair, pair]) == [None, "Old: c. New: d. It moved."]
+
+
+def test_many_replacements_are_asked_in_small_requests_and_a_failure_keeps_only_its_own(memory):
+    olds = [{**OLD, "text": f"Boat {n} lies at pier {n}", "topic": f"project:boat-{n}:pier"} for n in range(11)]
+    news = [{**NEW, "text": f"Boat {n} lies at the new quay", "topic": f"project:boat-{n}:quay"} for n in range(11)]
+
+    class Many(Model):
+        def __call__(self, text, candidates):
+            known = {fact["text"]: fact["id"] for fact in candidates}
+            return [{**new, "supersedes": known[old["text"]]} for old, new in zip(olds, news)]
+
+        def confirm(self, pairs):
+            self.asked.append(len(pairs))
+            if len(self.asked) == 2:
+                raise httpx.ReadTimeout("slow")
+            return ["It moved."] * len(pairs)
+    memory.apply(memory.capture("claude", "old", session("2026-03-04T09:00:00Z")), olds)
+    model = add(memory, "new", "2026-03-04T18:00:00Z", Many(NEW))
+    assert model.asked == [4, 4, 2]  # ten at most; the eleventh keeps both facts
+    left = {fact["text"] for fact in memory.recall(limit=50)} & {old["text"] for old in olds}
+    assert left == {olds[n]["text"] for n in (4, 5, 6, 7, 10)}
+    with memory.connect() as database:
+        assert [tuple(row) for row in database.execute("SELECT pairs, approved, error FROM replacement_checks")] == [(4, 4, None), (4, 0, "ReadTimeout"), (2, 2, None)]
 
 
 def test_the_check_sends_only_the_two_facts(monkeypatch):
