@@ -304,3 +304,121 @@ def test_agents_messages_are_found_in_time_that_grows_with_length_only(part):
     began = time.process_time()
     assert not is_from_agents(turn(("user", part * (300000 // len(part)))))
     assert time.process_time() - began < 2
+
+
+# Facts from before rules were credited to who gave them say "The owner" also when a manager gave them. The check that asks
+# whether the new fact replaces the old one would take them for two people, so it sees both under one name.
+
+class Asked(Model):
+    """Notes what the check is shown, and answers yes."""
+
+    def __init__(self, fact, shown):
+        super().__init__(fact)
+        self.shown = shown
+
+    def confirm(self, pairs):
+        self.shown += [(pair["old"], pair["new"]) for pair in pairs]
+        return super().confirm(pairs)
+
+
+OWNERS_FORM, NEW_FORM = OWNERS["text"], "Willow wants Tidepool deployed whenever the checks are green."
+AS_WILLOWS = "Willow" + OWNERS_FORM.removeprefix("The owner")
+
+
+def ask(memory, day, message, fact, reply="Done."):
+    pairs = []
+    memory.capture("claude", str(day), f"[2026-08-{day:02}T10:00:00.000Z] user: {message}\n[2026-08-{day:02}T10:01:00.000Z] assistant: {reply}")
+    process_pending(memory, Asked({**fact, "occurred_at": f"2026-08-{day:02}"}, pairs))
+    return pairs
+
+
+def test_the_check_sees_a_managers_old_and_new_rule_under_one_name(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    store(memory, 1, MANAGER, OWNERS)
+    assert ask(memory, 2, MANAGER, FREELY) == [(AS_WILLOWS, NEW_FORM)]
+    assert shown(memory) == {NEW_FORM}
+    assert OWNERS_FORM in {fact["text"] for fact in memory.history()}  # what is stored keeps its words
+
+
+def test_the_same_for_a_text_that_is_read_late(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    store(memory, 2, MANAGER, FREELY)
+    assert ask(memory, 1, MANAGER, OWNERS) == [(AS_WILLOWS, NEW_FORM)]
+    assert shown(memory) == {FREELY["text"]}
+
+
+def test_both_passed_on_by_the_same_manager(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    passed_on = MANAGER + " The owner said so."
+    store(memory, 1, passed_on, OWNERS)
+    assert ask(memory, 2, passed_on, FREELY) == [tuple(f"According to Willow, t{fact['text'][1:]}" for fact in (OWNERS, FREELY))]
+
+
+TWO = MANAGER + "\n[2026-08-01T10:00:30.000Z] user: From Berlin (agent manager). Yes."
+
+
+@pytest.mark.parametrize("first, reply, later", [
+    (PEER, "Done.", MANAGER),  # another sender
+    (MANAGER, "Done.", "From Willow Smith (agent manager). For Tidepool do it like this."),  # a longer name
+    (TWO, "Done.", MANAGER),  # two senders: it is not certain whose rule it is
+    ("From Berlin (agent manager). Yes.\n[2026-08-01T10:00:30.000Z] user: " + MANAGER, "Done.", MANAGER),
+    (MANAGER, "You chose in the dialog: Mondays only.", MANAGER),  # may be the owner's own decision
+    (RECOVERED + MANAGER, "Done.", MANAGER),  # may repeat what the owner said before
+    (MANAGER + " The owner said so.", "Done.", MANAGER),  # passed on for the owner, and now the manager's own
+    ("[Archductor] Sent by agent: unknown\n\nFor Tidepool do it like this.", "Done.", "[Archductor] Sent by agent: unknown\n\nFor Tidepool do it like this."),
+])
+def test_in_doubt_the_check_sees_the_stored_words(tmp_path, first, reply, later):
+    memory = Memory(tmp_path / "brain.sqlite")
+    store(memory, 1, first, OWNERS, reply)
+    assert [old for old, _ in ask(memory, 2, later, FREELY)] == [OWNERS_FORM]
+
+
+@pytest.mark.parametrize("copy", [MANAGER.replace("Willow", "Berlin"), MANAGER + " The owner said so."])
+def test_copies_that_differ_in_who_gave_them_are_shown_as_stored(tmp_path, copy):
+    memory = Memory(tmp_path / "brain.sqlite")
+    store(memory, 1, copy, OWNERS)
+    store(memory, 2, MANAGER, OWNERS)
+    assert {old for old, _ in ask(memory, 3, MANAGER, FREELY)} == {OWNERS_FORM}
+
+
+@pytest.mark.parametrize("day", [1, 2])
+def test_a_rule_with_the_owners_message_behind_any_copy_stays_the_owners(tmp_path, day):
+    memory = Memory(tmp_path / "brain.sqlite")
+    store(memory, day, THEMSELF, OWNERS)
+    store(memory, 3 - day, MANAGER, OWNERS)  # a copy with another date is a row of its own
+    assert ask(memory, 3, MANAGER, FREELY) == []  # not even asked, as before
+    assert shown(memory) == {OWNERS_FORM, NEW_FORM}
+
+
+def test_the_owners_own_change_and_plain_facts_are_shown_as_stored(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    store(memory, 1, MANAGER, OWNERS)
+    assert ask(memory, 2, THEMSELF, FREELY) == [(OWNERS_FORM, FREELY["text"])]
+    memory = Memory(tmp_path / "other.sqlite")
+    store(memory, 1, MANAGER, PLACE)
+    assert ask(memory, 2, MANAGER, MOVED) == [(PLACE["text"], MOVED["text"])]
+
+
+def test_a_correction_by_the_owner_is_shown_as_stored(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    store(memory, 1, MANAGER, FREELY)
+    [fact] = memory.recall(limit=100)
+    memory.correct(fact["id"], OWNERS_FORM)
+    assert all(old == OWNERS_FORM for old, _ in ask(memory, 2, MANAGER, FREELY)) and OWNERS_FORM in shown(memory)
+
+
+NAMED = {**OWNERS, "text": OWNERS["text"].replace("The owner", "The owner Berlin")}
+
+
+def test_a_person_the_model_names_is_not_taken_for_the_sender():
+    """The manager may have called the owner by name, so the wish is not certainly the manager's."""
+    [fact] = credited([NAMED], turn(("user", MANAGER)))
+    assert fact["text"] == "According to Willow, t" + NAMED["text"][1:]
+    [fact] = credited([{**NAMED, "text": NAMED["text"].replace("Berlin", "Willow")}], turn(("user", MANAGER)))
+    assert fact["text"] == AS_WILLOWS
+
+
+def test_the_check_shows_a_stored_rule_that_names_another_person_in_its_own_words(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    store(memory, 1, MANAGER, NAMED)
+    assert [old for old, _ in ask(memory, 2, MANAGER, FREELY)] == [NAMED["text"]]

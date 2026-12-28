@@ -249,6 +249,7 @@ def confirm_replacements(memory, extractor, source_id, facts, end):
     for start in range(0, len(asked), CHECKS_PER_REQUEST):
         group, pairs, answers = asked[start:start + CHECKS_PER_REQUEST], [], []
         for index, stored, read_late in group:
+            stored = {**stored, "text": memory.under_one_name(stored, facts[index]["text"].strip())}
             old, new = (facts[index], stored) if read_late else (stored, facts[index])
             pairs.append({"old": old["text"], "old_date": old.get("occurred_at"), "new": new["text"], "new_date": new.get("occurred_at")})
         started, failure = time.monotonic(), None
