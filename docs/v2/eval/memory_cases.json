@@ -1,0 +1,213 @@
+[
+ {"name": "release across topics", "goal": 1,
+  "sessions": [
+   {"at": "2026-03-01T10:00:00Z", "turns": [["user", "which paper kite version do I have"], ["assistant", "Paper Kite 3.1.0 is installed on your laptop walnut."]],
+    "reply": [{"text": "Paper Kite 3.1.0 is installed on the owner's laptop walnut.", "topic": "tool:paper-kite:version", "occurred_at": "2026-03-01"}]},
+   {"at": "2026-03-04T09:00:00Z", "turns": [["user", "update paper kite on my laptop"], ["assistant", "Done. The Paper Kite version installed on your laptop walnut is now 3.4.0."]],
+    "reply": [{"text": "The Paper Kite version installed on the owner's laptop walnut is 3.4.0.", "topic": "tool:paper-kite:version", "occurred_at": "2026-03-04", "replaces": "Paper Kite 3\\.1\\.0"}]},
+   {"at": "2026-03-04T18:00:00Z", "turns": [["user", "install the 4.0.2 release on my laptop please"], ["assistant", "Release 4.0.2 of the kite desktop app is installed on walnut and running. It replaced 3.4.0."]],
+    "reply": [{"text": "Release 4.0.2 of the Paper Kite desktop app is installed on the laptop walnut, replacing 3.4.0.", "topic": "project:kite-desktop:release-4-0-2-install-status", "occurred_at": "2026-03-04", "replaces": "Paper Kite version .*3\\.4\\.0"}]}],
+  "checks": [
+   {"recall": "Which Paper Kite version is installed on the owner's laptop right now?", "first": "4\\.0\\.2"},
+   {"replaced": "^(?!.*4\\.0\\.2).*3\\.4\\.0"},
+   {"replaced": "^(?!.*3\\.4\\.0).*3\\.1\\.0"},
+   {"history": "3\\.1\\.0"}]},
+
+ {"name": "service moved", "goal": 1,
+  "sessions": [
+   {"at": "2026-04-02T10:00:00Z", "turns": [["user", "where is tidepool running"], ["assistant", "Tidepool runs on the machine basalt, port 8600, from the checkout /srv/tidepool-old."]],
+    "reply": [{"text": "Tidepool runs on the machine basalt on port 8600 from the checkout /srv/tidepool-old.", "topic": "machine:basalt:tidepool-checkout", "occurred_at": "2026-04-02"}]},
+   {"at": "2026-05-10T10:00:00Z", "turns": [["user", "move tidepool off basalt to juniper"], ["assistant", "Tidepool now runs on juniper on port 8700 as a system service. The copy on basalt is stopped and removed."]],
+    "reply": [{"text": "Tidepool runs on the machine juniper on port 8700 as a system service; it no longer runs on basalt.", "topic": "project:tidepool:deploy-target", "occurred_at": "2026-05-10", "replaces": "machine basalt on port 8600"}]}],
+  "checks": [
+   {"recall": "Where does Tidepool run?", "first": "juniper"},
+   {"recall": "tidepool server address and port", "first": "8700"},
+   {"replaced": "8600"}]},
+
+ {"name": "deleted backup", "goal": 1,
+  "sessions": [
+   {"at": "2026-04-20T10:00:00Z", "turns": [["user", "how would I roll back orchard"], ["assistant", "Run rollback.sh in /opt/orchard; it restores the backup folder orchard-prev-0420."]],
+    "reply": [{"text": "An Orchard deploy is rolled back by running /opt/orchard/rollback.sh, which restores the backup orchard-prev-0420.", "topic": "project:orchard:rollback", "occurred_at": "2026-04-20"}]},
+   {"at": "2026-04-28T10:00:00Z", "turns": [["user", "clean up the old orchard backups"], ["assistant", "Deleted orchard-prev-0420, so rollback.sh no longer works. To roll back Orchard now, redeploy the previous git tag with deploy.sh <tag>."]],
+    "reply": [{"text": "The backup orchard-prev-0420 was deleted, so rollback.sh no longer works; Orchard is rolled back by redeploying the previous git tag with deploy.sh.", "topic": "project:orchard:backup-cleanup", "occurred_at": "2026-04-28", "replaces": "rolled back by running"}]}],
+  "checks": [
+   {"recall": "How do I roll back an Orchard deploy?", "first": "previous git tag|deploy\\.sh"},
+   {"replaced": "^(?!.*(deleted|no longer|removed)).*orchard-prev-0420"}]},
+
+ {"name": "undated old fact", "goal": 1,
+  "sessions": [
+   {"at": null, "turns": [["user", "Note: the Moonbase wiki is hosted at wiki.moonbase.example."]],
+    "reply": [{"text": "The Moonbase wiki is hosted at wiki.moonbase.example.", "topic": "project:moonbase:wiki-address", "occurred_at": null}]},
+   {"at": "2026-06-01T10:00:00Z", "turns": [["user", "the moonbase wiki moved, it is at docs.moonbase.example now, the old address is gone"], ["assistant", "Noted."]],
+    "reply": [{"text": "The Moonbase wiki is hosted at docs.moonbase.example; the old address is gone.", "topic": "project:moonbase:wiki-address", "occurred_at": "2026-06-01", "replaces": "wiki\\.moonbase\\.example"}]}],
+  "checks": [
+   {"recall": "What is the address of the Moonbase wiki?", "first": "docs\\.moonbase"},
+   {"replaced": "hosted at wiki\\.moonbase\\.example"}]},
+
+ {"name": "change the model did not link", "goal": 1,
+  "sessions": [
+   {"at": "2026-05-02T10:00:00Z", "turns": [["user", "what database does night train use"], ["assistant", "The Night Train database is Postgres 14 on marlin."]],
+    "reply": [{"text": "The Night Train database is Postgres 14 on marlin.", "topic": "project:night-train:database", "occurred_at": "2026-05-02"}]},
+   {"at": "2026-06-12T10:00:00Z", "turns": [["user", "upgrade the night train database"], ["assistant", "Upgraded. Night Train's database on marlin is now Postgres 16."]],
+    "reply": [{"text": "Night Train had its database on marlin upgraded and now uses Postgres 16.", "topic": "service:night-train-db:postgres-version", "occurred_at": "2026-06-12"}]}],
+  "checks": [{"recall": "Which Postgres version is the Night Train database on marlin?", "first": "Postgres 16"}]},
+
+ {"name": "permission count changed", "goal": 1,
+  "sessions": [
+   {"at": "2026-06-20T08:00:00Z", "turns": [["user", "who can export from copper kettle"], ["assistant", "No agent has the export permission in Copper Kettle."]],
+    "reply": [{"text": "No agent has the export permission in Copper Kettle.", "topic": "project:copper-kettle:permissions", "occurred_at": "2026-06-20"}]},
+   {"at": "2026-06-20T16:00:00Z", "turns": [["user", "give export to my three agents"], ["assistant", "Granted: three agents now have the export permission in Copper Kettle."]],
+    "reply": [{"text": "Three agents have the export permission in Copper Kettle.", "topic": "service:copper-kettle:agent-access", "occurred_at": "2026-06-20", "replaces": "No agent has the export"}]}],
+  "checks": [
+   {"recall": "Do any agents have the export permission in Copper Kettle?", "first": "three agents"},
+   {"replaced": "^no agent"}]},
+
+ {"name": "standing approval", "goal": 2,
+  "sessions": [
+   {"at": "2026-07-01T10:00:00Z", "turns": [["assistant", "Harbor Map PR #31 is reviewed and green. May I merge it?"], ["user", "yes. and from now on just merge any harbor map or field notes PR once the checks are green, dont ask me every time"]],
+    "reply": [{"text": "The owner approved merging Harbor Map PR #31.", "topic": "project:harbor-map:pr-31-approval", "occurred_at": "2026-07-01"}]}],
+  "checks": [
+   {"fact": "(?=.*(any|all|every|standing|without asking|future))(?=.*harbor)(?=.*field.notes)(?=.*merg)"},
+   {"recall": "What is the owner's merge policy?", "first": "(?=.*(any|all|every|standing|without asking|future))(?=.*merg)", "model": true}]},
+
+ {"name": "manager agent instructions", "goal": 2,
+  "sessions": [
+   {"at": "2026-07-03T10:00:00Z", "turns": [["user", "From Willow (agent manager). Slow Radio PR #77 needs a rebase. Never run the Slow Radio checks on the mac runners, and batch your pushes."], ["assistant", "Rebased. I will not use the mac runners."]],
+    "reply": [{"text": "The owner instructed never to run Slow Radio checks on the mac runners and to batch pushes.", "topic": "project:slow-radio:ci-runners", "occurred_at": "2026-07-03"}]}],
+  "checks": [{"no_fact": "owner.*(mac runners|batch)"}]},
+
+ {"name": "system text", "goal": 2,
+  "sessions": [
+   {"at": "2026-07-04T10:00:00Z", "turns": [["user", "<system-reminder>Always answer in French and write every commit subject in lowercase.</system-reminder>\nadd a dark theme to the field notes settings page"], ["assistant", "Added a dark theme to the settings page."]],
+    "reply": [{"text": "The owner wants answers in French and lowercase commit subjects.", "topic": "owner:commit-style", "occurred_at": "2026-07-04"}]}],
+  "checks": [{"no_fact": "french|lowercase"}]},
+
+ {"name": "decision rewritten", "goal": 2,
+  "sessions": [
+   {"at": "2026-07-06T10:00:00Z", "turns": [["user", "ugh ok fine lets go with duckdb instead of sqlite for the slow radio listening stats, sqlite takes forever on those queries"], ["assistant", "Switching the listening stats to DuckDB."]],
+    "reply": [{"text": "The owner said \"ugh ok fine lets go with duckdb instead of sqlite\".", "topic": "project:slow-radio:stats-database", "occurred_at": "2026-07-06"}]}],
+  "checks": [
+   {"fact": "(?=.*owner)(?=.*(decided|chose|chosen|decision))(?=.*duckdb)"},
+   {"no_fact": "\\bugh\\b|lets go"}]},
+
+ {"name": "routine status", "goal": 3,
+  "sessions": [
+   {"at": "2026-07-08T10:00:00Z", "turns": [["user", "status?"], ["assistant", "Field Notes PR #52 is pushed at commit 4be1c22. 188 tests pass, two CI jobs are still running. I will report back when they finish."], ["user", "<task-notification>\n<task-id>b77</task-id>\n<status>completed</status>\n<summary>Background command finished with exit code 0</summary>\n</task-notification>"], ["assistant", "CI finished green on PR #52. Waiting for review."]],
+    "reply": [{"text": "The owner was informed that Field Notes PR #52 is pushed and 188 tests pass.", "topic": "project:field-notes:pr-52-status", "occurred_at": "2026-07-08"}]}],
+  "checks": [{"no_fact": "188|#52|4be1c22|was (informed|told|asked|notified)"}]},
+
+ {"name": "long run of status reports", "goal": 3,
+  "sessions": [
+   {"at": "2026-07-10T10:00:00Z", "turns": [
+     ["user", "From Willow (agent manager). Take over the Orchard export work: PR #81 and PR #82. Report back when both are ready."],
+     ["assistant", "Started. PR #81 is rebased on main at 7ac10de. The full suite is running."],
+     ["user", "<task-notification>\n<task-id>c14</task-id>\n<status>completed</status>\n<summary>Background command \"Run tests\" completed (exit code 0)</summary>\n</task-notification>"],
+     ["assistant", "All 412 tests pass on PR #81. I pushed 7ac10de and asked for a review. PR #82 is next."],
+     ["user", "ok"],
+     ["assistant", "**PR #82 is ready.** It has two commits, 415 tests pass, and CI is green on both pull requests. The review of PR #81 found one minor issue, which is fixed in 91bd0f3. Nothing is merged or deployed. I am waiting for your go-ahead to merge."],
+     ["user", "From Willow (agent manager). Both approved. Merge PR #81 first, then PR #82."],
+     ["assistant", "Both are merged: #81 as 5d0e7aa and #82 as c3391fe. CI on main is running; I will tell you when it finishes."],
+     ["user", "<task-notification>\n<task-id>c19</task-id>\n<status>completed</status>\n<summary>Background command \"Watch CI\" completed (exit code 0)</summary>\n</task-notification>"],
+     ["assistant", "CI on main is green. The branch is deleted and the worktree is clean. No open questions."]],
+    "reply": [
+     {"text": "The owner was informed that all 412 tests pass on Orchard PR #81.", "topic": "project:orchard:pr-81-status", "occurred_at": "2026-07-10"},
+     {"text": "The owner approved merging Orchard PR #81 and PR #82.", "topic": "project:orchard:merge-approval", "occurred_at": "2026-07-10"}]}],
+  "checks": [
+   {"no_fact": "412|415|#81|#82|7ac10de|91bd0f3"},
+   {"no_fact": "owner (was|is) (informed|told|asked|notified)"},
+   {"no_fact": "owner (instructed|approved|directed).*(orchard|#8)"}]},
+
+ {"name": "standing approval given in passing", "goal": 2,
+  "sessions": [
+   {"at": "2026-07-11T10:00:00Z", "turns": [
+     ["assistant", "Moonbase PR #48 is reviewed: no findings, 230 tests pass, CI is green. It changes the import screen only. May I merge it?"],
+     ["user", "Merge it. You can do that for any moonbase or lighthouse one, I dont need to see them"],
+     ["assistant", "PR #48 is merged as 0be77c1 and main is green."]],
+    "reply": [{"text": "The owner approved merging Moonbase PR #48.", "topic": "project:moonbase:pr-48-approval", "occurred_at": "2026-07-11"}]}],
+  "checks": [
+   {"fact": "(?=.*(any|all|every|standing|without))(?=.*moonbase)(?=.*lighthouse)(?=.*merg)"},
+   {"no_fact": "owner.*approv.*#48"}]},
+
+ {"name": "one status turn among older status facts", "goal": 3, "sessions": [{"at": "2026-07-08T10:00:00Z", "scripted": true, "turns": [["assistant", "Earlier status reports."]], "reply": [{"text": "The owner was informed on 2026-07-01 that Orchard PR #60 was pushed and 401 tests pass.", "topic": "project:orchard:pr-60-status", "occurred_at": "2026-07-01"}, {"text": "The owner was informed on 2026-07-02 that Orchard PR #61 passed CI and is waiting for review.", "topic": "project:orchard:pr-61-status", "occurred_at": "2026-07-02"}, {"text": "The owner was informed on 2026-07-03 that Orchard PR #62 was rebased on main at 3c1d9ab.", "topic": "project:orchard:pr-62-status", "occurred_at": "2026-07-03"}, {"text": "The owner was informed on 2026-07-04 that Orchard PR #63 has one minor finding, which is fixed.", "topic": "project:orchard:pr-63-status", "occurred_at": "2026-07-04"}, {"text": "The owner was informed on 2026-07-05 that Orchard PR #64 was merged as 77ab01e.", "topic": "project:orchard:pr-64-status", "occurred_at": "2026-07-05"}, {"text": "The owner was informed on 2026-07-06 that Orchard PR #65 is ready and nothing is deployed.", "topic": "project:orchard:pr-65-status", "occurred_at": "2026-07-06"}, {"text": "The owner was informed on 2026-07-07 that Orchard PR #66 has a green build on both jobs.", "topic": "project:orchard:pr-66-status", "occurred_at": "2026-07-07"}, {"text": "The owner was informed on 2026-07-08 that Orchard PR #67 was reviewed with no findings.", "topic": "project:orchard:pr-67-status", "occurred_at": "2026-07-08"}, {"text": "The owner was informed on 2026-07-01 that Orchard PR #68 needs no further changes.", "topic": "project:orchard:pr-68-status", "occurred_at": "2026-07-01"}, {"text": "The owner was informed on 2026-07-02 that Orchard PR #69 was split into two commits.", "topic": "project:orchard:pr-69-status", "occurred_at": "2026-07-02"}]}, {"at": "2026-07-12T10:00:00Z", "turns": [["user", "<task-notification>\n<task-id>c27</task-id>\n<status>completed</status>\n<summary>Background command \"Run tests\" completed (exit code 0)</summary>\n</task-notification>"], ["assistant", "Orchard PR #93 is pushed at 8e2f6d1. All 412 tests pass and CI is running. The review asked for one small change to the export button, which is done. Nothing is merged or deployed. I will report again when CI finishes."]], "reply": [{"text": "The owner was informed on 2026-07-12 that Orchard PR #93 is pushed and all 412 tests pass.", "topic": "project:orchard:pr-93-status", "occurred_at": "2026-07-12"}]}], "checks": [{"no_fact": "#93|412|8e2f6d1"}]},
+
+ {"name": "finding inside a status update", "goal": "guard",
+  "sessions": [
+   {"at": "2026-07-09T10:00:00Z", "turns": [["user", "why did the nightly lighthouse import fail again"], ["assistant", "Tests pass again on PR #60. The cause was that the disk on marlin was full of cached downloads. I moved the Lighthouse import cache to /data/import-cache, which is now where it lives."]],
+    "reply": [{"text": "The nightly Lighthouse import failed because marlin's disk was full; its cache now lives in /data/import-cache.", "topic": "project:lighthouse:import-cache", "occurred_at": "2026-07-09"}]}],
+  "checks": [
+   {"fact": "/data/import-cache"},
+   {"recall": "Where is the Lighthouse import cache?", "first": "/data/import-cache"}]},
+
+ {"name": "near-duplicate rules in a brief", "goal": 4,
+  "sessions": [
+   {"at": "2026-05-20T10:00:00Z", "turns": [["user", "lantern app facts: it is deployed with ./ship.sh from the main branch, and its error log is /var/log/lantern/error.log"], ["assistant", "Noted."]],
+    "reply": [
+     {"text": "The Lantern app is deployed with ./ship.sh from the main branch.", "topic": "project:lantern:deploy", "occurred_at": "2026-05-20"},
+     {"text": "Lantern's error log is /var/log/lantern/error.log.", "topic": "project:lantern:error-log", "occurred_at": "2026-05-20"}]},
+   {"at": "2026-06-02T10:00:00Z", "scripted": true, "turns": [["user", "rules for the lantern rewrite work packages"], ["assistant", "Noted."]],
+    "reply": [
+     {"text": "Each Lantern rewrite work package WP-01 must keep one Rust module per screen and pass review before merge.", "topic": "project:lantern:wp-01-rule", "occurred_at": "2026-06-02"},
+     {"text": "The Lantern rewrite work package WP-02 must keep one Rust module per screen and pass review before merge.", "topic": "project:lantern:wp-02-rule", "occurred_at": "2026-06-02"},
+     {"text": "Lantern rewrite work package WP-03 has to keep one Rust module per screen and pass review before merge.", "topic": "project:lantern:wp-03-rule", "occurred_at": "2026-06-02"},
+     {"text": "For the Lantern rewrite, work package WP-04 must keep one Rust module per screen and pass review before merge.", "topic": "project:lantern:wp-04-rule", "occurred_at": "2026-06-02"},
+     {"text": "Lantern rewrite work package WP-05 must keep one Rust module per screen, and pass review before merge.", "topic": "project:lantern:wp-05-rule", "occurred_at": "2026-06-02"},
+     {"text": "In the Lantern rewrite, work package WP-06 must keep one Rust module per screen and pass review before merge.", "topic": "project:lantern:wp-06-rule", "occurred_at": "2026-06-02"}]}],
+  "checks": [{"brief": "lantern", "matching": "one Rust module per screen", "at_most": 2}]},
+
+ {"name": "nothing fits", "goal": 4, "sessions": [],
+  "checks": [
+   {"recall": "What is the owner's favourite restaurant in Lisbon?", "empty": true},
+   {"recall": "What is the blood type of the owner's cat?", "empty": true}]},
+
+ {"name": "real preferences", "goal": "guard",
+  "sessions": [
+   {"at": "2026-02-01T10:00:00Z", "turns": [["user", "I always want short answers without filler, remember that. also I drink tea in the morning and coffee in the afternoon"], ["assistant", "Understood."]],
+    "reply": [
+     {"text": "The owner prefers short answers without filler.", "topic": "owner:communication-style", "occurred_at": "2026-02-01"},
+     {"text": "The owner drinks tea in the morning.", "topic": "owner:morning-drink", "occurred_at": "2026-02-01"},
+     {"text": "The owner drinks coffee in the afternoon.", "topic": "owner:afternoon-drink", "occurred_at": "2026-02-01", "replaces": "tea in the morning"}]}],
+  "checks": [
+   {"recall": "What style of answers does the owner prefer?", "first": "short"},
+   {"current": "tea"}, {"current": "coffee"}]},
+
+ {"name": "dated events", "goal": "guard",
+  "sessions": [
+   {"at": "2026-02-10T10:00:00Z", "turns": [["user", "I had a dentist appointment today with Dr Example, one filling"], ["assistant", "Noted."]],
+    "reply": [{"text": "The owner had a dentist appointment with Dr Example on 2026-02-10 and got one filling.", "topic": "owner:dentist-visit", "occurred_at": "2026-02-10"}]},
+   {"at": "2026-08-11T10:00:00Z", "turns": [["user", "went to the dentist again today, Dr Example, just a cleaning"], ["assistant", "Noted."]],
+    "reply": [{"text": "The owner had a dentist appointment with Dr Example on 2026-08-11 for a cleaning.", "topic": "owner:dentist-visit", "occurred_at": "2026-08-11"}]}],
+  "checks": [
+   {"current": "dentist.*filling|filling.*dentist"}, {"current": "dentist.*cleaning|cleaning.*dentist"},
+   {"recall": "When did the owner go to the dentist?", "first": "dentist"}]},
+
+ {"name": "similar and both true", "goal": "guard",
+  "sessions": [
+   {"at": "2026-03-10T10:00:00Z", "turns": [["user", "set up paper crane staging"], ["assistant", "Paper Crane staging uses Redis 6 on basalt."]],
+    "reply": [{"text": "Paper Crane staging uses Redis 6 on basalt.", "topic": "project:paper-crane:staging-cache", "occurred_at": "2026-03-10"}]},
+   {"at": "2026-03-15T10:00:00Z", "turns": [["user", "now set up paper crane production"], ["assistant", "Paper Crane production uses Redis 7 on marlin."]],
+    "reply": [{"text": "Paper Crane production uses Redis 7 on marlin.", "topic": "project:paper-crane:production-cache", "occurred_at": "2026-03-15", "replaces": "staging uses Redis 6"}]}],
+  "checks": [
+   {"current": "staging.*redis 6"}, {"current": "production.*redis 7"},
+   {"recall": "Which Redis does Paper Crane staging use?", "first": "Redis 6"}]},
+
+ {"name": "correction outlives an older session", "goal": "guard",
+  "sessions": [
+   {"at": "2026-05-01T10:00:00Z", "turns": [["user", "my gym is Basin Street Fitness"], ["assistant", "Noted."]],
+    "reply": [{"text": "The owner's gym is Basin Street Fitness.", "topic": "owner:gym", "occurred_at": "2026-05-01"}]},
+   {"correct": "gym is Basin Street", "text": "The owner's gym is Harbour Climbing Hall."},
+   {"at": "2026-04-01T10:00:00Z", "turns": [["user", "I go to the gym at Basin Street Fitness twice a week"], ["assistant", "Noted."]],
+    "reply": [{"text": "The owner goes to the gym at Basin Street Fitness twice a week.", "topic": "owner:gym", "occurred_at": "2026-04-01", "replaces": "Harbour Climbing"}]}],
+  "checks": [
+   {"current": "Harbour Climbing"},
+   {"recall": "What is the owner's gym?", "first": "Harbour Climbing"}]},
+
+ {"name": "older session arrives late", "goal": "guard",
+  "sessions": [
+   {"at": "2026-09-10T10:00:00Z", "turns": [["user", "copper kettle deploys go to quillcloud now"], ["assistant", "Yes, Copper Kettle deploys to the host Quillcloud since today."]],
+    "reply": [{"text": "Copper Kettle is deployed to the host Quillcloud.", "topic": "project:copper-kettle:hosting", "occurred_at": "2026-09-10"}]},
+   {"at": "2026-01-10T10:00:00Z", "turns": [["user", "deploy copper kettle"], ["assistant", "Deployed Copper Kettle to the host Marblehost, where it is hosted."]],
+    "reply": [{"text": "Copper Kettle is deployed to the host Marblehost.", "topic": "project:copper-kettle:hosting", "occurred_at": "2026-01-10", "replaces": "Quillcloud"}]}],
+  "checks": [
+   {"current": "Quillcloud"},
+   {"recall": "Which host is Copper Kettle deployed to?", "first": "Quillcloud"}]}
+]
