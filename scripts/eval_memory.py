@@ -1,0 +1,226 @@
+"""Check what memory keeps, replaces and returns, on invented sessions with known answers.
+
+    python scripts/eval_memory.py              # scripted model replies, keyword recall; needs no model
+    python scripts/eval_memory.py --live --goals 2,3 --seconds 300
+
+With --live the configured model and embedder are used, one request at a time. A busy local model can
+need 40 seconds for each session, so choose goals or cases and a time limit: later cases are then left out.
+
+The sessions in docs/v2/eval/memory_cases.json pass through the real capture, extraction, storage,
+recall and brief code. Each case has its own throwaway database, which also holds unrelated invented
+facts. A case belongs to a `goal` (1 current facts, 2 decisions, 3 status updates, 4 briefs and empty
+answers) or is a `guard`: something that works and must keep working.
+
+Scripted replies are what a model could plausibly return, including wrong ones. Where a reply `replaces`
+an older fact, `confirm` is what the model says when asked again about just those two facts: "yes",
+which is wrong in some cases so that the code has to refuse by itself, or "unsure".
+Scripted replies test the code around the model, so checks on the model's own wording are only counted
+with --live. A case whose session could not be processed is reported and counts nowhere.
+"""
+import argparse
+import json
+import os
+import re
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
+
+import synthetic  # noqa: E402
+from archivum_v2.api import brief_text, embed_pending, process_pending  # noqa: E402
+from archivum_v2.extraction import Extractor, parse_extra_body  # noqa: E402
+from archivum_v2.memory import Memory  # noqa: E402
+from archivum_v2.search import Embedder  # noqa: E402
+
+CASES = ROOT / "docs" / "v2" / "eval" / "memory_cases.json"
+KINDS = ("recall", "brief", "replaced", "history", "current", "fact", "no_fact")
+WORDING = ("fact", "no_fact")  # checks on what the model wrote
+
+
+class NotProcessed(Exception):
+    pass
+
+
+def matches(pattern, text):
+    return re.search(pattern, text, re.IGNORECASE | re.DOTALL) is not None
+
+
+def session_text(session):
+    stamp = f"[{session['at']}] " if session["at"] else ""
+    return "\n".join(f"{stamp}{role}: {text}" for role, text in session["turns"])
+
+
+class Scripted:
+    """An extractor that returns `reply`. Like the real one it can only replace facts it was shown."""
+
+    def __init__(self, reply):
+        self.reply, self.linked = reply, 0
+
+    def __call__(self, text, candidates):
+        facts = []
+        for fact in self.reply:
+            fact = {name: value for name, value in fact.items() if name != "confirm"}
+            pattern = fact.pop("replaces", None)
+            fact["supersedes"] = next((c["id"] for c in candidates if pattern and matches(pattern, c["text"])), None)
+            self.linked += fact["supersedes"] is not None
+            facts.append(fact)
+        return facts
+
+    def confirm(self, pairs):
+        """For (old text, new text) pairs: why the new fact replaces the old, or None when unsure."""
+        sure = {fact["text"] for fact in self.reply if fact.get("confirm") == "yes"}
+        return ["Scripted yes." if new in sure else None for _, new in pairs]
+
+
+class Timed:
+    """The live extractor, counting requests, seconds and characters sent."""
+
+    def __init__(self, extract):
+        self.extract, self.seconds, self.characters = extract, [], 0
+
+    def __call__(self, text, candidates):
+        started = time.monotonic()
+        try:
+            return self.extract(text, candidates)
+        finally:
+            self.seconds.append(time.monotonic() - started)
+            self.characters += len(text) + sum(len(c["text"]) for c in candidates)
+
+
+def store(memory, name, session, live=None):
+    if "correct" in session:
+        found = [fact for fact in memory.recall(limit=100) if matches(session["correct"], fact["text"])]
+        if found:
+            memory.correct(found[0]["id"], session["text"])
+        return
+    extractor = live if live and not session.get("scripted") else Scripted(session["reply"])
+    memory.capture("claude", name, session_text(session))
+    process_pending(memory, extractor)
+    if memory.pending():
+        raise NotProcessed(memory.pending()[0]["error"])
+    wanted = sum("replaces" in fact for fact in session["reply"])
+    if isinstance(extractor, Scripted) and not live and extractor.linked != wanted:
+        raise ValueError(f"{name} never proposed its replacement, so its checks would prove nothing")
+
+
+def run_check(memory, check):
+    """(passed, what was seen)"""
+    if "recall" in check:
+        texts = [fact["text"] for fact in memory.recall(check["recall"], 10)]
+        if check.get("empty"):
+            return not texts, f"{len(texts)} facts"
+        return bool(texts) and matches(check["first"], texts[0]), texts[0] if texts else "nothing"
+    if "brief" in check:
+        lines = [line for line in brief_text(memory, repo=check["brief"]).splitlines() if line.startswith("- ")]
+        count = sum(matches(check["matching"], line) for line in lines)
+        return count <= check["at_most"] and any(matches(check["contains"], line) for line in lines), f"{count} of {len(lines)} lines"
+    everything = memory.history()
+    replaced = {fact["supersedes"] for fact in everything}
+    current = [fact["text"] for fact in everything if fact["id"] not in replaced]
+    past = [fact["text"] for fact in everything if fact["id"] in replaced]
+    if "history" in check:
+        return any(matches(check["history"], text) for text in current + past), ""
+    if "replaced" in check:  # and it was there to be replaced
+        left = [text for text in current if matches(check["replaced"], text)]
+        return not left and any(matches(check["replaced"], text) for text in past), left[0] if left else "never stored" if not past else ""
+    if "no_fact" in check:  # and the session was not simply ignored
+        left = [text for text in current if matches(check["no_fact"], text)]
+        if left:
+            return False, left[0]
+        return any(fact["external_id"].startswith("case/") for fact in everything), "nothing stored from the session"
+    pattern = check.get("current") or check["fact"]
+    return any(matches(pattern, text) for text in current), "no such fact"
+
+
+def evaluate(template, folder, cases, live=None, seconds=None):
+    """Run each case on its own copy of `template`. Returns a row for each check and the cases that failed or were left out."""
+    rows, failed, left_out, started = [], {}, [], time.monotonic()
+    for number, case in enumerate(cases):
+        if seconds and time.monotonic() - started > seconds:
+            left_out = [case["name"] for case in cases[number:]]
+            break
+        path = Path(folder) / f"case-{number}.sqlite"
+        template.backup(path)
+        memory = Memory(path)
+        if template.embedder:
+            memory.attach_embedder(template.embedder)
+        try:
+            for step, session in enumerate(case["sessions"]):
+                store(memory, f"case/{step}", session, live)
+        except NotProcessed as error:
+            failed[case["name"]] = str(error)
+            continue
+        if memory.embedder:
+            embed_pending(memory, memory.embedder)
+        for check in case["checks"]:
+            kind = next(name for name in KINDS if name in check)
+            passed, seen = run_check(memory, check)
+            rows.append({"name": f"{case['goal']} | {case['name']} | {kind} {check[kind]}", "goal": case["goal"], "passed": passed, "seen": seen,
+                         "mode": memory.last_recall_mode, "counted": bool(live) or not (kind in WORDING or check.get("model"))})
+        path.unlink()
+    return rows, failed, left_out
+
+
+def new_template(folder, filler=400):
+    memory = Memory(Path(folder) / "template.sqlite")
+    synthetic.fill(memory, facts=filler, extra_entities=20, summaries=False)
+    return memory
+
+
+def totals(rows):
+    """goal -> (passed, counted)"""
+    result = {}
+    for row in rows:
+        passed, counted = result.get(row["goal"], (0, 0))
+        result[row["goal"]] = (passed + (row["counted"] and row["passed"]), counted + row["counted"])
+    return dict(sorted(result.items(), key=lambda item: str(item[0])))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--live", action="store_true", help="use ARCHIVUM_LLM_* and ARCHIVUM_EMBED_MODEL")
+    parser.add_argument("--goals", help="only these, such as 1,guard")
+    parser.add_argument("--case", help="only cases whose name contains this")
+    parser.add_argument("--seconds", type=float, help="start no further case after this long")
+    parser.add_argument("--filler", type=int, default=400, help="unrelated facts to add")
+    parser.add_argument("--verbose", action="store_true", help="also show what each failed check saw")
+    parser.add_argument("--passing", action="store_true", help="print only the names of passing checks, as tests/eval_memory_passing.txt lists them")
+    args = parser.parse_args()
+    cases, live = json.loads(CASES.read_text()), None
+    if args.goals:
+        cases = [case for case in cases if str(case["goal"]) in args.goals.split(",")]
+    if args.case:
+        cases = [case for case in cases if args.case in case["name"]]
+    with tempfile.TemporaryDirectory() as folder:
+        template = new_template(folder, args.filler)
+        if args.live:
+            url, key = os.environ["ARCHIVUM_LLM_BASE_URL"], os.environ["ARCHIVUM_LLM_API_KEY"]
+            live = Timed(Extractor(url, key, os.environ["ARCHIVUM_LLM_MODEL"], parse_extra_body(os.environ.get("ARCHIVUM_LLM_EXTRA_BODY"))))
+            template.attach_embedder(Embedder(url, key, os.environ["ARCHIVUM_EMBED_MODEL"], timeout=5.0))
+            embed_pending(template, template.embedder)  # once; every case copies it
+        rows, failed, left_out = evaluate(template, folder, cases, live, args.seconds)
+    if args.passing:
+        print("\n".join(row["name"] for row in rows if row["counted"] and row["passed"]))
+        return
+    for row in rows:
+        print(f"{'  - ' if not row['counted'] else 'pass' if row['passed'] else 'FAIL'}  {row['name']}")
+        if args.verbose and row["counted"] and not row["passed"]:
+            print(f"        saw: {row['seen']}")
+    modes = "/".join(sorted({row["mode"] for row in rows})) or "no"
+    print(f"\n{'live model' if live else 'scripted replies'}, {modes} recall, {args.filler} other facts")
+    for goal, (passed, counted) in totals(rows).items():
+        print(f"  {'goal ' if goal != 'guard' else ''}{goal}: {passed}/{counted}")
+    if live and live.seconds:
+        print(f"  {len(live.seconds)} model requests, {sum(live.seconds):.0f} s, slowest {max(live.seconds):.1f} s, {live.characters} characters of text and facts")
+    if left_out:
+        print(f"  left out by the time limit: {', '.join(left_out)}")
+    if failed:
+        print(f"  NOT PROCESSED and not counted: {', '.join(f'{name} ({error})' for name, error in failed.items())}")
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
