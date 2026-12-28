@@ -186,6 +186,57 @@ def test_deleting_any_of_three_sessions_hides_nothing_that_is_still_true(memory)
         assert links is None or [pair[:2] for pair in link(copy)] == links
 
 
+def test_a_fact_the_owner_restored_stays_when_an_older_session_repeats_it_under_another_topic(memory):
+    read(memory, "dawn", DAWN, OLD)
+    read(memory, "evening", EVENING, {**NEW, "supersedes": OLD["text"]})
+    memory.undo_replacement(fact_id(memory, NEW))
+    _, model = read(memory, "morning", MORNING, {**OLD, "topic": "project:tide:server", "supersedes": NEW["text"]})
+    assert model.asked == [] and current(memory) == {OLD["text"], NEW["text"]}
+
+
+def test_when_the_later_statements_are_deleted_the_fact_said_last_is_current(memory):
+    """The newer fact was said three times. What is left of it is older than the fact it replaced."""
+    noon, _ = read(memory, "noon", NOON, NEW)
+    evening, _ = read(memory, "evening", "2026-03-05T21:00:00.000Z", {**NEW, "occurred_at": "2026-03-05"})
+    read(memory, "night", "2026-03-04T02:00:00.000Z", NEW)
+    read(memory, "morning", MORNING, OLD)
+    assert current(memory) == {NEW["text"]}
+    memory.delete_source(noon)
+    assert current(memory) == {NEW["text"]}  # the evening is still later than the morning
+    memory.delete_source(evening)
+    assert OLD["text"] in current(memory) and link(memory) == []
+
+
+def test_a_fact_that_is_now_only_stated_earlier_no_longer_hides_a_later_one_under_a_third(memory):
+    third = {**NEW, "text": "The tide app runs on flint", "occurred_at": "2026-03-05", "supersedes": NEW["text"]}
+    read(memory, "noon", NOON, OLD)
+    evening, _ = read(memory, "evening", EVENING, {**NEW, "supersedes": OLD["text"]})
+    read(memory, "morning", MORNING, NEW)
+    newest, _ = read(memory, "newest", "2026-03-05T09:00:00.000Z", third)
+    assert current(memory) == {third["text"]}
+    memory.delete_source(evening)
+    memory.delete_source(newest)
+    assert OLD["text"] in current(memory)  # said at noon, and what is left of the other is from the morning
+
+
+def test_a_newer_copy_keeps_the_reason_when_the_older_copy_is_deleted(memory):
+    read(memory, "morning", MORNING, OLD)
+    noon, _ = read(memory, "noon", NOON, {**NEW, "supersedes": OLD["text"]})
+    evening, _ = read(memory, "evening", "2026-03-05T21:00:00.000Z", {**NEW, "occurred_at": "2026-03-05"})
+    with memory.connect() as database:  # the evening confirmed it, so deleting noon takes nothing back
+        database.execute("UPDATE replacement_sources SET source_id = ?", (evening,))
+    memory.delete_source(noon)
+    assert current(memory) == {NEW["text"]} and link(memory) == [(NEW["text"], OLD["text"], "It moved.")]
+    memory.delete_source(evening)
+    assert current(memory) == {OLD["text"]}
+
+
+def test_the_reason_is_handed_down_when_the_fact_in_between_is_deleted(memory):
+    late = three_versions(memory)[2]
+    memory.delete_source(late)
+    assert current(memory) == {NEW["text"]} and link(memory) == [(NEW["text"], FIRST["text"], "It moved.")]
+
+
 def test_a_fact_the_owner_restored_is_not_replaced_again(memory):
     read(memory, "evening", EVENING, NEW)
     read(memory, "morning", MORNING, OLD)
