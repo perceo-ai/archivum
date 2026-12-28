@@ -105,7 +105,8 @@ the older fact takes its place below it. A fact that the owner corrected is neve
 
 The model also sees known facts, and sometimes fills a new one up with details of another. A private fact with a number,
 or two rare words, that its text does not have but one known fact does, is stored and marked in the table `put_together`.
-It replaces nothing, and nothing is stored as replaced by it, until a text states the same itself.
+The mark belongs to the fact and that text, also when the text only repeats a known fact. A fact that no text states itself
+hides nothing: it replaces no other, and nothing is stored as replaced by it.
 
 Extraction requests use a temperature of 0.2 unless `ARCHIVUM_LLM_EXTRA_BODY` sets another.
 

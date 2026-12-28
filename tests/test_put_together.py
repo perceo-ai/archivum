@@ -29,8 +29,11 @@ def others(memory):
 
 
 def put_together(memory):
+    """The facts that no text states itself, in any copy of them."""
     with memory.connect() as database:
-        return {row[0] for row in database.execute("SELECT f.text FROM facts f JOIN put_together p ON p.fact_id = f.id")}
+        stated = database.execute("SELECT f.text, EXISTS (SELECT 1 FROM put_together p WHERE p.fact_id = f.id AND p.source_id = fs.source_id) "
+                                  "FROM facts f JOIN fact_sources fs ON fs.fact_id = f.id").fetchall()
+    return {text for text, _ in stated} - {text for text, marked in stated if not marked}
 
 
 def test_a_wrong_combination_does_not_hide_a_true_fact(memory):
@@ -125,3 +128,85 @@ def test_a_reader_that_returns_nonsense_fails_as_before(memory):
     from archivum_v2.api import process_pending
     process_pending(memory, lambda text, candidates: ["no fact"])
     assert memory.source_status(source) == "failed"
+
+
+# A repeat is judged like any other fact: the model is shown marked facts too.
+
+def test_the_mark_stays_when_the_model_only_repeats_the_fact(memory):
+    tell(memory, "ports", MORNING, HOST, OTHER)
+    read(memory, "noon", NOON, WRONG, text=FROM_NOON)
+    _, model = read(memory, "evening", EVENING, {**WRONG, "supersedes": HOST["text"]}, text=f"[{EVENING}] user: kiln still up?")
+    assert model.asked == [] and put_together(memory) == {WRONG["text"]} and HOST["text"] in current(memory)
+
+
+@pytest.mark.parametrize("day", ["04", "05"])
+def test_a_repeat_of_a_wrong_combination_hides_nothing_that_is_read_later(memory, day):
+    tell(memory, "ports", MORNING, OTHER)
+    read(memory, "noon", NOON, WRONG, text=FROM_NOON)
+    read(memory, "evening", EVENING, {**WRONG, "occurred_at": f"2026-03-{day}"}, text=f"[{EVENING}] user: kiln still up?")
+    tell(memory, "early", MORNING, HOST)
+    assert HOST["text"] in current(memory) and put_together(memory) == {WRONG["text"]}
+
+
+# The mark belongs to the text, not to the fact: another text may really state the same.
+
+BEFORE, LATER = "2026-03-04T08:00:00.000Z", "2026-03-04T10:00:00.000Z"
+
+
+@pytest.mark.parametrize("noon_first", [True, False])
+def test_a_fact_that_was_true_before_does_not_become_newer_by_being_put_together_again(memory, noon_first):
+    tell(memory, "ports", BEFORE, OTHER)
+    texts = [lambda: read(memory, "noon", NOON, WRONG, text=FROM_NOON), lambda: tell(memory, "morning", MORNING, WRONG)]
+    for text in texts if noon_first else reversed(texts):
+        text()
+    tell(memory, "later", LATER, HOST)  # it changed at ten, and noon does not say otherwise
+    assert HOST["text"] in current(memory)
+
+
+def test_the_mark_is_back_when_the_text_that_stated_it_is_deleted(memory):
+    tell(memory, "ports", MORNING, OTHER)
+    read(memory, "noon", NOON, WRONG, text=FROM_NOON)
+    source, _ = tell(memory, "evening", EVENING, WRONG)
+    assert put_together(memory) == set()
+    memory.delete_source(source)
+    assert put_together(memory) == {WRONG["text"]}
+    tell(memory, "early", MORNING, HOST)
+    assert HOST["text"] in current(memory)
+
+
+def test_a_later_piece_does_not_mark_what_an_earlier_piece_of_the_text_said(memory):
+    tell(memory, "ports", MORNING, OTHER)
+    source = memory.capture("claude", "noon", f"[{NOON}] user: kiln is where beacon is\n\n[{NOON}] user: is it up?")
+    memory.apply(source, [WRONG], processed=60)
+    memory.apply(source, [{**WRONG, "put_together": True}])
+    assert put_together(memory) == set()
+
+
+# What the updated fact excuses, and which numbers a text has.
+
+def test_naming_the_fact_the_details_come_from_excuses_nothing(memory):
+    tell(memory, "ports", MORNING, HOST, OTHER)
+    _, model = read(memory, "noon", NOON, {**WRONG, "supersedes": OTHER["text"]}, text=FROM_NOON)
+    assert model.asked == [] and others(memory) == {HOST["text"], OTHER["text"], WRONG["text"]}
+
+
+def test_the_words_of_the_updated_fact_are_excused_when_another_fact_has_them_too(memory):
+    old = {**HOST, "text": "The kiln service listens on port 7010 behind Quillon Larkspur"}
+    tell(memory, "ports", MORNING, old, {**OTHER, "text": "The beacon service listens on port 8445 behind Quillon Larkspur"})
+    read(memory, "noon", NOON, {**old, "text": "The kiln service listens on port 9050 behind Quillon Larkspur", "supersedes": old["text"]},
+         text=f"[{NOON}] user: kiln is on 9050 now")
+    assert old["text"] not in current(memory) and put_together(memory) == set()
+
+
+@pytest.mark.parametrize("stated, stored", [("8,445", "8445"), ("8445", "8,445"), ("8445/tcp", "8445"), ("10.0.0.5:8445", "8445")])
+def test_a_number_may_be_written_in_another_way(memory, stated, stored):
+    tell(memory, "ports", MORNING, HOST, {**OTHER, "text": f"The beacon service listens on port {stored}"})
+    read(memory, "noon", NOON, {**WRONG, "text": f"The kiln service listens on port {stored}", "supersedes": HOST["text"]}, text=f"[{NOON}] user: kiln moved to {stated}")
+    assert HOST["text"] not in current(memory) and put_together(memory) == set()
+
+
+@pytest.mark.parametrize("longer", ["5184451", "18445", "84450"])
+def test_a_part_of_a_longer_number_is_not_the_number(memory, longer):
+    tell(memory, "ports", MORNING, HOST, OTHER)
+    read(memory, "noon", NOON, {**WRONG, "text": "The kiln service listens on port 8445", "supersedes": HOST["text"]}, text=f"[{NOON}] user: commit {longer} is out, kiln up?")
+    assert HOST["text"] in current(memory)

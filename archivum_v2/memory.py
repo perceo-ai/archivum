@@ -72,6 +72,8 @@ PERMISSIONS = ("sessions", "pages")
 RECORD_AGENT = "record"  # the source of a problem or fix that was recorded deliberately
 # The same test as `is_record`, as SQL over `facts f`.
 RECORD = f"f.kind IN ('problem', 'fix') AND (SELECT agent FROM sources WHERE id = f.source_id) = '{RECORD_AGENT}'"
+# For a row `fs` of fact_sources: the text says the fact itself; the model did not put it together from known ones.
+SAYS_IT = "NOT EXISTS (SELECT 1 FROM put_together p WHERE p.fact_id = fs.fact_id AND p.source_id = fs.source_id)"
 CURRENT = "NOT EXISTS (SELECT 1 FROM facts child WHERE child.scope_id = f.scope_id AND child.supersedes = f.id)"
 FACT_SELECT = (
     "SELECT f.*, s.agent, s.external_id, (SELECT GROUP_CONCAT(source_id) FROM fact_sources WHERE scope_id = f.scope_id AND fact_id = f.id) AS source_ids "
@@ -204,7 +206,9 @@ class Memory:
                     fact_id TEXT PRIMARY KEY REFERENCES facts(id) ON DELETE CASCADE, restored_at TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS put_together (
-                    fact_id TEXT PRIMARY KEY REFERENCES facts(id) ON DELETE CASCADE, found_at TEXT NOT NULL
+                    fact_id TEXT NOT NULL REFERENCES facts(id) ON DELETE CASCADE,
+                    source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+                    found_at TEXT NOT NULL, PRIMARY KEY (fact_id, source_id)
                 );
                 CREATE TABLE IF NOT EXISTS replacement_checks (
                     checked_at TEXT NOT NULL, pairs INTEGER NOT NULL, approved INTEGER NOT NULL, seconds REAL NOT NULL, error TEXT
@@ -769,7 +773,7 @@ class Memory:
     def _stated_after(database, fact_id, source_id, said):
         """A source that stated the fact in a session begun after the time `said`, or that is the owner's later correction."""
         for row in database.execute("SELECT s.id, s.agent, s.recorded_at FROM fact_sources fs JOIN sources s ON s.id = fs.source_id "
-                                    "WHERE fs.fact_id = ? AND s.id != ? ORDER BY s.recorded_at DESC", (fact_id, source_id)).fetchall():
+                                    f"WHERE fs.fact_id = ? AND s.id != ? AND {SAYS_IT} ORDER BY s.recorded_at DESC", (fact_id, source_id)).fetchall():
             stated = moment(row["recorded_at"])
             if not stated or stated <= said:
                 continue  # it arrived before that time, so it cannot have begun after it: no need to load its text
@@ -779,6 +783,13 @@ class Memory:
             if stated and stated > said:
                 return row["id"]
         return None
+
+    @staticmethod
+    def _said_by_a_text(database, fact_id):
+        """Whether any text says the fact itself, in any copy of it, instead of the model putting it together."""
+        return database.execute(
+            "SELECT 1 FROM facts f JOIN facts same ON same.scope_id = f.scope_id AND same.project_id IS f.project_id AND same.text = f.text COLLATE NOCASE "
+            f"JOIN fact_sources fs ON fs.fact_id = same.id WHERE f.id = ? AND {SAYS_IT}", (fact_id,)).fetchone() is not None
 
     def _newer_facts(self, database, source_id, source, fact, end, named=None):
         """(newer fact, the later session that stated it) for facts that may have replaced this one already: the current ones of
@@ -798,7 +809,7 @@ class Memory:
             return  # known to be old
         for row in rows:
             while row:
-                if database.execute("SELECT 1 FROM put_together WHERE fact_id = ?", (row["id"],)).fetchone():
+                if not self._said_by_a_text(database, row["id"]):
                     break  # it may be wrong, so it hides nothing
                 stated = None if may_be_past(row["text"], row["occurred_at"]) else self._stated_after(database, row["id"], source_id, said[1])
                 if not stated or happened_order(row["occurred_at"], fact.get("occurred_at")) == -1:
@@ -826,10 +837,10 @@ class Memory:
             for fact in facts if isinstance(facts, list) else []:
                 if not isinstance(fact, dict) or not isinstance(fact.get("text"), str):
                     continue
-                if any(fact["text"].strip().lower() == other["text"].lower() for other in known):
-                    continue  # repeated, not put together
-                # An update keeps the words of the fact it is about; that is no sign of a mistake.
-                if from_known(fact["text"], said, [other["text"] for other in known if other["id"] != fact.get("supersedes")], is_rare):
+                # An update keeps the words of the fact it is about; that is no sign of a mistake. A repeat is judged like any other fact.
+                topic = self._redirect(database, normalize_topic(fact["topic"]), DEFAULT_SCOPE) if isinstance(fact.get("topic"), str) else None
+                updated = next((other["text"] for other in known if topic and other["id"] == fact.get("supersedes") and normalize_topic(other["topic"]) == topic), "")
+                if from_known(fact["text"], said, [other["text"] for other in known], is_rare, updated):
                     fact.update(supersedes=None, put_together=True)
 
     def outdated(self, source_id, facts, end=None, limit=3):
@@ -1014,6 +1025,9 @@ class Memory:
                 return
             company, author = source_scope == "company", source["author_id"]
             members = self._members(database) if company else []
+            in_text = "FROM facts f JOIN fact_sources fs ON fs.fact_id = f.id WHERE fs.source_id = ? AND f.text = ? COLLATE NOCASE"
+            said_before = {index for index, fact in enumerate(facts) if fact.get("put_together") and database.execute(  # by an earlier piece
+                f"SELECT 1 {in_text} AND {SAYS_IT}", (source_id, redact(fact["text"].strip()))).fetchone()}
             said_at, newer = None if company else self._said_at(source, processed), {}
             for index, fact in enumerate(facts):
                 content = redact(fact["text"].strip())
@@ -1069,8 +1083,6 @@ class Memory:
                     if past:
                         database.execute("INSERT OR IGNORE INTO fact_sources(scope_id, fact_id, source_id) VALUES (?, ?, ?)", (source_scope, past, source_id))
                         continue
-                if existing and not company and not fact.get("put_together"):  # now a text says it itself
-                    database.execute("DELETE FROM put_together WHERE fact_id = ?", (existing["id"],))
                 if existing:
                     existing_time = event_time(existing["occurred_at"])
                     if not new_time or (existing_time and new_time <= existing_time):
@@ -1105,13 +1117,17 @@ class Memory:
                 database.execute("INSERT INTO fact_sources(scope_id, fact_id, source_id) VALUES (?, ?, ?)", (source_scope, fact_id, source_id))
                 if replacing_id:
                     self._note_replacement(database, fact_id, replacing_id, reason, source_id)
-                if fact.get("put_together") and not company:
-                    database.execute("INSERT INTO put_together VALUES (?, ?)", (fact_id, timestamp()))
                 if index in newer:
                     replacing, stated, why = newer[index]
                     linked = self._link_late(database, replacing, fact_id)
                     if linked:  # taken back when the later session is deleted
                         self._note_replacement(database, linked, fact_id, why, stated)
+            for index, fact in enumerate([] if company else facts):
+                for row in database.execute(f"SELECT f.id {in_text}", (source_id, redact(fact["text"].strip()))).fetchall():
+                    if fact.get("put_together") and index not in said_before:
+                        database.execute("INSERT OR IGNORE INTO put_together VALUES (?, ?, ?)", (row["id"], source_id, timestamp()))
+                    else:
+                        database.execute("DELETE FROM put_together WHERE fact_id = ? AND source_id = ?", (row["id"], source_id))
             size = len(source["text"])  # not SQL length(), which stops at a NUL character
             self._sync_index(database)
             finished = processed is None or processed >= size

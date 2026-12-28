@@ -41,7 +41,7 @@ class Model:
 
 
 def add(memory, name, at, model):
-    memory.capture("claude", name, session(at))
+    memory.capture("claude", name, session(at, model.fact["text"]))
     process_pending(memory, model)
     assert not memory.pending()
     return model

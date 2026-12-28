@@ -34,7 +34,8 @@ class Model:
 
 
 def read(memory, name, at, *facts, approve=True, text=None):
-    source = memory.capture("claude", name, text or (f"[{at}] user: {name}" if at else f"user: {name}"))
+    said = ". ".join([name, *(fact["text"] for fact in facts)])  # a text says its facts, unless the test gives another one
+    source = memory.capture("claude", name, text or (f"[{at}] user: {said}" if at else f"user: {said}"))
     model = Model(*facts, approve=approve)
     process_pending(memory, model)
     assert memory.source_status(source) == "done"
