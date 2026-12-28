@@ -155,3 +155,106 @@ def test_a_known_rule_of_the_owner_that_an_agent_repeats_stays_the_owners(tmp_pa
     process_pending(memory, lambda text, candidates: [dict(RULE)])
     texts = {fact["text"] for fact in memory.recall(limit=100)}
     assert texts == ({RULE["text"]} if stays else {RULE["text"], "According to an agent, the owner wants pushes to be batched."})
+
+
+# Replacing: OWNERS is a rule in the owner's words, PLACE a plain fact the owner stated.
+OWNERS = {"text": "The owner wants Tidepool deployed only after being asked.", "topic": "project:tidepool:deploy"}
+PLACE = {"text": "Tidepool runs on basalt.", "topic": "project:tidepool:deploy"}
+FREELY = {"text": "The owner wants Tidepool deployed whenever the checks are green.", "topic": "project:tidepool:deploy"}
+MOVED = {"text": "Tidepool runs on juniper.", "topic": "project:tidepool:deploy"}
+THEMSELF, MANAGER = "for tidepool do it like this", "From Willow (agent manager). For Tidepool do it like this."
+
+
+class Model:
+    """Writes one fact, wants it to replace the first known one, and answers every check with yes."""
+
+    def __init__(self, fact):
+        self.fact = fact
+
+    def __call__(self, text, candidates):
+        return [{**self.fact, "supersedes": candidates[0]["id"] if candidates else None}]
+
+    def confirm(self, pairs):
+        return ["It changed."] * len(pairs)
+
+
+def read(memory, day, message, fact):
+    memory.capture("claude", str(day), f"[2026-08-{day:02}T10:00:00.000Z] user: {message}\n[2026-08-{day:02}T10:01:00.000Z] assistant: Done.")
+    process_pending(memory, Model({**fact, "occurred_at": f"2026-08-{day:02}"}))
+
+
+CASES = [
+    # first message, its fact, later message, its fact, whether the later fact replaces the first
+    (THEMSELF, OWNERS, THEMSELF, FREELY, True),
+    (THEMSELF, OWNERS, MANAGER, FREELY, False),
+    (THEMSELF, OWNERS, PEER, FREELY, False),
+    (THEMSELF, OWNERS, MANAGER, MOVED, False),  # a plain fact does not end a rule of the owner either
+    (THEMSELF, PLACE, MANAGER, MOVED, True),  # but what happened makes plain facts outdated, whoever reports it
+    (THEMSELF, PLACE, MANAGER, FREELY, False),
+    (MANAGER, OWNERS, MANAGER, FREELY, True),  # a manager may change their own instruction
+    (MANAGER, OWNERS, THEMSELF, FREELY, True),  # and the owner may always
+]
+
+
+@pytest.mark.parametrize("late", [False, True])
+@pytest.mark.parametrize("first, old, later, new, replaced", CASES)
+def test_only_the_owner_replaces_what_the_owner_wants(tmp_path, first, old, later, new, replaced, late):
+    memory = Memory(tmp_path / "brain.sqlite")
+    texts = [(1, first, old), (2, later, new)]
+    for day, message, fact in reversed(texts) if late else texts:  # late: the older text is read last
+        read(memory, day, message, fact)
+    facts = {fact["text"] for fact in memory.recall(limit=100)}
+    assert len(facts) == (1 if replaced else 2), facts
+
+
+def store(memory, day, message, fact, reply="Done."):
+    """Stores a fact exactly as given, as versions before this one did."""
+    memory.capture("claude", str(day), f"[2026-08-{day:02}T10:00:00.000Z] user: {message}\n[2026-08-{day:02}T10:01:00.000Z] assistant: {reply}")
+    [source] = memory.pending()
+    memory.apply(source["id"], [{**fact, "occurred_at": f"2026-08-{day:02}"}])
+
+
+def shown(memory):
+    return {fact["text"] for fact in memory.recall(limit=100)}
+
+
+@pytest.mark.parametrize("owners", [OWNERS, PLACE])
+def test_what_the_owner_said_stays_theirs_after_a_manager_repeated_it(tmp_path, owners):
+    memory = Memory(tmp_path / "brain.sqlite")
+    store(memory, 1, THEMSELF, owners)
+    store(memory, 2, MANAGER, owners)
+    read(memory, 3, MANAGER, FREELY)
+    assert shown(memory) == {owners["text"], "Willow wants Tidepool deployed whenever the checks are green."}
+
+
+def test_a_managers_rule_is_not_the_owners_because_the_owner_types_later(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    willows = {**FREELY, "text": "Willow wants Tidepool deployed whenever the checks are green."}
+    store(memory, 2, MANAGER, willows, reply="Done.\n[2026-08-02T10:02:00.000Z] user: thanks, its me")
+    read(memory, 1, THEMSELF, OWNERS)  # older, read late
+    assert shown(memory) == {OWNERS["text"], willows["text"]}
+
+
+def test_a_manager_changes_their_own_rule_although_the_owner_typed_too(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    store(memory, 2, MANAGER, {**FREELY, "text": "Willow wants Tidepool deployed whenever the checks are green."}, reply="Done.\n[2026-08-02T10:02:00.000Z] user: thanks, its me")
+    read(memory, 3, MANAGER, {**FREELY, "text": "The owner wants Tidepool deployed on Mondays only."})
+    assert shown(memory) == {"Willow wants Tidepool deployed on Mondays only."}
+
+
+def test_a_rule_the_owner_ended_is_not_shown_again_when_it_is_read_last(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    read(memory, 2, THEMSELF, PLACE)
+    read(memory, 3, MANAGER, MOVED)
+    assert shown(memory) == {MOVED["text"]}
+    read(memory, 1, THEMSELF, OWNERS)
+    assert shown(memory) == {MOVED["text"]}
+
+
+def test_a_choice_in_a_dialog_and_the_owners_older_rule_both_stay(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    store(memory, 1, THEMSELF, OWNERS)
+    memory.capture("claude", "2", "[2026-08-02T10:00:00.000Z] user: From Willow (agent manager). Settle how Tidepool is deployed.\n"
+                   "[2026-08-02T10:01:00.000Z] assistant: You chose in the dialog: deploy whenever the checks are green.")
+    process_pending(memory, Model({**FREELY, "occurred_at": "2026-08-02"}))
+    assert shown(memory) == {OWNERS["text"], "According to a conversation with Willow, the owner wants Tidepool deployed whenever the checks are green."}
