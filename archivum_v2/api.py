@@ -16,12 +16,12 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from .automatic import is_automatic
 from .entities import Summarizer
 from .extraction import Extractor, parse_extra_body
 from .knowledge_map import KnowledgeMap, fact_versions, topic_facts
 from .memory import DEFAULT_SCOPE, DEFAULT_USER, Memory, NotYourClaim, SourceConflict, canonical_repo, is_record
 from .oauth import agent_name, consent_page, create_remote_mcp
+from .reading_order import MAX_FAILURES, ReadingOrder
 from .records import Records
 from .replacing import CHECKS_PER_PIECE, CHECKS_PER_REQUEST, moment
 from .search import Embedder
@@ -36,15 +36,7 @@ from .web_login import PrivateResponses, WebLogin, consent_purpose, login_router
 PIECE_CHARS = 20000
 # A text that times out goes on in pieces half as long, and half again, down to this length.
 MIN_PIECE_CHARS = 2500
-# A text that still times out in the shortest pieces is left after this many failures in a row, about 13 hours,
-# but only once the model has just answered another text: in an outage nothing is given up.
-MAX_FAILURES = 20
-# Turns that an automatic message started are read last, but after this long they take their place by arrival again.
-AUTOMATIC_WAIT = timedelta(hours=2)
-# How many turns other waiting texts get before a long text that was begun goes on with its next piece.
-# All long texts together share one such turn, so that many of them do not shut out short ones.
-TEXTS_BETWEEN_PIECES = 5
-# A round takes in new texts while a long one is unfinished, so it ends after this long in any case: failed texts,
+# A round takes in new texts as they arrive, so it ends after this long in any case: failed texts,
 # embeddings and summaries wait for the next one.
 ROUND_TIME = timedelta(hours=1)
 GAVE_UP = "extraction stopped: the model keeps timing out"
@@ -177,60 +169,19 @@ def piece_limit(source):
     return max(MIN_PIECE_CHARS, int(timed_out[1] or PIECE_CHARS) // 2) if timed_out else PIECE_CHARS
 
 
-def in_time(source):
-    arrived = moment(source["recorded_at"])
-    return bool(arrived) and datetime.now(timezone.utc) - arrived < AUTOMATIC_WAIT
-
-
-def can_wait(source):
-    """Whether a text is an automatic turn that lets every other text go first."""
-    return source["scope_id"] == DEFAULT_SCOPE and source["kind"] == "session" and in_time(source) and is_automatic(source["text"])
-
-
 def process_pending(memory, extractor, company_provider_approved=False):
     def readable():
         # Approval covers company text only, never another person's private scope.
         scopes = {DEFAULT_SCOPE, "company"} if company_provider_approved else {DEFAULT_SCOPE}
         return [source for source in memory.pending(due_only=True) if source["scope_id"] in scopes and source["error"] != GAVE_UP]
 
-    answered = overtaken = False
-    waiting = readable()
-    known, last = {source["id"] for source in waiting}, {source["id"] for source in waiting if can_wait(source)}
-
-    def order(source):
-        # Texts at the limit come last, so that by then the others have shown whether the model answers at all.
-        return source["attempts"] >= MAX_FAILURES - 1, source["id"] in last
-
-    waiting.sort(key=order)
-    since_piece = 0  # turns since the last piece that went on with a long text, whichever text it was
-
-    def next_of(texts):
-        # A round can take hours, so an automatic turn that has waited long enough by now goes ahead of texts that arrived after it.
-        overdue = [source for source in texts if source["id"] in last and source["attempts"] < MAX_FAILURES - 1 and not in_time(source)]
-        return min([texts[0]] + overdue, key=lambda source: source["recorded_at"])
-
-    began = time.monotonic()
+    answered, failed, order = False, set(), ReadingOrder()
+    began, waiting = time.monotonic(), readable()
+    if memory.piece_limits:  # forget the sizes kept for texts that were deleted
+        left = {source["id"] for source in memory.pending()}
+        memory.piece_limits = {source_id: limit for source_id, limit in memory.piece_limits.items() if source_id in left}
     while waiting and time.monotonic() - began < ROUND_TIME.total_seconds():
-        source = next_of(waiting)
-        if source["processed"] and since_piece < TEXTS_BETWEEN_PIECES:
-            # The rest of a long text lets others go first, also those that have arrived since; automatic turns stay behind it.
-            new = [text for text in readable() if text["id"] not in known and not can_wait(text)]
-            known.update(text["id"] for text in new)
-            waiting = sorted(waiting + new, key=order)
-            others = [text for text in waiting if not text["processed"] and text["attempts"] < MAX_FAILURES - 1
-                      and (text["id"] not in last or source["id"] in last or not in_time(text))]
-            source = next_of(others) if others else source
-        if source["processed"] and memory.source_status(source["id"]) in (None, "done"):
-            waiting.remove(source)  # deleted since its last piece
-            memory.piece_limits.pop(source["id"], None)
-            continue
-        since_piece = 0 if source["processed"] else since_piece + 1
-        if source["id"] in last and in_time(source):
-            # Texts that arrived meanwhile go first, in the next round.
-            overtaken = overtaken or any(new["id"] not in known and not can_wait(new) for new in readable())
-            if overtaken:
-                waiting.remove(source)
-                continue
+        source = order.next(waiting, datetime.now(timezone.utc))
         text, start = source["text"], source["processed"]
         limit, failures = min(piece_limit(source), memory.piece_limits.get(source["id"], PIECE_CHARS)), source["attempts"]
         memory.piece_limits[source["id"]] = limit
@@ -249,19 +200,18 @@ def process_pending(memory, extractor, company_provider_approved=False):
             answered = True
             reasons, replaced_by = confirm_replacements(memory, extractor, source["id"], facts, end) if scope_id == DEFAULT_SCOPE else (None, None)
             memory.apply(source["id"], facts, processed=end, scope_id=scope_id, reasons=reasons, replaced_by=replaced_by)
-            source.update(processed=end, attempts=0)
             if end >= len(text):
-                waiting.remove(source)
-                del memory.piece_limits[source["id"]]
+                memory.piece_limits.pop(source["id"], None)
         except Exception as error:
             problem = f"extraction failed: {type(error).__name__}"
             if isinstance(error, httpx.ReadTimeout):
                 problem += f" in pieces of {limit}"
                 if answered and limit == MIN_PIECE_CHARS and failures + 1 >= MAX_FAILURES:
                     problem = GAVE_UP
-            waiting.remove(source)
+            failed.add(source["id"])  # tried again in the next round at the earliest
             memory.failure(source["id"], problem,
                            back_off=not isinstance(error, httpx.ConnectError))
+        waiting = [source for source in readable() if source["id"] not in failed]  # also what has arrived since
 
 
 def confirm_replacements(memory, extractor, source_id, facts, end):

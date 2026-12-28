@@ -1,4 +1,4 @@
-"""Turns that an automatic Archductor message started, not a person. They are read after everything else."""
+"""Turns that no person started: an automatic Archductor message did, another agent, or a background task."""
 import re
 
 # A message with the time exactly as the hooks write it: a pasted "assistant:" line does not end a person's message.
@@ -14,12 +14,32 @@ AUTOMATIC = re.compile(
     r"Take a quick look at their current state and tell me briefly where each stands\.")
 
 
-def is_automatic(text):
-    """Whether every user message in a session's text is a known automatic one. In doubt it is not."""
+# What the harness puts around messages of other agents and of background tasks. A message made of nothing else has no typed words.
+BLOCKS = re.compile(r"<cross-session-message(?: [^>\n]*)?>.*?</cross-session-message>|<task-notification>.*?</task-notification>", re.DOTALL)
+AROUND = re.compile(
+    r"^(?:Another Claude session sent a message(?: while you were working)?:|This came from another Claude session .*"
+    r"|\[SYSTEM NOTIFICATION - NOT USER INPUT\]|This is an automated background-task event, NOT a message from the user\."
+    r"|Do NOT interpret this as .*|No human input has been received since .*)$", re.MULTILINE)
+
+
+def user_messages(text):
+    """The user messages of a session's text, or None when it is not certain where each of them begins and ends."""
     found = list(MESSAGE.finditer(text))
     if not found or found[0].start() or found[0][1] != "user":
-        return False  # not a transcript, or the rest of a turn whose beginning is elsewhere
+        return None  # not a transcript, or the rest of a turn whose beginning is elsewhere
     if len(PERSON.findall(text)) != sum(message[1] == "user" for message in found):
-        return False
+        return None
     ends = [message.start() for message in found[1:]] + [len(text)]
-    return all(AUTOMATIC.fullmatch(text[message.end():end].strip()) for message, end in zip(found, ends) if message[1] == "user")
+    return [text[message.end():end].strip() for message, end in zip(found, ends) if message[1] == "user"]
+
+
+def is_automatic(text):
+    """Whether every user message in a session's text is a known automatic one. In doubt it is not."""
+    messages = user_messages(text)
+    return bool(messages) and all(AUTOMATIC.fullmatch(message) for message in messages)
+
+
+def is_from_agents(text):
+    """Whether every user message in a session's text came from another agent or a background task. In doubt it is not."""
+    messages = user_messages(text)
+    return bool(messages) and all(BLOCKS.search(message) and not AROUND.sub("", BLOCKS.sub("", message)).strip() for message in messages)
