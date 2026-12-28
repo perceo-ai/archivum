@@ -3,7 +3,7 @@
 Only what is certain is changed: with any message in the text so far that may be the owner's, facts stay as the model wrote them."""
 import re
 
-from .automatic import AROUND, AUTOMATIC, BLOCKS, PERSON
+from .automatic import AROUND, AUTOMATIC, PERSON, only_blocks, without_blocks
 from .replacing import STAMP
 
 OWNER, AUTOMATED, UNKNOWN = "owner", "an automatic message", "an unknown sender"
@@ -42,24 +42,12 @@ def is_will(text):
     return bool(WHOSE.match(text) or WILL.match(text) and not PLAIN.match(text))
 
 
-def without_system_text(message):
-    """The message without the blocks that the harness or Archductor put into it. One that does not end stays."""
-    kept, at, begun = [], 0, None
-    for tag in SYSTEM.finditer(message):
-        if begun is None and tag[1]:
-            begun = tag
-        elif begun is not None and tag[2] == begun[1]:
-            kept.append(message[at:begun.start()])
-            at, begun = tag.end(), None
-    return "".join(kept) + message[at:]
-
-
 def speaker(message, managers=()):
     """Who wrote one user message: the owner, a name, or an automatic message. In doubt it is the owner."""
     message = message.strip()
     if AUTOMATIC.fullmatch(message):
         return AUTOMATED
-    typed = without_system_text(message).strip()
+    typed = without_blocks(SYSTEM, message)[0].strip()
     recovered = RECOVERED.match(typed)
     if recovered and len(re.findall(r"^Current user message:", typed, re.MULTILINE)) > 1:
         return OWNER  # which of them begins the new message is not certain
@@ -76,7 +64,7 @@ def speaker(message, managers=()):
     if mark:
         kind, name, unknown, _ = mark.groups()
         return UNKNOWN if unknown else AUTOMATED if not kind else ("a manager" if kind == "manager" else UNNAMED) if name == "unknown" else named(name)
-    if BLOCKS.search(typed) and not AROUND.sub("", BLOCKS.sub("", typed)).strip():
+    if only_blocks(typed):
         name = SENDER.search(typed)
         return named(name[1]) if name else UNNAMED if "<cross-session-message" in typed else AUTOMATED
     sender = MANAGER.match(typed)
