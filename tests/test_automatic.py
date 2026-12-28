@@ -165,6 +165,15 @@ def test_failing_and_long_texts_do_not_starve_an_overdue_automatic_turn(memory, 
     assert memory.source_status(watch) == "done"
 
 
+def test_each_waiting_turn_is_recognised_only_once_a_round(memory, monkeypatch):
+    for number in range(10):
+        capture(memory, f"watch {number}", waited=timedelta(minutes=30 - number))
+    seen = []
+    monkeypatch.setattr("archivum_v2.api.is_automatic", lambda text: seen.append(text) or is_automatic(text))
+    process_pending(memory, Reader(memory))
+    assert len(seen) == 10 and memory.pending() == []
+
+
 def test_an_overdue_automatic_turn_takes_its_place_by_arrival(memory):
     capture(memory, "chat 1", waited=AUTOMATIC_WAIT + timedelta(minutes=2))
     capture(memory, "watch", waited=AUTOMATIC_WAIT + timedelta(minutes=1))
@@ -248,8 +257,8 @@ def read_late(memory, approve):
 @pytest.mark.parametrize("approve", [True, False])
 def test_an_older_turn_read_late_never_replaces_a_newer_fact(memory, approve):
     read_late(memory, approve)
-    assert {fact["text"] for fact in memory.recall()} == ({NEW["text"]} if approve else {NEW["text"], OLD["text"]})
-    assert [fact["text"] for fact in memory.history() if fact["supersedes"]] == ([NEW["text"]] if approve else [])
+    assert {fact["text"] for fact in memory.recall()} == {NEW["text"], OLD["text"]}
+    assert not [fact for fact in memory.history() if fact["supersedes"]]
 
 
 def test_an_older_turn_read_late_never_outranks_a_newer_fact(memory):

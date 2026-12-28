@@ -171,12 +171,14 @@ def piece_limit(source):
     return max(MIN_PIECE_CHARS, int(timed_out[1] or PIECE_CHARS) // 2) if timed_out else PIECE_CHARS
 
 
-def can_wait(source):
-    """Whether a text is an automatic turn that lets every other text go first."""
-    if source["scope_id"] != DEFAULT_SCOPE or source["kind"] != "session" or not is_automatic(source["text"]):
-        return False
+def in_time(source):
     arrived = moment(source["recorded_at"])
     return bool(arrived) and datetime.now(timezone.utc) - arrived < AUTOMATIC_WAIT
+
+
+def can_wait(source):
+    """Whether a text is an automatic turn that lets every other text go first."""
+    return source["scope_id"] == DEFAULT_SCOPE and source["kind"] == "session" and in_time(source) and is_automatic(source["text"])
 
 
 def process_pending(memory, extractor, company_provider_approved=False):
@@ -192,7 +194,7 @@ def process_pending(memory, extractor, company_provider_approved=False):
     waiting.sort(key=lambda source: (source["attempts"] >= MAX_FAILURES - 1, source["id"] in last))
     while waiting:
         # A round can take hours, so an automatic turn that has waited long enough by now goes ahead of texts that arrived after it.
-        overdue = [source for source in waiting if source["id"] in last and source["attempts"] < MAX_FAILURES - 1 and not can_wait(source)]
+        overdue = [source for source in waiting if source["id"] in last and source["attempts"] < MAX_FAILURES - 1 and not in_time(source)]
         source = min([waiting[0]] + overdue, key=lambda source: source["recorded_at"])
         waiting.remove(source)
         if source["id"] in last and source not in overdue:
@@ -216,8 +218,8 @@ def process_pending(memory, extractor, company_provider_approved=False):
                 )
                 facts = active_extractor(piece, memory.candidates(piece, scope_id=scope_id))
                 answered = True
-                reasons, replaced_by = confirm_replacements(memory, extractor, source["id"], facts, end) if scope_id == DEFAULT_SCOPE else (None, None)
-                memory.apply(source["id"], facts, processed=end, scope_id=scope_id, reasons=reasons, replaced_by=replaced_by)
+                reasons = confirm_replacements(memory, extractor, source["id"], facts, end) if scope_id == DEFAULT_SCOPE else None
+                memory.apply(source["id"], facts, processed=end, scope_id=scope_id, reasons=reasons)
                 start, failures = end, 0
         except Exception as error:
             problem = f"extraction failed: {type(error).__name__}"
@@ -231,40 +233,30 @@ def process_pending(memory, extractor, company_provider_approved=False):
 
 def confirm_replacements(memory, extractor, source_id, facts, end):
     """Ask the model again, about each proposed replacement by itself, and drop those it does not confirm.
-    A text read late can hold facts that a newer one has already replaced, so those pairs are asked about too.
-    Returns a reason for each fact, or None for an extractor that cannot be asked, and which facts are already
-    replaced: {index: (newer fact's id, reason)}."""
+    Returns a reason for each fact, or None for an extractor that cannot be asked."""
     confirm = getattr(extractor, "confirm", None)
     if not confirm or not isinstance(facts, list):
-        return None, None
-    # Only these cost a request, one for all of them.
-    asked = [(index, old, False) for index, old in memory.replaceable(source_id, facts, end)]
-    asked = (asked + [(index, newer, True) for index, newer in memory.outdated(source_id, facts, end)])[:CHECKS_PER_PIECE]
-    reasons, replaced_by, answers = [None] * len(facts), {}, []
+        return None
+    proposed = memory.replaceable(source_id, facts, end)  # only these cost a request
+    asked, reasons = proposed[:CHECKS_PER_PIECE], [None] * len(facts)
     if asked:
-        pairs = []
-        for index, stored, read_late in asked:
-            old, new = (facts[index], stored) if read_late else (stored, facts[index])
-            pairs.append({"old": old["text"], "old_date": old.get("occurred_at"), "new": new["text"], "new_date": new.get("occurred_at")})
+        pairs = [{"old": old["text"], "old_date": old["occurred_at"], "new": facts[index]["text"], "new_date": facts[index].get("occurred_at")}
+                 for index, old in asked]
         started, failure = time.monotonic(), None
         try:
-            answers = confirm(pairs)
-            for (index, stored, read_late), reason in zip(asked, answers):
-                if not read_late:
-                    reasons[index] = reason
-                elif reason:
-                    replaced_by.setdefault(index, (stored["id"], reason))
+            for (index, _), reason in zip(asked, confirm(pairs)):
+                reasons[index] = reason
         except Exception as error:  # the new facts matter more than what they replace: store them, keep the old
             failure = type(error).__name__
             log.warning("replacement check failed: %s", failure)
         try:
-            memory.count_check(len(pairs), sum(map(bool, answers)), time.monotonic() - started, failure)
+            memory.count_check(len(pairs), sum(map(bool, reasons)), time.monotonic() - started, failure)
         except Exception as error:  # only a measurement: never repeat an extraction for it
             log.warning("replacement check not recorded: %s", type(error).__name__)
     for fact, reason in zip(facts, reasons):
         if isinstance(fact, dict) and not reason:
             fact["supersedes"] = None
-    return reasons, replaced_by
+    return reasons
 
 
 def source_context(source):
