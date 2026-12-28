@@ -34,7 +34,8 @@ class Model:
 
 
 def read(memory, name, at, *facts, approve=True, text=None):
-    source = memory.capture("claude", name, text or (f"[{at}] user: {name}" if at else f"user: {name}"))
+    said = ". ".join([name, *(fact["text"] for fact in facts)])  # a text says its facts, unless the test gives another one
+    source = memory.capture("claude", name, text or (f"[{at}] user: {said}" if at else f"user: {said}"))
     model = Model(*facts, approve=approve)
     process_pending(memory, model)
     assert memory.source_status(source) == "done"
@@ -128,7 +129,8 @@ def test_a_wanted_replacement_is_not_turned_around_when_the_order_is_unclear(mem
 def test_the_fact_the_model_named_is_asked_about_before_others_of_the_same_topic(memory):
     read(memory, "noon", NOON, NEW)
     for hour in range(3):
-        read(memory, f"evening {hour}", f"2026-03-04T{18 + hour}:00:00.000Z", {**NEW, "text": f"The tide app has {hour + 5} hosts"})
+        at = f"2026-03-04T{18 + hour}:00:00.000Z"
+        read(memory, f"evening {hour}", at, {**NEW, "text": f"The tide app has {hour + 5} hosts"}, text=f"[{at}] user: tide has {hour + 5} hosts")
     _, model = read(memory, "morning", MORNING, {**OLD, "supersedes": NEW["text"]}, approve={(OLD["text"], NEW["text"])})
     assert model.asked[0][0] == (OLD["text"], NEW["text"]) and sum(map(len, model.asked)) == 3
     assert OLD["text"] not in current(memory)
