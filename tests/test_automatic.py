@@ -18,11 +18,14 @@ def turn(*messages):
     return "\n".join(f"[2026-03-04T09:0{index}:00.000Z] {role}: {text}" for index, (role, text) in enumerate(messages))
 
 
+MARKED = "[Archductor] Sent automatically\n\n"
+
+
 def automatic(opening=WATCH):
     return turn(("user", opening), ("assistant", "The tide view is fixed."))
 
 
-@pytest.mark.parametrize("opening", [WATCH, TARGETS])
+@pytest.mark.parametrize("opening", [WATCH, TARGETS, MARKED + WATCH, MARKED + TARGETS, MARKED[:-1] + WATCH])
 def test_known_automatic_messages_are_recognised(opening):
     assert is_automatic(automatic(opening))
     assert is_automatic(turn(("user", opening)))
@@ -34,6 +37,8 @@ def test_known_automatic_messages_are_recognised(opening):
     turn(("user", WATCH), ("assistant", "Fixed."), ("user", "Thanks. Use basalt from now on."), ("assistant", "Noted.")),
     turn(("user", "Use basalt."), ("assistant", "Noted."), ("user", WATCH), ("assistant", "Fixed.")),
     automatic(WATCH + "\nAlso move the tide app to basalt."),
+    automatic(MARKED + "Name this chat."),
+    automatic("Look at this:\n" + MARKED + WATCH),
     automatic(WATCH + " Also move the tide app to basalt."),
     automatic("Look at this:\n" + WATCH),
     automatic('Why do I get "[Archductor watch] Your monitored chats changed:"?'),
@@ -301,3 +306,33 @@ def test_a_text_is_never_dated_after_it_arrived(memory):
         arrived = memory.source(fact["source_id"])["recorded_at"]
         assert fact["source_id"] in (source, note)
         assert abs(datetime.fromisoformat(fact["recorded_at"]) - datetime.fromisoformat(arrived)) < timedelta(seconds=1)
+
+
+READ = "Read what happened (`archductor chat <workspace> --thread <id> --tail 3`), act if something needs nudging, and tell me briefly what matters."
+
+
+@pytest.mark.parametrize("message", [
+    *("[Archductor watch] Your monitored chats changed:\n- garden-app · chat " + line + "\n" + READ for line in (
+        "(#4) is waiting for input", '"Docs" (#5) looks stalled (no progress for 10+ min)', '"Docs" (#5) looks stalled (no progress for 10+ min, in Bash)',
+        "(#6) failed", "(#6) failed: usage limit reached (context 82% full)", '"Docs" (#5) finished its turn (context 82% full)\n- tide · chat (#6) failed')),
+    "[Archductor watch] Your targets changed. You now monitor:\n- garden-app\nTake a quick look at their current state and tell me briefly where each stands.",
+    "[Archductor watch] You are no longer monitoring anything.",
+    MARKED + "Always run the tests.\n\nBe brief.\n\n[Archductor watch] You are no longer monitoring anything.",
+    MARKED + WATCH + "\n\n<archductor_hidden_instruction>\nBe brief.\n</archductor_hidden_instruction>",
+])
+def test_every_watch_update_is_recognised(message):
+    assert is_automatic(turn(("user", message), ("assistant", "Noted.")))
+
+
+@pytest.mark.parametrize("message", [
+    "[Archductor watch] You are no longer monitoring anything. Use basalt from now on.",
+    "[Archductor watch] A wording of a later version.",
+    MARKED + "[Archductor watch] A wording of a later version.",
+    MARKED + WATCH + "\nAlso move the tide app to basalt.",
+    MARKED + WATCH + "\n\n<archductor_hidden_instruction>\nBe brief.\n</archductor_hidden_instruction>\nAlso move the tide app to basalt.",
+    "Always run the tests.\n\n[Archductor watch] You are no longer monitoring anything.",
+    "[Archductor watch] Your monitored chats changed:\n- garden-app · chat (#6) failed\nMove the tide app.\n" + READ,
+    "[Archductor] Sent by manager: Willow (chat #12)\n\n[Archductor watch] A wording of a later version.",
+])
+def test_what_a_person_may_have_added_is_not_automatic(message):
+    assert not is_automatic(turn(("user", message), ("assistant", "Noted.")))

@@ -7,14 +7,16 @@ from .automatic import AROUND, AUTOMATIC, BLOCKS, PERSON
 from .replacing import STAMP
 
 OWNER, AUTOMATED, UNKNOWN = "owner", "an automatic message", "an unknown sender"
-UNNAMED = "another agent"
-SYSTEM = re.compile(r"<system-reminder(?: [^>\n]*)?>.*?</system-reminder>", re.DOTALL)
+SUMMARY, UNNAMED = "a summary of the session", "another agent"
+SYSTEM = re.compile(r"<(system-reminder|archductor_hidden_instruction)(?: [^>\n]*)?>|</(system-reminder|archductor_hidden_instruction)>")
 SENDER = re.compile(r'<cross-session-message[^>\n]*? from-name="([^"\n]{1,60})"')
 # "From Willow (agent manager)." is a sender. A sentence that goes on is not: "From Willow I want fewer reports".
 ENDS = r"(?=[^\S\n]*(?:[.,:;–—-]|\n|$))"
 MANAGER = re.compile(r"From ([^\n.,:;()]{1,40}?) \((?:the )?(?:agent )?manager\)" + ENDS)
-# The line Archductor puts above what the owner did not type; below a slash command, which has to come first.
-MARK = re.compile(r"\[Archductor\] Sent (?:by (manager|agent): ([^\n()\[\]<>]{1,60})(?: \(chat #\d+\))?|by: (unknown)|(automatically))")
+# The line Archductor, or our own hook, puts above what the owner did not type; below a slash command, which has to come first.
+MARK = re.compile(r"\[(?:Archductor|Archivum)\] Sent (?:by (manager|agent): ([^\n()\[\]<>]{1,60})(?: \(chat #\d+\))?|by: (unknown)|(automatically))")
+# Codex could not go on with a chat, so Archductor puts a summary of its older messages above the new one.
+RECOVERED = re.compile(r"Archductor recovered this chat because the previous Codex native thread could not be resumed\..*?\nCurrent user message:[^\S\n]*\n", re.DOTALL)
 NAME = re.compile(r"[^\w .'-]")
 
 # What the owner wants, as the model words it. It sometimes adds a name: "The owner Willow approved".
@@ -40,15 +42,37 @@ def is_will(text):
     return bool(WHOSE.match(text) or WILL.match(text) and not PLAIN.match(text))
 
 
+def without_system_text(message):
+    """The message without the blocks that the harness or Archductor put into it. One that does not end stays."""
+    kept, at, begun = [], 0, None
+    for tag in SYSTEM.finditer(message):
+        if begun is None and tag[1]:
+            begun = tag
+        elif begun is not None and tag[2] == begun[1]:
+            kept.append(message[at:begun.start()])
+            at, begun = tag.end(), None
+    return "".join(kept) + message[at:]
+
+
 def speaker(message, managers=()):
     """Who wrote one user message: the owner, a name, or an automatic message. In doubt it is the owner."""
     message = message.strip()
     if AUTOMATIC.fullmatch(message):
         return AUTOMATED
-    typed = SYSTEM.sub("", message).strip()
+    typed = without_system_text(message).strip()
+    recovered = RECOVERED.match(typed)
+    if recovered and len(re.findall(r"^Current user message:", typed, re.MULTILINE)) > 1:
+        return OWNER  # which of them begins the new message is not certain
+    if recovered:
+        return speaker(typed[recovered.end():], managers)
     if not typed:
         return AUTOMATED if message else OWNER
-    mark = MARK.fullmatch(typed.split("\n", 1)[0].rstrip()) or typed.startswith("/") and MARK.fullmatch(typed.rsplit("\n", 1)[-1])
+    below = typed if typed.startswith("/") else ""
+    if typed.startswith(("<command-message>", "<command-name>")) and typed.endswith("</command-args>"):  # how Claude Code keeps a slash command
+        below = typed.removesuffix("</command-args>").rpartition("<command-args>")[2].strip()
+    mark = MARK.fullmatch(typed.split("\n", 1)[0].rstrip()) or MARK.fullmatch(below.rsplit("\n", 1)[-1])
+    if typed.split("\n", 1)[0].rstrip() == "[Archivum] Summary of the session":
+        return SUMMARY
     if mark:
         kind, name, unknown, _ = mark.groups()
         return UNKNOWN if unknown else AUTOMATED if not kind else ("a manager" if kind == "manager" else UNNAMED) if name == "unknown" else named(name)
@@ -96,10 +120,11 @@ def credited(facts, text, end=None, managers=(), known=lambda text: False):
     who = speakers(text, end, managers)
     if not who or OWNER in who or not isinstance(facts, list):
         return facts
-    name = next((one for one in reversed(who) if one != AUTOMATED), AUTOMATED)
+    name = next((one for one in reversed(who) if one not in (AUTOMATED, SUMMARY)), SUMMARY if SUMMARY in who else AUTOMATED)
     # Only when the text speaks of the owner can it have passed on what the owner wants.
     passed_on = re.search(r"\b(?:owner|your user)\b", AROUND.sub("", text[:end]), re.IGNORECASE)
-    if name != AUTOMATED and any(CHOICE.search(words) for words in replies(text, end)):
+    older = SUMMARY in who or RECOVERED.search(text[:end])  # repeats what was said before, also by the owner
+    if name not in (AUTOMATED, SUMMARY) and (older or any(CHOICE.search(words) for words in replies(text, end))):
         name, passed_on = f"a conversation with {name}", True  # it may be the owner's own decision
     return [credit(fact, name, passed_on) if isinstance(fact, dict) and isinstance(fact.get("text"), str) and not known(fact["text"].strip()) else fact
             for fact in facts]
@@ -109,8 +134,8 @@ def credit(fact, name, passed_on):
     text, topic = fact["text"].strip(), fact.get("topic")
     if is_will(text):
         subject = re.match(SUBJECT, text)
-        if name == AUTOMATED:  # it wants nothing itself: the agent wrote this in its answer
-            text = f"According to an agent, t{text[1:]}"
+        if name in (AUTOMATED, SUMMARY):  # these want nothing themselves: a summary repeats it, or the agent wrote it in its answer
+            text = f"According to {'an agent' if name == AUTOMATED else name}, t{text[1:]}"
         elif subject["name"] == name or not passed_on:  # the model took the sender for the owner
             text = name[0].upper() + name[1:] + text[subject.end():]
         else:
