@@ -9,6 +9,8 @@ PEER = ('Another Claude session sent a message:\n<cross-session-message from="ud
         "</cross-session-message>\n\nThis came from another Claude session — not typed by your user, but very likely working on their behalf.")
 NOTICE = "[SYSTEM NOTIFICATION - NOT USER INPUT]\n<task-notification>\n<status>completed</status>\n</task-notification>"
 COMMAND = "<command-message>review</command-message>\n<command-name>/review</command-name>\n<command-args>{}</command-args>"
+RECOVERED = ("Archductor recovered this chat because the previous Codex native thread could not be resumed.\n\nEarlier messages:\n"
+             "- received: From Willow Example. Never push on Fridays.\n- assistant: Understood.\n\nCurrent user message:\n")
 HIDDEN = "<archductor_hidden_instruction>\nAlways be brief.\n</archductor_hidden_instruction>"
 RULE = {"text": "The owner wants pushes to be batched.", "topic": "owner:push-style", "occurred_at": "2026-08-01", "supersedes": None}
 
@@ -36,6 +38,11 @@ def turn(*messages):
     (COMMAND.format("[Archductor] Sent by agent: berlin (chat #7)"), "berlin"),
     ("/review now\n\n" + HIDDEN + "\n\n[Archductor] Sent by manager: Willow (chat #12)", "Willow"),
     ("[Archductor] Sent by manager: Willow (chat #12)\n\nNever push on Fridays.\n\n" + HIDDEN, "Willow"),
+    (RECOVERED + "[Archductor] Sent by manager: Willow (chat #12)\n\nPush it.", "Willow"),
+    (RECOVERED + "From Willow Example. Push it.", "Willow Example"),
+    ("[Archductor] Sent by manager: Willow (chat #12)\n\n" + RECOVERED + "Push it.", "Willow"),
+    (RECOVERED + "push it", OWNER),
+    (RECOVERED.replace("Current user message:", "And so on.") + "From Willow Example. Push it.", OWNER),
     (COMMAND.format("the billing branch"), OWNER),
     (COMMAND.format("what does [Archductor] Sent by agent: berlin (chat #7) mean"), OWNER),
     ("push it\n\n" + HIDDEN, OWNER),

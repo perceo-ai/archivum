@@ -18,11 +18,14 @@ def turn(*messages):
     return "\n".join(f"[2026-03-04T09:0{index}:00.000Z] {role}: {text}" for index, (role, text) in enumerate(messages))
 
 
+MARKED = "[Archductor] Sent automatically\n\n"
+
+
 def automatic(opening=WATCH):
     return turn(("user", opening), ("assistant", "The tide view is fixed."))
 
 
-@pytest.mark.parametrize("opening", [WATCH, TARGETS])
+@pytest.mark.parametrize("opening", [WATCH, TARGETS, MARKED + WATCH, MARKED + TARGETS])
 def test_known_automatic_messages_are_recognised(opening):
     assert is_automatic(automatic(opening))
     assert is_automatic(turn(("user", opening)))
@@ -34,6 +37,8 @@ def test_known_automatic_messages_are_recognised(opening):
     turn(("user", WATCH), ("assistant", "Fixed."), ("user", "Thanks. Use basalt from now on."), ("assistant", "Noted.")),
     turn(("user", "Use basalt."), ("assistant", "Noted."), ("user", WATCH), ("assistant", "Fixed.")),
     automatic(WATCH + "\nAlso move the tide app to basalt."),
+    automatic(MARKED + WATCH + "\nAlso move the tide app to basalt."),
+    automatic(MARKED + "Name this chat."),
     automatic(WATCH + " Also move the tide app to basalt."),
     automatic("Look at this:\n" + WATCH),
     automatic('Why do I get "[Archductor watch] Your monitored chats changed:"?'),
