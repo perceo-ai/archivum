@@ -9,7 +9,7 @@ from browser import Device, chromium, serve
 from archivum_v2.api import create_app, process_pending
 from archivum_v2.extraction import Extractor
 from archivum_v2.memory import Memory
-from archivum_v2.replacing import CHECK_PROMPT, happened_order, is_later, read_answers, session_times
+from archivum_v2.replacing import CHECK_PROMPT, happened_order, is_later, may_be_past, read_answers, session_times
 
 OLD = {"text": "The tide app runs on basalt", "topic": "machine:basalt:tide-app", "occurred_at": "2026-03-04"}
 NEW = {"text": "The tide app runs on juniper", "topic": "project:tide:host", "occurred_at": "2026-03-04"}
@@ -320,8 +320,29 @@ def test_restating_a_fact_needs_no_question(memory):
 
 def test_the_question_covers_facts_that_say_two_things_and_gives_the_dates(memory):
     assert "says something else" in CHECK_PROMPT and "plan" in CHECK_PROMPT
-    model = replace(memory, new={**NEW, "occurred_at": None})
-    assert model.asked == [[{"old": OLD["text"], "old_date": "2026-03-04", "new": NEW["text"], "new_date": None}]]
+    now = {"text": "The tide app now runs on juniper", "topic": NEW["topic"], "occurred_at": None}
+    model = replace(memory, new=now)
+    assert model.asked == [[{"old": OLD["text"], "old_date": "2026-03-04", "new": now["text"], "new_date": None}]]
+    assert current(memory) == {now["text"]}
+
+
+@pytest.mark.parametrize("topic", [NEW["topic"], OLD["topic"]])
+def test_a_fact_without_a_date_that_may_be_about_the_past_never_replaces_and_is_not_asked_about(memory, topic):
+    assert replace(memory, new={**NEW, "topic": topic, "occurred_at": None}).asked == []
+    assert current(memory) == {OLD["text"], NEW["text"]}
+
+
+@pytest.mark.parametrize("text, date, past", [
+    ("The tide app runs on juniper", None, True),
+    ("The tide app runs on juniper", "2026-03-04", False),
+    ("The tide app no longer runs on basalt", None, False),
+    ("Now the tide app runs on juniper", None, False),
+    ("The tide app ran on juniper until now", None, True),
+    ("The tide app is known to run on juniper", None, True),
+    ("The tide app runs on juniper", "some day", True),
+])
+def test_which_facts_may_be_about_the_past(text, date, past):
+    assert may_be_past(text, date) is past
 
 
 def test_each_question_is_counted_without_its_content(memory):
@@ -341,3 +362,10 @@ def test_a_failed_duration_record_does_not_lose_the_extraction(memory, monkeypat
     replace(memory)
     assert current(memory) == {NEW["text"]}  # stored and replaced, from the first and only extraction
     assert "replacement check not recorded: OperationalError" in caplog.text
+
+
+def test_the_question_asks_for_a_verdict_in_every_answer_and_one_without_it_is_not_read():
+    assert "ends with replaces, also when it is false" in CHECK_PROMPT
+    answer = {"n": 1, "old": "The tide app on basalt", "new": "The tide app on juniper", "lost": [], "why": "It moved."}
+    assert read_answers({"answers": [answer]}, 1) == [None]
+    assert read_answers({"answers": [{**answer, "replaces": False}]}, 1) == [""]

@@ -19,6 +19,7 @@ with --live. A case whose session could not be processed is reported and counts 
 """
 import argparse
 import json
+import math
 import os
 import re
 import sys
@@ -33,6 +34,7 @@ import synthetic  # noqa: E402
 from archivum_v2.api import brief_text, embed_pending, process_pending  # noqa: E402
 from archivum_v2.extraction import Extractor, parse_extra_body  # noqa: E402
 from archivum_v2.memory import Memory  # noqa: E402
+from archivum_v2.replacing import may_be_past  # noqa: E402
 from archivum_v2.search import Embedder  # noqa: E402
 
 CASES = ROOT / "docs" / "v2" / "eval" / "memory_cases.json"
@@ -171,15 +173,19 @@ def evaluate(template, folder, cases, live=None, seconds=None):
     return rows, failed, left_out
 
 
-CHANGES_NEEDED = 10  # of the 14 real changes: a model that never says yes is safe but useless
+CHANGES_NEEDED = 0.75  # of the real changes: a model that never says yes is safe but useless
 TRIES = 4  # for each pair, while requests fail or answers are missing
 
 
-def judge_pairs(live, size, pause=0):
+def judge_pairs(live, size, pause=0, tuning=False):
     """The model's answers on pairs of facts where it is known whether the new one replaces the old.
     True when it judged every fact that is still true, replaced none of them and found enough of the real changes.
-    `size` is how many pairs one request asks about, `pause` the seconds between requests."""
-    pairs, reasons, failed = json.loads(PAIRS.read_text()), {}, 0
+    `size` is how many pairs one request asks about, `pause` the seconds between requests. `tuning` leaves out the
+    pairs that are held back, which are only for the final runs. The server never asks about a fact that may describe
+    an earlier time, so neither does this."""
+    pairs = [pair for pair in json.loads(PAIRS.read_text()) if not (tuning and pair.get("held_back"))]
+    refused = {number for number, pair in enumerate(pairs) if may_be_past(pair["new"], pair["new_date"])}
+    reasons, failed = dict.fromkeys(refused, ""), 0
     for attempt in range(TRIES):
         waiting = [number for number in range(len(pairs)) if reasons.get(number) is None]
         for start in range(0, len(waiting), size):
@@ -195,9 +201,11 @@ def judge_pairs(live, size, pause=0):
     approved = {number for number, reason in reasons.items() if reason}
     unjudged = {number for number in range(len(pairs)) if reasons.get(number) is None}
     kept, lost, found = len(pairs) - len(changes), approved - changes, approved & changes
-    passed = not lost and not unjudged - changes and len(found) >= CHANGES_NEEDED
+    needed = math.ceil(CHANGES_NEEDED * len(changes))
+    passed = not lost and not unjudged - changes and len(found) >= needed
     print(f"{'PASS' if passed else 'FAIL'}: true facts wrongly replaced {len(lost)} of {kept} (none allowed), not judged {len(unjudged - changes)} (none allowed); "
-          f"real changes found {len(found)} of {len(changes)} (at least {CHANGES_NEEDED} needed), not judged {len(unjudged & changes)}")
+          f"real changes found {len(found)} of {len(changes)} (at least {needed} needed), not judged {len(unjudged & changes)}; "
+          f"{len(refused)} refused without asking, {len(refused & changes)} of them real changes")
     # An approval whose reason says that something still holds is a mistake no code can see, so all are printed.
     for name, numbers in (("wrongly replaced", lost), ("not judged", unjudged), ("missed", changes - approved - unjudged), ("approved", found)):
         for number in sorted(numbers):
@@ -226,6 +234,7 @@ def main():
     parser.add_argument("--live", action="store_true", help="use ARCHIVUM_LLM_* and ARCHIVUM_EMBED_MODEL")
     parser.add_argument("--pairs", action="store_true", help="only ask the model which of the known pairs are replacements")
     parser.add_argument("--size", type=int, default=2, help="with --pairs: pairs in one request")
+    parser.add_argument("--tuning", action="store_true", help="with --pairs: leave out the pairs that are held back")
     parser.add_argument("--pause", type=float, default=0, help="with --pairs: seconds between requests")
     parser.add_argument("--goals", help="only these, such as 1,guard")
     parser.add_argument("--case", help="only cases whose name contains this")
@@ -241,7 +250,7 @@ def main():
         cases = [case for case in cases if args.case in case["name"]]
     if args.pairs:
         passed = judge_pairs(Timed(Extractor(os.environ["ARCHIVUM_LLM_BASE_URL"], os.environ["ARCHIVUM_LLM_API_KEY"], os.environ["ARCHIVUM_LLM_MODEL"],
-                                           parse_extra_body(os.environ.get("ARCHIVUM_LLM_EXTRA_BODY")))), args.size, args.pause)
+                                           parse_extra_body(os.environ.get("ARCHIVUM_LLM_EXTRA_BODY")))), args.size, args.pause, args.tuning)
         sys.exit(0 if passed else 1)
     with tempfile.TemporaryDirectory() as folder:
         template = new_template(folder, args.filler)

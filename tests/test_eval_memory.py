@@ -94,8 +94,8 @@ def misses(count):
     (lambda pair: pair["replaces"] or pair["old"].startswith("The owner drinks tea"), False),  # one true fact lost
     (lambda pair: None if pair["old"].startswith("The owner drinks tea") else pair["replaces"], False),  # one true fact never judged
     (lambda pair: pair["replaces"] and len(pair["new"]) < 120, False),  # refuses every long new fact
-    (misses(4), True),
-    (misses(5), False),
+    (misses(5), True),
+    (misses(6), False),
 ])
 @pytest.mark.parametrize("size", [2, 4, 10])
 def test_the_pair_check_needs_every_true_fact_judged_and_kept_and_most_real_changes(answer, passed, size):
@@ -110,5 +110,22 @@ def test_the_pair_check_asks_failed_requests_again(capsys):
 
 def test_the_pair_check_asks_again_only_about_pairs_without_an_answer(capsys):
     first = Answers(lambda pair: None if len(first.checks) == 1 else pair["replaces"])
-    assert eval_memory.judge_pairs(first, 4) is True and len(first.checks) == 12
+    assert eval_memory.judge_pairs(first, 4) is True and len(first.checks) == 15
     assert "approved: Paper Kite version 3.4.0" in capsys.readouterr().out  # every approval is shown with its reason
+
+
+def test_held_back_pairs_are_not_asked_about_while_tuning():
+    asked = []
+    judge = Answers(lambda pair: asked.append(pair) or pair["replaces"])
+    assert eval_memory.judge_pairs(judge, 4, tuning=True) is True
+    assert asked and not any(pair.get("held_back") for pair in asked)
+    eval_memory.judge_pairs(judge, 4)
+    assert any(pair.get("held_back") for pair in asked)
+
+
+def test_the_pair_check_does_not_ask_what_the_server_refuses(capsys):
+    asked = []
+    assert eval_memory.judge_pairs(Answers(lambda pair: asked.append(pair) or pair["replaces"]), 4) is True
+    undated = [pair["new"] for pair in asked if not pair["new_date"]]
+    assert undated and all("now" in text for text in undated)
+    assert "6 refused without asking, 0 of them real changes" in capsys.readouterr().out

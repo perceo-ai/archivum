@@ -10,6 +10,8 @@ from datetime import datetime, timezone
 
 # How hooks write a message: "[2026-03-04T18:00:00Z] user: ..."
 STAMP = re.compile(r"(?m)^\[(\d{4}-\d\d-\d\dT[^\]\n]{1,40})\] (?:user|assistant): ")
+# Words by which a fact without a date says that it holds at the time of the conversation
+CURRENT_WORDS = re.compile(r"(?<!until )(?<!till )(?<!by )\b(?:now|currently|nowadays|these days|at present|no longer|any ?more)\b", re.IGNORECASE)
 CHECKS_PER_PIECE = 10  # further proposals from one piece are not checked, so they keep both facts
 CHECKS_PER_REQUEST = 4  # few enough to stay clear of the time limit, and a failure keeps only these facts
 
@@ -20,7 +22,8 @@ CHECK_PROMPT = (
     "It does only when both describe the same single thing (the same software on the same machine, the same setting "
     "of the same project, the same choice of the same person) and that thing cannot be both ways at once now.\n"
     "It does not when they are about different machines, projects, people, environments or accounts, about different "
-    "versions or components that can exist side by side, about separate events, or when the new fact only adds detail. "
+    "versions or components that can exist side by side, about separate events (what happened on one day still happened "
+    "when something similar happens on another), or when the new fact only adds detail. "
     "It does not when the old fact also says something else that the new one does not replace: hiding the old fact would "
     "lose that part. Such parts are limits, thresholds, deadlines, conditions, exceptions, reasons, permissions and rules for "
     "how to do something, even when they are only a side remark and the main point has clearly changed. "
@@ -31,7 +34,7 @@ CHECK_PROMPT = (
     "of the old fact that the new fact neither repeats nor changes, however minor it seems; the outdated value itself, "
     "details of the old place or version that ended together with it (an address, path or size), its date and who reported it "
     "do not belong there. When lost is not empty, replaces is false. why is one sentence "
-    "saying whether any part of the old fact is still true, and why."
+    "saying whether any part of the old fact is still true, and why. Every answer ends with replaces, also when it is false."
 )
 
 
@@ -70,6 +73,12 @@ def is_later(happened, said, same_topic):
     if happened == -1 or said is False:
         return False
     return True if said else happened == 1 and same_topic
+
+
+def may_be_past(text, happened_at):
+    """Whether a fact has no date and does not say that it holds now. It can then describe an earlier time, however
+    late the conversation was, so it never replaces another fact. The model is told so too, but does not keep to it."""
+    return not moment(happened_at) and not CURRENT_WORDS.search(text)
 
 
 def check_message(pairs):

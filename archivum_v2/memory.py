@@ -15,7 +15,7 @@ from .claims import claim_subject, claim_topic, may_replace, member_key
 from .entities import entity_key, entity_matches, named_in, normalize_name
 from .migrations import add_vault, run as run_migrations
 from .redaction import redact
-from .replacing import happened_order, is_later, moment, session_times
+from .replacing import happened_order, is_later, may_be_past, moment, session_times
 from .repos import canonical_repo
 from .search import VectorIndex, normalized, passages, related, rrf
 from .session_schema import migrate as migrate_session_search
@@ -703,6 +703,8 @@ class Memory:
         compared, because restating a fact with a newer date gives it a new row."""
         if database.execute("SELECT 1 FROM restored_facts r JOIN facts f ON f.id = r.fact_id WHERE f.scope_id = ? AND f.text = ? COLLATE NOCASE",
                             (old["scope_id"], old["text"])).fetchone():
+            return False
+        if may_be_past(fact["text"], fact.get("occurred_at")):
             return False
         same_topic = bool(topic) and topic == normalize_topic(old["topic"])
         happened = happened_order(fact.get("occurred_at"), old["occurred_at"])
