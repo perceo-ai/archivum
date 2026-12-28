@@ -118,3 +118,24 @@ def credit(fact, name, passed_on):
     if isinstance(topic, str) and topic.startswith("owner:"):
         topic = None  # the owner's profile is made of what the owner said
     return {**fact, "text": text, "topic": topic}
+
+
+def is_instruction(text, who):
+    """Whether a stored fact is a rule or wish credited to one of these speakers."""
+    return text.startswith("According to ") or any(
+        text.lower().startswith(name.lower() + " ") and is_will("The owner" + text[len(name):]) for name in who)
+
+
+def may_replace_by_speaker(old, old_sources, new, new_sources):
+    """Whether the fact `new` may replace `old`, by who spoke in the texts that stated each: lists as from speakers().
+
+    What an agent reports can make a fact outdated, but not a rule or wish of the owner. What an agent
+    or a manager wants replaces nothing that the owner may have said."""
+    def owners(text, sources):  # what is credited to someone is not the owner's, whoever else speaks in that text
+        return not credited_to_someone(text, sources) and any(not who or OWNER in who for who in sources)
+
+    def credited_to_someone(text, sources):
+        return is_instruction(text, [name for who in sources for name in who if name != OWNER])
+    if owners(new, new_sources) or not owners(old, old_sources):
+        return True
+    return not (is_will(old) or credited_to_someone(new, new_sources))

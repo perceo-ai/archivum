@@ -20,7 +20,7 @@ from .repos import canonical_repo
 from .search import VectorIndex, normalized, passages, related, rrf
 from .session_schema import migrate as migrate_session_search
 from .sign_out import sign_out
-from .speakers import OWNER, speakers
+from .speakers import OWNER, may_replace_by_speaker, speakers
 from .topics import normalize_topic
 
 
@@ -733,6 +733,8 @@ class Memory:
             return False
         if may_be_past(fact["text"], fact.get("occurred_at")):
             return False
+        if not may_replace_by_speaker(old["text"], self._who(database, old["id"]), fact["text"].strip(), [speakers(source["text"], end, self.managers)]):
+            return False
         same_topic = bool(topic) and topic == normalize_topic(old["topic"])
         happened = happened_order(fact.get("occurred_at"), old["occurred_at"])
         said = self._said_later(database, old, source_id, source["text"], source["processed"], end)
@@ -794,8 +796,12 @@ class Memory:
                 stated = None if may_be_past(row["text"], row["occurred_at"]) else self._stated_after(database, row["id"], source_id, said[1])
                 if not stated or happened_order(row["occurred_at"], fact.get("occurred_at")) == -1:
                     break  # not certainly later, so the place is unclear: keep both
+                # The owner's rule stays, whatever an agent said later. The owner may have ended it themself before that.
+                allowed = may_replace_by_speaker(text, [speakers(source["text"], end, self.managers)], row["text"], self._who(database, row["id"]))
                 first, replaced = self._first_copy(database, row["id"])
-                if not replaced or self._said_later(database, {"id": replaced}, source_id, source["text"], source["processed"], end) is True:
+                if not allowed and not replaced:
+                    break
+                if allowed and (not replaced or self._said_later(database, {"id": replaced}, source_id, source["text"], source["processed"], end) is True):
                     yield row, stated
                     break
                 if database.execute("SELECT 1 FROM facts f JOIN sources s ON s.id = f.source_id WHERE f.id = ? AND s.agent = 'owner'", (first,)).fetchone():
