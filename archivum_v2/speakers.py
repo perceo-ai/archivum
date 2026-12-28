@@ -16,12 +16,14 @@ MANAGER = re.compile(r"From ([^\n.,:;()]{1,40}?) \((?:the )?(?:agent )?manager\)
 MARK = re.compile(r"\[Archductor\] Sent (?:by (manager|agent): ([^\n()\[\]<>]{1,60})(?: \(chat #\d+\))?|by: (unknown)|(automatically))")
 NAME = re.compile(r"[^\w .'-]")
 
-# What the owner wants, as the model words it.
+# What the owner wants, as the model words it. It sometimes adds a name: "The owner Willow approved".
+SUBJECT = r"The owner(?:,? \(?(?P<name>[A-Z][\w'-]*(?: [A-Z][\w'-]*){0,2})\)?,?)?"
 WILL = re.compile(
-    r"The owner(?: (?:always|also|never|still|now|generally|usually|explicitly))? (?:has|gave|set|made|wants?|prefers?|requires?|decided|chose|prohibits?|"
-    r"forbids?|forbade|instructed|told|asked|approved|allows?|allowed|authorized|insists?|expects?|does not (?:want|allow|need|like)|likes|dislikes)\b")
+    SUBJECT + r"(?: (?:also|never|still|now|always|\w+ly))? (?:has|gave|set|made|wants?|prefers?|requires?|decided|chose|prohibits?|prohibited|"
+    r"forbids?|forbade|instructed|told|asked|requested|approved|confirmed|agreed|accepted|granted|permits?|permitted|rejected|declined|allows?|allowed|"
+    r"authorized|insists?|insisted|expects?|does not (?:want|allow|need|like)|likes|dislikes)\b")
 # Of these verbs, some also tell plain facts: "The owner has a cat".
-PLAIN = re.compile(r"The owner(?: \w+)? (?:has|gave|set|made)\b(?!.{0,40}\b(?:rules?|preference|approval|permission|policy|limit|instructions?)\b)")
+PLAIN = re.compile(SUBJECT + r"(?: \w+)? (?:has|gave|set|made)\b(?!.{0,40}\b(?:rules?|preference|approval|permission|policy|limit|instructions?)\b)")
 WHOSE = re.compile(r"The owner's (?=(?:\w+ ){0,3}?(?:rules?|preferences?|wish(?:es)?|decisions?|instructions?|policy) )")
 
 
@@ -80,17 +82,17 @@ def credited(facts, text, end=None, managers=()):
     name = next((one for one in reversed(who) if one != AUTOMATED), AUTOMATED)
     # Only when the text speaks of the owner can it have passed on what the owner wants.
     passed_on = re.search(r"\b(?:owner|your user)\b", AROUND.sub("", text[:end]), re.IGNORECASE)
-    return [credit(fact, name, passed_on) if isinstance(fact, dict) and isinstance(fact.get("text"), str) and is_will(fact["text"].strip()) else fact
-            for fact in facts]
+    return [credit(fact, name, passed_on) if isinstance(fact, dict) and isinstance(fact.get("text"), str) else fact for fact in facts]
 
 
 def credit(fact, name, passed_on):
-    text = fact["text"].strip()
-    if passed_on:
-        text = f"According to {name}, t{text[1:]}"
-    else:
-        text = name[0].upper() + name[1:] + text[len("The owner"):]
-    topic = fact.get("topic")
+    text, topic = fact["text"].strip(), fact.get("topic")
+    if is_will(text):
+        subject = re.match(SUBJECT, text)
+        if subject["name"] == name or not passed_on:  # the model took the sender for the owner
+            text = name[0].upper() + name[1:] + text[subject.end():]
+        else:
+            text = f"According to {name}, t{text[1:]}"
     if isinstance(topic, str) and topic.startswith("owner:"):
-        topic = None  # it says nothing about the owner
+        topic = None  # the owner's profile is made of what the owner said
     return {**fact, "text": text, "topic": topic}

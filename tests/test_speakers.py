@@ -50,6 +50,8 @@ def test_who_wrote_a_message(message, who):
     ("The owner has a rule that pushes are batched.", True), ("The owner decided to use DuckDB.", True),
     ("The owner gave standing approval to merge.", True), ("The owner does not want merge commits.", True),
     ("The owner's preference for commits is plain English.", True), ("The owner always wants short answers.", True),
+    ("The owner confirmed the plan.", True), ("The owner agreed to merge on Fridays.", True), ("The owner Willow Example approved the merge.", True),
+    ("The owner (Willow) explicitly instructed agents to squash.", True), ("The owner, Willow, decided to wait.", True), ("The owner Willow has a cat.", False),
     ("The owner has a cat.", False), ("The owner drinks tea.", False), ("The owner's laptop is walnut.", False),
     ("The owner had a dentist appointment.", False), ("Moonbase runs on juniper.", False), ("Willow wants pushes to be batched.", False),
 ])
@@ -82,9 +84,22 @@ def test_in_doubt_facts_stay_as_they_are(text):
     assert credited([RULE], text) == [RULE]
 
 
-def test_facts_that_are_no_wish_stay_as_they_are():
-    facts = [{"text": "The certificate of Harbor Map expired.", "topic": None}, {"text": "The owner drinks tea.", "topic": "owner:drinks"}]
-    assert credited(facts, turn(("user", PEER))) == facts
+@pytest.mark.parametrize("wrote, stored", [
+    ("The owner Willow approved the merge.", "Willow approved the merge."),
+    ("The owner (Willow) explicitly instructed agents to squash.", "Willow explicitly instructed agents to squash."),
+    ("The owner, Willow, decided to wait.", "Willow decided to wait."),
+    ("The owner confirmed the plan.", "According to Willow, the owner confirmed the plan."),
+    ("The owner Ada confirmed the plan.", "According to Willow, the owner Ada confirmed the plan."),
+])
+def test_a_sender_taken_for_the_owner_is_named_once(wrote, stored):
+    [fact] = credited([{**RULE, "text": wrote}], turn(("user", "From Willow (agent manager). The owner is fine with the plan.")))
+    assert fact["text"] == stored
+
+
+def test_facts_that_are_no_wish_keep_their_words_but_leave_the_owners_profile():
+    facts = [{"text": "The certificate of Harbor Map expired.", "topic": "project:harbor-map:certificate"}, {"text": "The owner drinks tea.", "topic": "owner:drinks"}]
+    assert credited(facts, turn(("user", PEER))) == [facts[0], {"text": "The owner drinks tea.", "topic": None}]
+    assert credited(facts, turn(("user", "i drink tea"))) == facts
 
 
 def test_a_message_that_comes_after_the_piece_does_not_count():
