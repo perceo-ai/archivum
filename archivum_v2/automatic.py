@@ -20,7 +20,7 @@ AUTOMATIC = re.compile(rf"{WATCH}|\[Archductor\] Sent automatically\n(?:.*\n)?{W
 
 
 # What the harness puts around messages of other agents and of background tasks. A message made of nothing else has no typed words.
-BLOCKS = re.compile(r"<cross-session-message(?: [^>\n]*)?>.*?</cross-session-message>|<task-notification>.*?</task-notification>", re.DOTALL)
+BLOCKS = re.compile(r"<(cross-session-message)(?: [^>\n]*)?>|<(task-notification)>|</(cross-session-message|task-notification)>")
 AROUND = re.compile(
     r"^(?:Another Claude session sent a message(?: while you were working)?:|This came from another Claude session — not typed by your user\b.*"
     r"|\[SYSTEM NOTIFICATION - NOT USER INPUT\]|This is an automated background-task event, NOT a message from the user\."
@@ -30,6 +30,27 @@ AROUND = re.compile(
 
 # Archductor's line above a message that the owner did not type.
 SENT = re.compile(r"\[Archductor\] Sent (?:by|automatically)[^\n]*\n+")
+
+
+def without_blocks(tags, text):
+    """The text without its blocks, and whether there was one. `tags` finds each beginning and, as its last group, each end.
+
+    The tags are read once from first to last: a pattern for whole blocks starts over at every beginning. A block without an end stays."""
+    kept, at, begun = [], 0, None
+    for tag in tags.finditer(text):
+        name = tag[tag.lastindex]
+        if tag.lastindex < tags.groups:
+            begun = begun or (name, tag.start())
+        elif begun and begun[0] == name:
+            kept.append(text[at:begun[1]])
+            at, begun = tag.end(), None
+    return "".join(kept) + text[at:], bool(kept)
+
+
+def only_blocks(message):
+    """Whether a message holds other agents' messages or notices of background tasks, and nothing else but what the harness writes around them."""
+    rest, found = without_blocks(BLOCKS, message)
+    return found and not AROUND.sub("", rest).strip()
 
 
 def user_messages(text):
@@ -52,5 +73,4 @@ def is_automatic(text):
 def is_from_agents(text):
     """Whether every user message in a session's text came from another agent or a background task. In doubt it is not."""
     messages = user_messages(text)
-    return bool(messages) and all(BLOCKS.search(message) and not AROUND.sub("", BLOCKS.sub("", SENT.sub("", message, count=1) if SENT.match(message) else message)).strip()
-                                  for message in messages)
+    return bool(messages) and all(only_blocks(SENT.sub("", message, count=1) if SENT.match(message) else message) for message in messages)

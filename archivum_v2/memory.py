@@ -718,12 +718,17 @@ class Memory:
         times = corrected + [(session_times(row["text"]) or (None, None))[1] for row in others if row["agent"] != "owner"]
         return said[0] > max(times) if said and all(times) else None
 
-    def _who(self, database, fact_id):
-        """Who spoke in each text that stated a fact, also in the same words with another date: that is a row of its own."""
+    def _who(self, database, fact_id, but=None, after=None):
+        """Who spoke in each text that stated a fact, also in the same words with another date: that is a row of its own.
+
+        With `after`, only in the texts that certainly began after that time, and not in the source `but`."""
+        def counts(row):
+            began = moment(row["recorded_at"]) if row["agent"] == "owner" else (session_times(row["text"]) or (None,))[0]
+            return row["id"] != but and began is not None and began > after
         rows = database.execute(
-            "SELECT DISTINCT s.id, s.text FROM facts f JOIN facts same ON same.scope_id = f.scope_id AND same.project_id IS f.project_id "
+            "SELECT DISTINCT s.id, s.agent, s.recorded_at, s.text FROM facts f JOIN facts same ON same.scope_id = f.scope_id AND same.project_id IS f.project_id "
             "AND same.text = f.text COLLATE NOCASE JOIN fact_sources fs ON fs.fact_id = same.id JOIN sources s ON s.id = fs.source_id WHERE f.id = ?", (fact_id,))
-        return [speakers(row["text"], managers=self.managers) for row in rows]
+        return [speakers(row["text"], managers=self.managers) for row in rows if after is None or counts(row)]
 
     def owner_may_have_said(self, fact_id):
         """Whether a stored fact comes from a text with a message that may be the owner's."""
@@ -814,8 +819,9 @@ class Memory:
                 stated = None if may_be_past(row["text"], row["occurred_at"]) else self._stated_after(database, row["id"], source_id, said[1])
                 if not stated or happened_order(row["occurred_at"], fact.get("occurred_at")) == -1:
                     break  # not certainly later, so the place is unclear: keep both
-                # The owner's rule stays, whatever an agent said later. The owner may have ended it themself before that.
-                allowed = may_replace_by_speaker(text, [speakers(source["text"], end, self.managers)], row["text"], self._who(database, row["id"]))
+                # The owner's rule stays, whatever an agent said later, also in words the owner used before that rule.
+                # The owner may have ended it themself before that.
+                allowed = may_replace_by_speaker(text, [speakers(source["text"], end, self.managers)], row["text"], self._who(database, row["id"], source_id, said[1]))
                 first, replaced = self._first_copy(database, row["id"])
                 if not allowed and not replaced:
                     break
