@@ -9,6 +9,7 @@
 1 | deleted backup | replaced ^(?!.*(deleted|no longer|removed)).*orchard-prev-0420
 1 | undated old fact | recall What is the address of the Moonbase wiki?
 guard | undated old fact stays, though called gone | current hosted at wiki\.moonbase\.example
+1 | change the model did not link | recall Which Postgres version is the Night Train database on marlin?
 1 | permission count changed | recall Do any agents have the export permission in Copper Kettle?
 1 | permission count changed | replaced ^no agent
 guard | finding inside a status update | recall Where is the Lighthouse import cache?
@@ -55,3 +56,4 @@ guard | back to an earlier version | recall Which Paper Kite version is installe
 1 | two versions side by side | current 3\.11
 1 | two versions side by side | current 3\.13
 1 | correction, then a note without a time but with a later date | current Harbour Climbing
+1 | replaced fact in an older session that arrives late | replaced 8600

@@ -17,7 +17,7 @@ from .migrations import add_vault, run as run_migrations
 from .redaction import redact
 from .replacing import happened_order, is_later, moment, session_times
 from .repos import canonical_repo
-from .search import VectorIndex, normalized, passages, related, rrf
+from .search import VectorIndex, normalized, passages, prefer_newer, related, rrf
 from .session_schema import migrate as migrate_session_search
 from .sign_out import sign_out
 from .topics import normalize_topic
@@ -71,6 +71,8 @@ RECORD_AGENT = "record"  # the source of a problem or fix that was recorded deli
 # The same test as `is_record`, as SQL over `facts f`.
 RECORD = f"f.kind IN ('problem', 'fix') AND (SELECT agent FROM sources WHERE id = f.source_id) = '{RECORD_AGENT}'"
 CURRENT = "NOT EXISTS (SELECT 1 FROM facts child WHERE child.scope_id = f.scope_id AND child.supersedes = f.id)"
+# When a fact was true, not when it arrived: old sessions are often sent late. A date in the future does not lead.
+NEWEST = "MIN(COALESCE(f.occurred_at, f.recorded_at), f.recorded_at) DESC, f.recorded_at DESC"
 FACT_SELECT = (
     "SELECT f.*, s.agent, s.external_id, (SELECT GROUP_CONCAT(source_id) FROM fact_sources WHERE scope_id = f.scope_id AND fact_id = f.id) AS source_ids "
     "FROM facts f JOIN sources s ON s.id = f.source_id AND s.scope_id = f.scope_id "
@@ -745,6 +747,16 @@ class Memory:
         database.execute("UPDATE facts SET supersedes = ? WHERE id = ?", (old_id, first["id"]))
         return first["id"]
 
+    def _replaced_before(self, database, source_id, source, text, end):
+        """The replaced fact with this very text, when this piece was said before what replaced it: old news, not a change back."""
+        rows = database.execute(
+            "SELECT f.id, child.id AS next FROM facts f JOIN facts child ON child.supersedes = f.id AND child.scope_id = f.scope_id "
+            "WHERE f.scope_id = ? AND f.project_id IS ? AND f.text = ? COLLATE NOCASE", (source["scope_id"], source["project_id"], text)).fetchall()
+        for row in rows:
+            if self._said_later(database, {"id": row["next"]}, source_id, source["text"], source["processed"], end) is False:
+                return row["id"]
+        return None
+
     def undo_replacement(self, fact_id):
         """Make the fact that `fact_id` replaced current again, beside it, and keep it from being replaced
         automatically. Returns the older fact's id."""
@@ -840,6 +852,11 @@ class Memory:
                         if linked:
                             database.execute("INSERT INTO replacements VALUES (?, ?, ?, ?)", (linked, replacing_id, redact(reason) if reason else None, timestamp()))
                     predecessor_id = replacing_id = None
+                if not existing and not company:
+                    past = self._replaced_before(database, source_id, source, content, processed)
+                    if past:
+                        database.execute("INSERT OR IGNORE INTO fact_sources(scope_id, fact_id, source_id) VALUES (?, ?, ?)", (source_scope, past, source_id))
+                        continue
                 if existing:
                     existing_time = event_time(existing["occurred_at"])
                     if not new_time or (existing_time and new_time <= existing_time):
@@ -1096,7 +1113,7 @@ class Memory:
         """Current facts whose topic belongs to exactly this key, newest first."""
         scope_id = require_scope(scope_id)
         with self.connect() as database:
-            rows = database.execute(f"{FACT_SELECT} WHERE f.scope_id = ? AND {CURRENT} AND f.topic IS NOT NULL ORDER BY f.recorded_at DESC", (scope_id,)).fetchall()
+            rows = database.execute(f"{FACT_SELECT} WHERE f.scope_id = ? AND {CURRENT} AND f.topic IS NOT NULL ORDER BY {NEWEST}", (scope_id,)).fetchall()
         return [self.fact_dict(fact) for fact in rows if entity_key(fact["topic"]) == key]
 
     def entity(self, key, with_facts=True, scope_id=DEFAULT_SCOPE, records=True):
@@ -1212,7 +1229,7 @@ class Memory:
             project_where = "AND f.project_id IS ?" if project_id is not None else ""
             project_values = [project_id] if project_id is not None else []
             return [row[0] for row in database.execute(
-                f"SELECT id FROM facts f WHERE f.scope_id = ? {project_where} AND ({clause}) AND {CURRENT} ORDER BY f.recorded_at DESC LIMIT ?",
+                f"SELECT id FROM facts f WHERE f.scope_id = ? {project_where} AND ({clause}) AND {CURRENT} ORDER BY {NEWEST} LIMIT ?",
                 (scope_id, *project_values, *values, limit))]
 
     def recall(self, query="", limit=20, since=None, until=None, entity=None, mode="auto", scope_id=DEFAULT_SCOPE, project_id=None, records=True):
@@ -1263,7 +1280,7 @@ class Memory:
             # Without a window (or a bare-name entity) the newest `limit` rows are the answer.
             bounded = not windowed and (not entity or prefix)
             with self.connect() as database:
-                sql = f"{FACT_SELECT} WHERE f.scope_id = ? AND {CURRENT}{where} ORDER BY f.recorded_at DESC" + (" LIMIT ?" if bounded else "")
+                sql = f"{FACT_SELECT} WHERE f.scope_id = ? AND {CURRENT}{where} ORDER BY {NEWEST}" + (" LIMIT ?" if bounded else "")
                 rows = database.execute(sql, [scope_id, *values] + ([limit] if bounded else [])).fetchall()
             recent = [dict(self.fact_dict(row), score=0.0) for row in rows]
             return [fact for fact in recent if keep(fact)][:limit]
@@ -1293,13 +1310,16 @@ class Memory:
                     self.last_recall_mode = "hybrid"
             except Exception:
                 pass  # embeddings unavailable: keyword results, reported as such
-        rankings.append(self._entity_ranked(query, depth, scope_id=scope_id, project_id=project_id))
+        # Facts of a named entity that match no word of the question follow those that do.
+        named = self._entity_ranked(query, -1, scope_id=scope_id, project_id=project_id)  # all: a large entity's match may be old
+        matched = {fact_id: place for place, fact_id in enumerate(rankings[0])}
+        rankings.append(sorted(named, key=lambda fact_id: matched.get(fact_id, len(matched)))[:depth])
         if recorded:
             rankings = [first(ranking, lambda fact_id: fact_id, wanted, wanted if records else 0) for ranking in rankings]
         fused = rrf([ranking for ranking in rankings if ranking])
         found = self._facts_by_id([fact_id for fact_id, _ in fused], scope_id=scope_id)
         results = [dict(found[fact_id], score=round(score, 6)) for fact_id, score in fused if fact_id in found]
-        results = [fact for fact in results if keep(fact)]
+        results = prefer_newer(query, [fact for fact in results if keep(fact)])
         if recorded and len(results) > limit:
             # Records get half the places, or more only where there are too few facts to fill the rest.
             facts = sum(fact["id"] not in recorded for fact in results)

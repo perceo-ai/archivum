@@ -115,6 +115,28 @@ def related(parts, texts, limit):
     return list(ordered)[:limit] + [index for index in range(len(texts)) if index not in ordered][:max(0, limit - len(ordered))]
 
 
+COMMON = frozenset("the and for with from that this which what when where who how does did has have had was were are its now not currently right".split())
+SAME_THING = 0.6  # share of the shorter fact's words that the other one repeats
+
+
+def prefer_newer(query, facts):
+    """Move a newer fact ahead of an older one about the same thing, if it matches the question at least as well.
+
+    Both stay, so a wrong guess here only changes the order."""
+    asked, said = words(query) - COMMON, {fact["id"]: words(fact["text"]) - COMMON for fact in facts}
+    ordered = []
+    for fact in facts:
+        mine, place = said[fact["id"]], len(ordered)
+        for index, other in enumerate(ordered):
+            theirs = said[other["id"]]
+            if (fact["occurred_at"] or "")[:10] > (other["occurred_at"] or "")[:10] and asked & theirs <= mine \
+                    and len(mine & theirs) >= SAME_THING * min(len(mine), len(theirs)):
+                place = index
+                break
+        ordered.insert(place, fact)
+    return ordered
+
+
 class VectorIndex:
     """In-memory matrix of the current facts' vectors for one model, searched by dot product."""
 

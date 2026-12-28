@@ -99,7 +99,7 @@ class Timed:
 
 def store(memory, name, session, live=None):
     if "correct" in session:
-        found = [fact for fact in memory.recall(limit=100) if matches(session["correct"], fact["text"])]
+        found = [fact for fact in memory.history() if matches(session["correct"], fact["text"]) and memory.current_fact(fact["id"])]
         if found:
             memory.correct(found[0]["id"], session["text"])
         return
