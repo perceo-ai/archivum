@@ -20,6 +20,7 @@ from .repos import canonical_repo
 from .search import VectorIndex, normalized, passages, related, rrf
 from .session_schema import migrate as migrate_session_search
 from .sign_out import sign_out
+from .speakers import OWNER, speakers
 from .topics import normalize_topic
 
 
@@ -707,6 +708,20 @@ class Memory:
             return False
         times = corrected + [(session_times(row["text"]) or (None, None))[1] for row in others if row["agent"] != "owner"]
         return said[0] > max(times) if said and all(times) else None
+
+    def _who(self, database, fact_id):
+        """Who spoke in each text that stated a fact, also in the same words with another date: that is a row of its own."""
+        rows = database.execute(
+            "SELECT DISTINCT s.id, s.text FROM facts f JOIN facts same ON same.scope_id = f.scope_id AND same.project_id IS f.project_id "
+            "AND same.text = f.text COLLATE NOCASE JOIN fact_sources fs ON fs.fact_id = same.id JOIN sources s ON s.id = fs.source_id WHERE f.id = ?", (fact_id,))
+        return [speakers(row["text"], managers=self.managers) for row in rows]
+
+    def owner_may_have_said(self, fact_id):
+        """Whether a stored fact comes from a text with a message that may be the owner's."""
+        if not fact_id:
+            return False
+        with self.connect() as database:
+            return any(not who or OWNER in who for who in self._who(database, fact_id))
 
     def _may_replace(self, database, source_id, source, fact, topic, old, end):
         """Whether a private fact from this piece is certainly later than `old`, a current fact it wants to replace.

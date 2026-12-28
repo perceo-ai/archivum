@@ -205,10 +205,12 @@ def process_pending(memory, extractor, company_provider_approved=False):
                 if scope_id != DEFAULT_SCOPE and hasattr(extractor, "with_context")
                 else extractor
             )
-            facts = active_extractor(piece, memory.candidates(piece, scope_id=scope_id))
+            candidates = memory.candidates(piece, scope_id=scope_id)
+            facts = active_extractor(piece, candidates)
             answered = True
             if scope_id == DEFAULT_SCOPE:
-                facts = credited(facts, text, end, memory.managers)
+                known = {fact["text"].lower(): fact["id"] for fact in candidates}
+                facts = credited(facts, text, end, memory.managers, lambda stated: memory.owner_may_have_said(known.get(stated.lower())))
             reasons, replaced_by = confirm_replacements(memory, extractor, source["id"], facts, end) if scope_id == DEFAULT_SCOPE else (None, None)
             memory.apply(source["id"], facts, processed=end, scope_id=scope_id, reasons=reasons, replaced_by=replaced_by)
             if end >= len(text):

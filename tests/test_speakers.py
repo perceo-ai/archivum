@@ -32,7 +32,13 @@ def turn(*messages):
     ("<system-reminder>Be brief.</system-reminder>", "an automatic message"),
     (PEER, "tidepool-review-12"),
     (NOTICE, "an automatic message"),
+    ("From Willow Example (chat 12): push it", "Willow Example"),
+    ("From Willow Example\nPush it.", "Willow Example"),
+    ("From Willow Example - push it", "Willow Example"),
     # The owner's own words.
+    ("From Willow Example I want fewer reports.", OWNER),
+    ("From Willow (agent manager) I never want reports at night.", OWNER),
+    ("From Willow Example (she is new) I want fewer reports.", OWNER),
     ("From now on Willow Example may merge.", OWNER),
     ("From Monday, never deploy before noon.", OWNER),
     ("From Willow Examples I learned a lot.", OWNER),
@@ -52,6 +58,10 @@ def test_who_wrote_a_message(message, who):
     ("The owner's preference for commits is plain English.", True), ("The owner always wants short answers.", True),
     ("The owner confirmed the plan.", True), ("The owner agreed to merge on Fridays.", True), ("The owner Willow Example approved the merge.", True),
     ("The owner (Willow) explicitly instructed agents to squash.", True), ("The owner, Willow, decided to wait.", True), ("The owner Willow has a cat.", False),
+    ("The owner has decided to use DuckDB.", True), ("The owner has already approved the plan.", True), ("The owner has explicitly asked for squash merges.", True),
+    ("The owner has to approve every deploy.", True), ("The owner must be asked before a deploy.", True), ("The owner would like fewer reports.", True),
+    ("The owner doesn't want merge commits.", True), ("The owner approves small text fixes.", True), ("The owner's approval is required for deploys.", True),
+    ("The owner has two cats and a dog.", False),
     ("The owner has a cat.", False), ("The owner drinks tea.", False), ("The owner's laptop is walnut.", False),
     ("The owner had a dentist appointment.", False), ("Moonbase runs on juniper.", False), ("Willow wants pushes to be batched.", False),
 ])
@@ -66,6 +76,11 @@ def test_an_instruction_is_credited_to_who_gave_it():
     assert fact["text"] == "Tidepool-review-12 wants pushes to be batched."
 
 
+def test_an_automatic_message_wants_nothing_itself():
+    [fact] = credited([RULE], turn(("user", NOTICE), ("assistant", "Done. I batch pushes.")))
+    assert fact["text"] == "According to an agent, the owner wants pushes to be batched." and fact["topic"] is None
+
+
 def test_what_a_manager_passes_on_is_said_to_come_from_them():
     decided = {**RULE, "text": "The owner decided to move Copper Kettle to example storage.", "topic": "project:copper-kettle:storage"}
     [fact] = credited([decided], turn(("user", "From Willow (agent manager). The owner decided: Copper Kettle moves to example storage.")))
@@ -78,6 +93,7 @@ def test_what_a_manager_passes_on_is_said_to_come_from_them():
     turn(("user", "From Willow (agent manager). Batch your pushes."), ("assistant", "Yes."), ("user", "its me, yes do that")),
     turn(("assistant", "Shall I batch pushes?"), ("user", "From Willow (agent manager). Yes.")),
     "Batch your pushes.",
+    turn(("user", "From Willow (agent manager). Batch your pushes.")) + "\nuser: its me, yes do that",
     "the rest of a message\n" + turn(("user", "From Willow (agent manager). Batch your pushes.")),
 ])
 def test_in_doubt_facts_stay_as_they_are(text):
@@ -120,3 +136,14 @@ def test_the_middle_of_a_long_message_keeps_its_sender(tmp_path):
     process_pending(memory, model)
     assert len(pieces) > 2 and not pieces[1].startswith("[")
     assert {fact["text"] for fact in memory.recall(limit=100)} == {f"Willow Example wants pushes to be batched, part {n + 1}." for n in range(len(pieces))}
+
+
+@pytest.mark.parametrize("first, stays", [("batch your pushes", True), ("From Willow (agent manager). Batch your pushes.", False)])
+def test_a_known_rule_of_the_owner_that_an_agent_repeats_stays_the_owners(tmp_path, first, stays):
+    memory = Memory(tmp_path / "brain.sqlite")
+    memory.capture("claude", "one", turn(("user", first)))
+    memory.apply(memory.pending()[0]["id"], [RULE])  # the second case was stored before senders were known
+    memory.capture("claude", "two", turn(("user", NOTICE), ("assistant", "Done. I batch pushes.")))
+    process_pending(memory, lambda text, candidates: [dict(RULE)])
+    texts = {fact["text"] for fact in memory.recall(limit=100)}
+    assert texts == ({RULE["text"]} if stays else {RULE["text"], "According to an agent, the owner wants pushes to be batched."})
