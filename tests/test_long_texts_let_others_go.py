@@ -6,8 +6,8 @@ import pytest
 from test_automatic import WATCH, automatic
 
 from archivum_v2.api import MAX_FAILURES, process_pending
-from archivum_v2.api import TEXTS_BETWEEN_PIECES as BETWEEN
 from archivum_v2.memory import Memory
+from archivum_v2.reading_order import TEXTS_BETWEEN_PIECES as BETWEEN
 
 PIECE = 100
 

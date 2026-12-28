@@ -78,17 +78,23 @@ is retried every cycle. A text that times out goes on in pieces half as long, do
 service stops trying, unless the model answers no other text either: the text stays stored
 and is shown as failed with "extraction stopped". A `202` response means queued, not extracted.
 
-A long source does not hold up the others: before each further piece up to five turns go to other
-waiting sources, also to ones that have arrived since. All long sources share these turns, and each is
-read to its end. A round of reading ends after about an hour; then failed sources that are due,
-embeddings and summaries have their turn. Sources that failed 19 times in a row come last, so while more
-than an hour of other work waits they are not tried again; they stay stored.
+Private sessions with typed messages are read first, each in the order it arrived. Turns that another agent or a
+background task started come after them, and turns that an automatic Archductor watch notice started last. Once
+one of those others has waited two hours, every third turn goes to them although typed ones are waiting, and
+of these turns every sixth to an automatic one that has waited that long. That is a share of the turns, not a
+limit on the wait: while more arrives than can be read, automatic turns can wait for many hours. None is ever
+skipped. Only messages that `archivum_v2/automatic.py` recognises as a whole count as automatic or from agents;
+anything else, notes and company sources count as typed. A message typed while such a turn is running does not count
+when the hooks did not record it.
+`GET /v1/sources/waiting` tells the owner how many texts of each kind wait and when the oldest arrived, so a growing
+backlog of automatic turns is noticed.
 
-Pending sources are read in the order they arrived, except turns that an automatic Archductor watch
-notice started: those are read after everything else, also after texts that arrive meanwhile, but for
-at most two hours, after which they take their place by arrival. Only notices that match
-`archivum_v2/automatic.py` word for word count; a turn with any other user message keeps its normal
-place. A message typed while such a turn is running does not count when the hooks did not record it.
+A long source does not hold up others of its kind: before each further piece up to five turns go to other
+waiting sources, also to ones that have arrived since. All long sources of a kind share these turns, and each is
+read to its end. A round of reading takes in what arrives meanwhile and ends after about an hour; then failed
+sources that are due, embeddings and summaries have their turn. Sources that failed 19 times in a row come last, so
+while more than an hour of other work waits they are not tried again; they stay stored.
+
 In private memory "newest first" follows when a fact was said, not when it was read, so an older turn
 read late does not come before newer facts, and it never replaces one. When such a text says something
 that a newer fact may have made out of date (one on the same topic, or one the model itself took it to replace),
