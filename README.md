@@ -99,7 +99,9 @@ In private memory "newest first" follows when a fact was said, not when it was r
 read late does not come before newer facts, and it never replaces one. When such a text says something
 that a newer fact may have made out of date (one on the same topic, or one the model itself took it to replace),
 the model is asked about the two, and only a
-clear yes stores the older fact as already replaced; it can be undone like any other replacement.
+clear yes stores the older fact as already replaced; it can be undone like any other replacement. If that newer fact
+has replaced others which were also certainly said later, the model is asked about the earliest of these instead, and
+the older fact takes its place below it. A fact that the owner corrected is never used for this.
 
 Extraction requests use a temperature of 0.2 unless `ARCHIVUM_LLM_EXTRA_BODY` sets another.
 

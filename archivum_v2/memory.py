@@ -758,8 +758,9 @@ class Memory:
         return None
 
     def _newer_facts(self, database, source_id, source, fact, end, named=None):
-        """(current fact, the later session that stated it) for facts that may have replaced this one already: those of the
-        same topic, and under any topic the fact `named` that the model took this one to replace, not knowing which is older."""
+        """(newer fact, the later session that stated it) for facts that may have replaced this one already: the current ones of
+        the same topic, and under any topic the fact `named` that the model took this one to replace, not knowing which is older.
+        For each of them it is the fact in its history that this one comes directly before."""
         text, said = redact(fact["text"].strip()), session_times(source["text"], source["processed"], end)
         topic = self._redirect(database, normalize_topic(fact.get("topic")), source["scope_id"])
         if not said or fact.get("kind") in ("problem", "fix"):
@@ -773,11 +774,17 @@ class Memory:
         if self._replaced_before(database, source_id, source, text, end):
             return  # known to be old
         for row in rows:
-            if may_be_past(row["text"], row["occurred_at"]):
-                continue
-            stated = self._stated_after(database, row["id"], source_id, said[1])
-            if stated and happened_order(row["occurred_at"], fact.get("occurred_at")) != -1 and self._room_below(database, row["id"], source_id, source, end):
-                yield row, stated
+            while row:
+                stated = None if may_be_past(row["text"], row["occurred_at"]) else self._stated_after(database, row["id"], source_id, said[1])
+                if not stated or happened_order(row["occurred_at"], fact.get("occurred_at")) == -1:
+                    break  # not certainly later, so the place is unclear: keep both
+                first, replaced = self._first_copy(database, row["id"])
+                if not replaced or self._said_later(database, {"id": replaced}, source_id, source["text"], source["processed"], end) is True:
+                    yield row, stated
+                    break
+                if database.execute("SELECT 1 FROM facts f JOIN sources s ON s.id = f.source_id WHERE f.id = ? AND s.agent = 'owner'", (first,)).fetchone():
+                    break  # the owner corrected what comes next: it was wrong, so it says nothing about other facts
+                row = database.execute("SELECT * FROM facts WHERE id = ? AND kind NOT IN ('problem', 'fix')", (replaced,)).fetchone()
 
     def outdated(self, source_id, facts, end=None, limit=3):
         """(index, newer fact) for up to `limit` newer facts that may have replaced each fact of a private text read late."""
@@ -804,11 +811,6 @@ class Memory:
                 break
             first = before
         return first["id"], first["supersedes"]
-
-    def _room_below(self, database, stored_id, source_id, source, end):
-        """Whether a fact from this piece can become the one that `stored_id` replaced: nothing is there yet, or something certainly older."""
-        _, replaced = self._first_copy(database, stored_id)
-        return not replaced or self._said_later(database, {"id": replaced}, source_id, source["text"], source["processed"], end) is True
 
     def _link_stored(self, database, stored_id, old_id):
         """Let a fact that is already stored replace `old_id`. None when it already replaced another one."""
