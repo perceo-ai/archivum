@@ -130,16 +130,28 @@ def newer_look_alikes(facts, said):
     return found
 
 
+def names_another_thing(new, old, asked):
+    """Whether `new` adds a number that neither `old` nor the question has, as in "worker 3" or "PR 41".
+
+    A number that takes the place of another one is a new value, such as a port or a version."""
+    def numbers(found):
+        return sum(any(character.isdigit() for character in word) for word in found)
+    return numbers(new - old - asked) > numbers(old - new)
+
+
 def prefer_newer(query, facts):
     """Move a newer fact ahead of an older one about the same thing, if it matches the question at least as well.
 
-    Only when it is the older one's single newer look-alike: several are a series of different things,
-    not newer versions. Both stay, so a wrong guess here only changes the order."""
+    Only when it is the older one's single newer look-alike, not counting those that name another numbered
+    thing: several are a series of different things, not newer versions. Both stay, so a wrong guess here
+    only changes the order."""
     asked, said = words(query) - COMMON, {fact["id"]: words(fact["text"]) - COMMON for fact in facts}
-    newer, ordered = newer_look_alikes(facts, said), []
+    newer, leads, ordered = newer_look_alikes(facts, said), {}, []
+    for old, found in newer.items():
+        same = [new for new in found if asked & said[old] <= said[new] and not names_another_thing(said[new], said[old], asked)]
+        leads[old] = same[0] if len(same) == 1 else None
     for fact in facts:
-        place = next((index for index, other in enumerate(ordered)
-                      if newer[other["id"]] == [fact["id"]] and asked & said[other["id"]] <= said[fact["id"]]), len(ordered))
+        place = next((index for index, other in enumerate(ordered) if leads[other["id"]] == fact["id"]), len(ordered))
         ordered.insert(place, fact)
     return ordered
 

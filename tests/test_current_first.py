@@ -146,8 +146,29 @@ def test_newer_facts_about_similar_things_do_not_push_the_answer_down(tmp_path, 
     assert sum(place == 1 for place in with_step) >= 4  # the others are lost to word matching, with or without this step
 
 
-def test_one_newer_look_alike_leaves_the_older_fact_directly_behind_it(memory):
+def test_one_newer_look_alike_with_a_name_leaves_the_older_fact_directly_behind_it(memory):
+    add(memory, "old", ("Zebrafin runs on host basalt", "project:zebrafin:host", "2026-01-10"))
+    add(memory, "new", ("Zebrafin staging runs on host cedar", "project:zebrafin:staging-host", "2026-05-01"))
+    assert texts(memory.recall("Which host does Zebrafin run on?")) == ["Zebrafin staging runs on host cedar", "Zebrafin runs on host basalt"]
+
+
+def test_one_newer_fact_about_a_numbered_thing_does_not_lead(memory):
     text, topic, question, similar = LOOK_ALIKES[0]
     add(memory, "old", (text, topic, "2026-01-10"))
     add(memory, "new", (similar.format(n=1), f"{topic}-1", "2026-05-01"))
-    assert texts(memory.recall(question)) == [similar.format(n=1), text]
+    assert texts(memory.recall(question)) == [text, similar.format(n=1)]
+
+
+@pytest.mark.parametrize("number, version", [
+    (0, "Zebrafin was moved and runs on host juniper"),
+    (1, "The Harbor Map API listens on port 9200 since the switch"),  # a new number in place of an old one is a new value
+    (4, "Paper Kite uses Postgres 17 after the upgrade"),
+])
+@pytest.mark.parametrize("day", ["2026-03-20", "2026-06-20"])
+def test_a_new_version_leads_among_newer_facts_about_numbered_things(memory, number, version, day):
+    text, topic, question, similar = LOOK_ALIKES[number]
+    add(memory, "old", (text, topic, "2026-01-10"))
+    add(memory, "others", *((similar.format(n=n), f"{topic}-{n}", f"2026-05-{n:02}") for n in range(1, 9)))
+    add(memory, "version", (version, f"service:{topic.split(':')[1]}:now", day))
+    found = texts(memory.recall(question))
+    assert found.index(version) < found.index(text)
