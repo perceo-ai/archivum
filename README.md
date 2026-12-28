@@ -84,7 +84,9 @@ at most two hours, after which they take their place by arrival. Only notices th
 `archivum_v2/automatic.py` word for word count; a turn with any other user message keeps its normal
 place. A message typed while such a turn is running does not count when the hooks did not record it.
 In private memory "newest first" follows when a fact was said, not when it was read, so an older turn
-read late does not come before newer facts, and it never replaces one.
+read late does not come before newer facts, and it never replaces one. When such a text says something
+that a newer fact on the same topic has made out of date, the model is asked about the two, and only a
+clear yes stores the older fact as already replaced; it can be undone like any other replacement.
 
 Extraction requests use a temperature of 0.2 unless `ARCHIVUM_LLM_EXTRA_BODY` sets another.
 

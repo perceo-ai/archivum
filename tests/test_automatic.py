@@ -133,6 +133,21 @@ def test_an_automatic_turn_is_read_in_time_although_chats_keep_coming(memory):
     assert reader.names[5] == "watch" and memory.source_status(watch) == "done"
 
 
+def test_a_turn_that_becomes_overdue_during_a_round_is_read_in_that_round(memory, monkeypatch):
+    capture(memory, "chat 0", waited=timedelta(minutes=100))
+    capture(memory, "watch", waited=timedelta(minutes=90))
+    for number in range(1, 5):
+        capture(memory, f"chat {number}", waited=timedelta(minutes=9 - number))
+
+    def later(name):
+        if name == "chat 1":  # as if time had passed
+            monkeypatch.setattr("archivum_v2.api.AUTOMATIC_WAIT", timedelta(minutes=80))
+
+    reader = Reader(memory, later)
+    process_pending(memory, reader)
+    assert reader.names == ["chat 0", "chat 1", "watch", "chat 2", "chat 3", "chat 4"]
+
+
 def test_failing_and_long_texts_do_not_starve_an_overdue_automatic_turn(memory, monkeypatch):
     monkeypatch.setattr("archivum_v2.api.PIECE_CHARS", 60)
     capture(memory, "failing", waited=AUTOMATIC_WAIT + timedelta(minutes=3))
@@ -211,36 +226,40 @@ NEW = {"text": "The tide app runs on juniper", "topic": "project:tide:host", "oc
 
 
 class Host:
-    """Finds one fact in each text, proposes that it replaces the first known one, and confirms everything."""
+    """Finds one fact in each text, proposes that it replaces the first known one, and confirms everything or nothing."""
+
+    def __init__(self, approve):
+        self.approve = approve
 
     def __call__(self, text, candidates):
         return [{**(OLD if "tide view" in text else NEW), "supersedes": candidates[0]["id"] if candidates else None}]
 
     def confirm(self, pairs):
-        return ["It moved." for _ in pairs]
+        return ["It moved." if self.approve else None for _ in pairs]
 
 
-@pytest.fixture
-def read_late(memory):
+def read_late(memory, approve):
     capture(memory, "watch", automatic(), waited=timedelta(minutes=30))
     capture(memory, "chat", said("2026-03-04T18:00:00Z", "I moved the app."), waited=timedelta(minutes=5))
-    process_pending(memory, Host())
+    process_pending(memory, Host(approve))
     assert memory.pending() == [] and len(memory.history()) == 2
-    return memory
 
 
-def test_an_older_turn_read_late_never_replaces_a_newer_fact(read_late):
-    assert NEW["text"] in {fact["text"] for fact in read_late.recall()}
-    assert not [fact for fact in read_late.history() if fact["supersedes"]]
+@pytest.mark.parametrize("approve", [True, False])
+def test_an_older_turn_read_late_never_replaces_a_newer_fact(memory, approve):
+    read_late(memory, approve)
+    assert {fact["text"] for fact in memory.recall()} == ({NEW["text"]} if approve else {NEW["text"], OLD["text"]})
+    assert [fact["text"] for fact in memory.history() if fact["supersedes"]] == ([NEW["text"]] if approve else [])
 
 
-def test_an_older_turn_read_late_never_outranks_a_newer_fact(read_late):
+def test_an_older_turn_read_late_never_outranks_a_newer_fact(memory):
+    read_late(memory, approve=False)
     order = [NEW["text"], OLD["text"]]
-    assert [fact["text"] for fact in read_late.recall()] == order
-    assert [fact["text"] for fact in read_late.recall(entity="project:tide")] == order
-    assert [fact["text"] for fact in read_late.facts_for_entity("project:tide")] == order
-    assert [fact["text"] for fact in read_late.recall("tide")][0] == NEW["text"]
-    brief = brief_text(read_late)
+    assert [fact["text"] for fact in memory.recall()] == order
+    assert [fact["text"] for fact in memory.recall(entity="project:tide")] == order
+    assert [fact["text"] for fact in memory.facts_for_entity("project:tide")] == order
+    assert [fact["text"] for fact in memory.recall("tide")][0] == NEW["text"]
+    brief = brief_text(memory)
     assert brief.index(NEW["text"]) < brief.index(OLD["text"])
 
 
