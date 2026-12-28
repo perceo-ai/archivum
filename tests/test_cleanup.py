@@ -246,6 +246,10 @@ AND = "\n[2026-08-01T10:00:30.000Z] user: "
     ("[Archivum] Summary of the session\nDo it like this.", WISH),
     (ALONE, "The owner Willow wants the owner to be asked first."),
     (ALONE, "Orchard has a rule about Mondays."),
+    (ALONE, "The owner Berlin wants two workers."),  # the name in the fact is another one than the sender's
+    (ALONE, "The owner (Berlin) wants two workers."),
+    (ALONE, "The owner, Berlin, wants two workers."),
+    (ALONE, "The owner Willow Smith wants two workers."),
 ])
 def test_what_may_be_the_owners_or_another_ones_stays(memory, message, wish):
     tell(memory, "more", message, wish)

@@ -53,7 +53,10 @@ def credited_to_manager(fact, texts, who, managers):
     if any(OWNERS.search(text) or RECOVERED.search(text) or any(CHOICE.search(reply) for reply in replies(text)) for text in texts):
         return None
     [name] = names
-    new = name[0].upper() + name[1:] + fact["text"][re.match(SUBJECT, fact["text"]).end():]
+    subject = re.match(SUBJECT, fact["text"])
+    if subject["name"] not in (None, name):  # "The owner Berlin wants ...": another person's wish
+        return None
+    new = name[0].upper() + name[1:] + fact["text"][subject.end():]
     return None if re.search(r"\bowner\b", new, re.IGNORECASE) else new
 
 
