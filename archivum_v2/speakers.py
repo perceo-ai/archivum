@@ -3,18 +3,19 @@
 Only what is certain is changed: with any message in the text so far that may be the owner's, facts stay as the model wrote them."""
 import re
 
-from .automatic import AROUND, AUTOMATIC, PERSON, only_blocks, without_blocks
+from .automatic import AROUND, AUTOMATIC, PERSON, SCHEDULED, only_blocks, without_blocks
 from .replacing import STAMP
 
 OWNER, AUTOMATED, UNKNOWN = "owner", "an automatic message", "an unknown sender"
 SUMMARY, UNNAMED = "a summary of the session", "another agent"
+SCHEDULE = "the schedule "
 SYSTEM = re.compile(r"<(system-reminder|archductor_hidden_instruction)(?: [^>\n]*)?>|</(system-reminder|archductor_hidden_instruction)>")
 SENDER = re.compile(r'<cross-session-message[^>\n]*? from-name="([^"\n]{1,60})"')
 # "From Willow (agent manager)." is a sender. A sentence that goes on is not: "From Willow I want fewer reports".
 ENDS = r"(?=[^\S\n]*(?:[.,:;–—-]|\n|$))"
 MANAGER = re.compile(r"From ([^\n.,:;()]{1,40}?) \((?:the )?(?:agent )?manager\)" + ENDS)
 # The line Archductor, or our own hook, puts above what the owner did not type; below a slash command, which has to come first.
-MARK = re.compile(r"\[(?:Archductor|Archivum)\] Sent (?:by (manager|agent): ([^\n()\[\]<>]{1,60})(?: \(chat #\d+\))?|by: (unknown)|(automatically))")
+MARK = re.compile(r"\[(?:Archductor|Archivum)\] Sent (?:by (manager|agent): ([^\n()\[\]<>]{1,60})(?: \(chat #\d+\))?|by: (unknown)|(automatically)|by schedule: ([^\n()\[\]<>]{1,60}))")
 # Codex could not go on with a chat, so Archductor puts a summary of its older messages above the new one.
 RECOVERED = re.compile(r"Archductor recovered this chat because the previous Codex native thread could not be resumed\..*?\nCurrent user message:[^\S\n]*\n", re.DOTALL)
 NAME = re.compile(r"[^\w .'-]")
@@ -61,8 +62,10 @@ def speaker(message, managers=()):
     mark = MARK.fullmatch(typed.split("\n", 1)[0].rstrip()) or MARK.fullmatch(below.rsplit("\n", 1)[-1])
     if typed.split("\n", 1)[0].rstrip() == "[Archivum] Summary of the session":
         return SUMMARY
+    if mark and mark[5]:  # the line alone may be the owner's question about it
+        return OWNER if not SCHEDULED.search(typed) else "a schedule" if mark[5] == "unnamed" else f"{SCHEDULE}{named(mark[5])}"
     if mark:
-        kind, name, unknown, _ = mark.groups()
+        kind, name, unknown = mark.groups()[:3]
         return UNKNOWN if unknown else AUTOMATED if not kind else ("a manager" if kind == "manager" else UNNAMED) if name == "unknown" else named(name)
     if only_blocks(typed):
         name = SENDER.search(typed)
@@ -111,6 +114,8 @@ def credited(facts, text, end=None, managers=(), known=lambda text: False):
     name = next((one for one in reversed(who) if one not in (AUTOMATED, SUMMARY)), SUMMARY if SUMMARY in who else AUTOMATED)
     # Only when the text speaks of the owner can it have passed on what the owner wants.
     passed_on = re.search(r"\b(?:owner|your user)\b", AROUND.sub("", text[:end]), re.IGNORECASE)
+    # The owner or an agent wrote a schedule's prompt, once, perhaps long ago.
+    passed_on = passed_on or name == "a schedule" or name.startswith(SCHEDULE)
     older = SUMMARY in who or RECOVERED.search(text[:end])  # repeats what was said before, also by the owner
     if name not in (AUTOMATED, SUMMARY) and (older or any(CHOICE.search(words) for words in replies(text, end))):
         name, passed_on = f"a conversation with {name}", True  # it may be the owner's own decision
