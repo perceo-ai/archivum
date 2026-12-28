@@ -745,6 +745,16 @@ class Memory:
         database.execute("UPDATE facts SET supersedes = ? WHERE id = ?", (old_id, first["id"]))
         return first["id"]
 
+    def _replaced_before(self, database, source_id, source, text, end):
+        """The replaced fact with this very text, when this piece was said before what replaced it: old news, not a change back."""
+        rows = database.execute(
+            "SELECT f.id, child.id AS next FROM facts f JOIN facts child ON child.supersedes = f.id AND child.scope_id = f.scope_id "
+            "WHERE f.scope_id = ? AND f.project_id IS ? AND f.text = ? COLLATE NOCASE", (source["scope_id"], source["project_id"], text)).fetchall()
+        for row in rows:
+            if self._said_later(database, {"id": row["next"]}, source_id, source["text"], source["processed"], end) is False:
+                return row["id"]
+        return None
+
     def undo_replacement(self, fact_id):
         """Make the fact that `fact_id` replaced current again, beside it, and keep it from being replaced
         automatically. Returns the older fact's id."""
@@ -840,6 +850,11 @@ class Memory:
                         if linked:
                             database.execute("INSERT INTO replacements VALUES (?, ?, ?, ?)", (linked, replacing_id, redact(reason) if reason else None, timestamp()))
                     predecessor_id = replacing_id = None
+                if not existing and not company:
+                    past = self._replaced_before(database, source_id, source, content, processed)
+                    if past:
+                        database.execute("INSERT OR IGNORE INTO fact_sources(scope_id, fact_id, source_id) VALUES (?, ?, ?)", (source_scope, past, source_id))
+                        continue
                 if existing:
                     existing_time = event_time(existing["occurred_at"])
                     if not new_time or (existing_time and new_time <= existing_time):
