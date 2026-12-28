@@ -359,6 +359,17 @@ def test_a_replaced_transcript_file_adds_no_duplicates(rig):
     assert rig.chunks() == [("user", "zebra question"), ("error", "zebra failed"), ("user", "later")]
 
 
+def test_a_message_typed_during_a_turn_is_searchable(rig):
+    rig.hook("start")
+    say(rig.transcript, "user", "zebra question")
+    with rig.transcript.open("a") as stream:
+        stream.write(json.dumps({"type": "attachment", "timestamp": datetime.now(timezone.utc).isoformat(), "attachment": {
+            "type": "queued_command", "commandMode": "prompt", "prompt": "and a giraffe"}}) + "\n")
+    say(rig.transcript, "assistant", "both answered")
+    rig.hook("stop")
+    assert rig.chunks() == [("user", "zebra question"), ("user", "and a giraffe"), ("assistant", "both answered")]
+
+
 def test_errors_per_capture_are_bounded(rig):
     rig.hook("start")
     say(rig.transcript, "user", "go")
