@@ -19,6 +19,7 @@ with --live. A case whose session could not be processed is reported and counts 
 """
 import argparse
 import json
+import logging
 import math
 import os
 import re
@@ -251,6 +252,8 @@ def main():
     if args.case:
         cases = [case for case in cases if args.case in case["name"]]
     if args.pairs:
+        logging.basicConfig(stream=sys.stdout, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
+        logging.getLogger("archivum").setLevel(logging.INFO)  # one line for each request: seconds, tokens, cut off
         passed = judge_pairs(Timed(Extractor(os.environ["ARCHIVUM_LLM_BASE_URL"], os.environ["ARCHIVUM_LLM_API_KEY"], os.environ["ARCHIVUM_LLM_MODEL"],
                                            parse_extra_body(os.environ.get("ARCHIVUM_LLM_EXTRA_BODY")))), args.size, args.pause, args.tuning)
         sys.exit(0 if passed else 1)

@@ -1,10 +1,14 @@
 import json
+import logging
+import time
 from datetime import datetime
 
 import httpx
 
-from .replacing import CHECK_PROMPT, check_message, once, read_answers
+from .replacing import CHECK_PROMPT, answer_format, answer_limit, check_message, once, read_answers
 from .topics import normalize_topic
+
+log = logging.getLogger("archivum")
 
 
 PROMPT = (
@@ -123,9 +127,17 @@ class Extractor:
     def confirm(self, pairs):
         """For pairs of `old` and `new` texts with their dates: why the new fact replaces the old, "" when the
         model keeps both, None when it gave no readable answer. Only a reason lets a fact be replaced."""
-        return read_answers(self._ask(CHECK_PROMPT, check_message(pairs), timeout=60, pairs_hook=once), len(pairs))
+        started, seen = time.monotonic(), {}
+        try:
+            answers = self._ask(CHECK_PROMPT, check_message(pairs), timeout=60, pairs_hook=once, seen=seen,
+                                response_format=answer_format(len(pairs)), max_tokens=answer_limit(len(pairs)))
+        finally:  # sizes only, never what was asked or answered
+            log.info("replacement check: %.1f s, %s tokens, cut off: %s", time.monotonic() - started,
+                     seen.get("tokens", "unknown"), {True: "yes", False: "no"}.get(seen.get("cut_off"), "unknown"))
+        return read_answers(answers, len(pairs))
 
-    def _ask(self, prompt, message, timeout, pairs_hook=None):
+    def _ask(self, prompt, message, timeout, pairs_hook=None, seen=None, **options):
+        """The JSON object the model answers. `seen` receives how long the answer was and whether the limit cut it off."""
         body = {
             "temperature": 0.2,
             **self.extra_body,
@@ -137,10 +149,17 @@ class Extractor:
                 {"role": "system", "content": prompt},
                 {"role": "user", "content": message},
             ],
+            **options,
         }
         response = httpx.post(self.url, headers={"Authorization": f"Bearer {self.api_key}"}, json=body, timeout=timeout)
         response.raise_for_status()
-        return parse_json_object(response.json()["choices"][0]["message"]["content"], pairs_hook)
+        reply = response.json()
+        choice, cut_off = reply["choices"][0], reply["choices"][0].get("finish_reason") == "length"
+        if seen is not None:
+            seen.update(tokens=(reply.get("usage") or {}).get("completion_tokens", "unknown"), cut_off=cut_off)
+        if cut_off and "max_tokens" in options:  # what is there may look complete, so none of it counts
+            raise ValueError("the answer was cut off")
+        return parse_json_object(choice["message"]["content"], pairs_hook)
 
 
 def fact_subject(value):

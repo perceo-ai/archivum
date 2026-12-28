@@ -454,3 +454,57 @@ def test_an_undo_shows_a_statement_once_when_its_copy_replaced_something_itself(
     assert shown(memory) == sorted([OLD["text"], NEW["text"]])
     memory.undo_replacement(next(fact["id"] for fact in memory.history() if fact["text"] == NEW["text"]))
     assert shown(memory) == sorted([OLD["text"], NEW["text"]])
+
+
+def answered(monkeypatch, content, finish="stop", tokens=42):
+    sent = []
+    def post(url, **kwargs):
+        sent.append(kwargs["json"])
+        reply = {"choices": [{"finish_reason": finish, "message": {"content": content}}], "usage": {"completion_tokens": tokens}}
+        return httpx.Response(200, json=reply, request=httpx.Request("POST", url))
+    monkeypatch.setattr(httpx, "post", post)
+    return sent
+
+
+PAIR = {"old": "The tide app runs on basalt", "old_date": "2026-03-04", "new": "The tide app runs on juniper", "new_date": "2026-03-05"}
+YES = {"n": 1, "old": "a", "new": "b", "lost": [], "why": "It moved.", "replaces": True}
+
+
+def test_the_model_server_gets_the_exact_format_and_a_length_limit(monkeypatch):
+    sent = answered(monkeypatch, json.dumps({"answers": [YES, {**YES, "n": 2}]}))
+    assert Extractor("https://provider.example/v1", "key", "model", {"max_tokens": 9}).confirm([PAIR, PAIR]) == ["Old: a. New: b. It moved."] * 2
+    schema = sent[0]["response_format"]["json_schema"]["schema"]["properties"]["answers"]
+    assert schema["minItems"] == schema["maxItems"] == 2 and schema["items"]["required"] == list(YES)
+    assert sent[0]["max_tokens"] == 1000
+
+
+def test_an_answer_that_was_cut_off_is_no_answer_even_if_it_can_be_read(monkeypatch):
+    answered(monkeypatch, json.dumps({"answers": [YES]}), finish="length")
+    with pytest.raises(ValueError, match="cut off"):
+        Extractor("https://provider.example/v1", "key", "model").confirm([PAIR])
+
+
+def test_a_cut_off_answer_keeps_both_facts_and_is_counted_as_failed(memory, monkeypatch):
+    answered(monkeypatch, json.dumps({"answers": [YES]}), finish="length")
+    model = Proposes(NEW, OLD["text"])
+    model.confirm = Extractor("https://provider.example/v1", "key", "model").confirm
+    add(memory, "old", "2026-03-04T09:00:00Z", Proposes(OLD, None))
+    add(memory, "new", "2026-03-04T10:00:00Z", model)
+    assert current(memory) == {OLD["text"], NEW["text"]}
+    with memory.connect() as database:
+        assert [tuple(row) for row in database.execute("SELECT approved, error FROM replacement_checks")] == [(0, "ValueError")]
+
+
+def test_each_request_logs_its_size_but_not_its_content(monkeypatch, caplog):
+    caplog.set_level("INFO", logger="archivum")
+    extractor = Extractor("https://provider.example/v1", "key", "model")
+    answered(monkeypatch, json.dumps({"answers": [YES]}))
+    extractor.confirm([PAIR])
+    answered(monkeypatch, "{", finish="length", tokens=550)
+    with pytest.raises(ValueError):
+        extractor.confirm([PAIR])
+    monkeypatch.setattr(httpx, "post", lambda url, **kwargs: (_ for _ in ()).throw(httpx.ReadTimeout("slow")))
+    with pytest.raises(httpx.ReadTimeout):
+        extractor.confirm([PAIR])
+    assert [line.split(" s, ")[1] for line in caplog.messages] == ["42 tokens, cut off: no", "550 tokens, cut off: yes", "unknown tokens, cut off: unknown"]
+    assert "tide" not in caplog.text and "moved" not in caplog.text
