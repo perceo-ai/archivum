@@ -247,8 +247,8 @@ def process_pending(memory, extractor, company_provider_approved=False):
             )
             facts = active_extractor(piece, memory.candidates(piece, scope_id=scope_id))
             answered = True
-            reasons = confirm_replacements(memory, extractor, source["id"], facts, end) if scope_id == DEFAULT_SCOPE else None
-            memory.apply(source["id"], facts, processed=end, scope_id=scope_id, reasons=reasons)
+            reasons, replaced_by = confirm_replacements(memory, extractor, source["id"], facts, end) if scope_id == DEFAULT_SCOPE else (None, None)
+            memory.apply(source["id"], facts, processed=end, scope_id=scope_id, reasons=reasons, replaced_by=replaced_by)
             source.update(processed=end, attempts=0)
             if end >= len(text):
                 waiting.remove(source)
@@ -266,31 +266,40 @@ def process_pending(memory, extractor, company_provider_approved=False):
 
 def confirm_replacements(memory, extractor, source_id, facts, end):
     """Ask the model again, about each proposed replacement by itself, and drop those it does not confirm.
-    Returns a reason for each fact, or None for an extractor that cannot be asked."""
+    A text read late can hold facts that a newer one has already replaced, so those pairs are asked about too.
+    Returns a reason for each fact, or None for an extractor that cannot be asked, and which facts are already
+    replaced: {index: (newer fact's id, reason)}."""
     confirm = getattr(extractor, "confirm", None)
     if not confirm or not isinstance(facts, list):
-        return None
-    proposed = memory.replaceable(source_id, facts, end)  # only these cost a request
-    asked, reasons = proposed[:CHECKS_PER_PIECE], [None] * len(facts)
+        return None, None
+    # Only these cost a request.
+    asked = [(index, old, False) for index, old in memory.replaceable(source_id, facts, end)]
+    asked = (asked + [(index, newer, True) for index, newer in memory.outdated(source_id, facts, end)])[:CHECKS_PER_PIECE]
+    reasons, replaced_by = [None] * len(facts), {}
     for start in range(0, len(asked), CHECKS_PER_REQUEST):
-        group = asked[start:start + CHECKS_PER_REQUEST]
-        pairs = [{"old": old["text"], "old_date": old["occurred_at"], "new": facts[index]["text"], "new_date": facts[index].get("occurred_at")}
-                 for index, old in group]
+        group, pairs, answers = asked[start:start + CHECKS_PER_REQUEST], [], []
+        for index, stored, read_late in group:
+            old, new = (facts[index], stored) if read_late else (stored, facts[index])
+            pairs.append({"old": old["text"], "old_date": old.get("occurred_at"), "new": new["text"], "new_date": new.get("occurred_at")})
         started, failure = time.monotonic(), None
         try:
-            for (index, _), reason in zip(group, confirm(pairs)):
-                reasons[index] = reason
+            answers = confirm(pairs)
+            for (index, stored, read_late), reason in zip(group, answers):
+                if not read_late:
+                    reasons[index] = reason
+                elif reason:
+                    replaced_by.setdefault(index, (stored["id"], reason))
         except Exception as error:  # the new facts matter more than what they replace: store them, keep the old
             failure = type(error).__name__
             log.warning("replacement check failed: %s", failure)
         try:
-            memory.count_check(len(pairs), sum(bool(reasons[index]) for index, _ in group), time.monotonic() - started, failure)
+            memory.count_check(len(pairs), sum(map(bool, answers)), time.monotonic() - started, failure)
         except Exception as error:  # only a measurement: never repeat an extraction for it
             log.warning("replacement check not recorded: %s", type(error).__name__)
     for fact, reason in zip(facts, reasons):
         if isinstance(fact, dict) and not reason:
             fact["supersedes"] = None
-    return reasons
+    return reasons, replaced_by
 
 
 def source_context(source):

@@ -257,8 +257,8 @@ def read_late(memory, approve):
 @pytest.mark.parametrize("approve", [True, False])
 def test_an_older_turn_read_late_never_replaces_a_newer_fact(memory, approve):
     read_late(memory, approve)
-    assert {fact["text"] for fact in memory.recall()} == {NEW["text"], OLD["text"]}
-    assert not [fact for fact in memory.history() if fact["supersedes"]]
+    assert {fact["text"] for fact in memory.recall()} == ({NEW["text"]} if approve else {NEW["text"], OLD["text"]})
+    assert [fact["text"] for fact in memory.history() if fact["supersedes"]] == ([NEW["text"]] if approve else [])
 
 
 def test_an_older_turn_read_late_never_outranks_a_newer_fact(memory):
