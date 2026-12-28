@@ -170,16 +170,82 @@ def test_only_the_text_that_timed_out_gets_smaller_pieces(tmp_path):
 
 def test_a_text_that_always_times_out_is_left_after_a_limit(tmp_path):
     memory = Memory(tmp_path / "brain.sqlite")
-    text, model = numbered(10), SlowModel(0)
-    stuck = memory.capture("claude", "session/1", text)
-    assert run_until_settled(memory, model) == MAX_FAILURES
-    assert min(model.asked) <= MIN_PIECE_CHARS
+    text, asked = numbered(10), []
+
+    def model(piece, candidates):
+        asked.append(piece)
+        if piece != "fine":
+            raise httpx.ReadTimeout("slow")
+        return []
+
+    stuck = memory.capture("claude", "session/stuck", text)
+    for run in range(MAX_FAILURES + 5):
+        other = memory.capture("claude", f"session/{run}", "fine")
+        make_due(memory)
+        process_pending(memory, model)
+        assert memory.source_status(other) == "done"
+    tried = [piece for piece in asked if piece != "fine"]
+    assert len(tried) == MAX_FAILURES and len(tried[-1]) <= MIN_PIECE_CHARS
     kept = memory.source(stuck)
     assert (kept["status"], kept["text"], kept["error"]) == ("failed", text, GAVE_UP)
-    other, model.answers_up_to = memory.capture("claude", "session/2", "fine"), PIECE_CHARS
+
+
+def test_an_outage_longer_than_the_limit_gives_up_no_text(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    model = SlowModel(0)
+    waiting = [memory.capture("claude", "session/long", numbered(10))]
+    waiting += [memory.capture("claude", f"session/{number}", f"user: Room {number} is painted.\n") for number in range(100, 103)]
+    for _ in range(MAX_FAILURES + 10):
+        make_due(memory)
+        process_pending(memory, model)
+    assert {memory.source_status(source) for source in waiting} == {"failed"}
+    assert GAVE_UP not in {source["error"] for source in memory.sources()}
+
+    calls = len(model.asked)  # the model comes back in the middle of a round, after two more timeouts
+
+    def back_again(piece, candidates):
+        model.answers_up_to = PIECE_CHARS if len(model.asked) >= calls + 2 else 0
+        return model(piece, candidates)
+
+    make_due(memory)
+    process_pending(memory, back_again)
+    assert GAVE_UP not in {source["error"] for source in memory.sources()}
+    make_due(memory)
+    process_pending(memory, back_again)
+    assert {memory.source_status(source) for source in waiting} == {"done"}
+    rooms = [f"Room {number} is painted." for number in range(100, 103)]
+    assert sorted(fact["text"] for fact in memory.history()) == sorted(expected(10) + rooms)
+
+
+def test_a_stuck_text_alone_is_not_given_up_but_waits_an_hour_between_tries(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    stuck, model = memory.capture("claude", "session/1", numbered(10)), SlowModel(0)
+    for _ in range(MAX_FAILURES + 5):
+        make_due(memory)
+        process_pending(memory, model)
+        asked = len(model.asked)
+        if memory.source(stuck)["attempts"] > 1:
+            process_pending(memory, model)  # the next cycle comes too early for it
+            assert len(model.asked) == asked
+    assert memory.source(stuck)["error"] != GAVE_UP
+    assert round(wait_seconds(memory) / 60) == 60
+    model.answers_up_to = MIN_PIECE_CHARS
+    make_due(memory)
     process_pending(memory, model)
-    assert model.read == ["fine"]
-    assert memory.source_status(other) == "done"
+    assert memory.source_status(stuck) == "done"
+
+
+def test_a_text_at_the_limit_is_tried_after_the_others(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    stuck = memory.capture("claude", "session/1", "stuck")
+    for _ in range(MAX_FAILURES - 1):
+        memory.failure(stuck, f"extraction failed: ReadTimeout in pieces of {MIN_PIECE_CHARS}")
+    memory.capture("claude", "session/2", "first")
+    memory.capture("claude", "session/3", "second")
+    make_due(memory)
+    seen = []
+    process_pending(memory, lambda piece, candidates: seen.append(piece) or [])
+    assert seen == ["first", "second", "stuck"]
 
 
 def test_a_text_that_failed_often_before_is_still_tried_in_smaller_pieces(tmp_path):

@@ -34,7 +34,8 @@ from .web_login import PrivateResponses, WebLogin, consent_purpose, login_router
 PIECE_CHARS = 20000
 # A text that times out goes on in pieces half as long, and half again, down to this length.
 MIN_PIECE_CHARS = 2500
-# A text that still times out in the shortest pieces is left after this many failures in a row, about 13 hours.
+# A text that still times out in the shortest pieces is left after this many failures in a row, about 13 hours,
+# but only once the model has just answered another text: in an outage nothing is given up.
 MAX_FAILURES = 20
 GAVE_UP = "extraction stopped: the model keeps timing out"
 TIMED_OUT = re.compile(r"extraction failed: ReadTimeout(?: in pieces of (\d+))?")
@@ -167,7 +168,9 @@ def piece_limit(source):
 
 
 def process_pending(memory, extractor, company_provider_approved=False):
-    for source in memory.pending(due_only=True):
+    answered = False
+    # Texts at the limit come last, so that by then the others have shown whether the model answers at all.
+    for source in sorted(memory.pending(due_only=True), key=lambda source: source["attempts"] >= MAX_FAILURES - 1):
         scope_id = source.get("scope_id", DEFAULT_SCOPE)
         # Approval covers company text only, never another person's private scope.
         if scope_id != DEFAULT_SCOPE and not (scope_id == "company" and company_provider_approved):
@@ -189,6 +192,7 @@ def process_pending(memory, extractor, company_provider_approved=False):
                     else extractor
                 )
                 facts = active_extractor(piece, memory.candidates(piece, scope_id=scope_id))
+                answered = True
                 reasons = confirm_replacements(memory, extractor, source["id"], facts, end) if scope_id == DEFAULT_SCOPE else None
                 memory.apply(source["id"], facts, processed=end, scope_id=scope_id, reasons=reasons)
                 start, failures = end, 0
@@ -196,7 +200,7 @@ def process_pending(memory, extractor, company_provider_approved=False):
             problem = f"extraction failed: {type(error).__name__}"
             if isinstance(error, httpx.ReadTimeout):
                 problem += f" in pieces of {limit}"
-                if limit == MIN_PIECE_CHARS and failures + 1 >= MAX_FAILURES:
+                if answered and limit == MIN_PIECE_CHARS and failures + 1 >= MAX_FAILURES:
                     problem = GAVE_UP
             memory.failure(source["id"], problem,
                            back_off=not isinstance(error, httpx.ConnectError))
