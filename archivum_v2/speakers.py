@@ -7,7 +7,7 @@ from .automatic import AROUND, AUTOMATIC, BLOCKS, PERSON
 from .replacing import STAMP
 
 OWNER, AUTOMATED, UNKNOWN = "owner", "an automatic message", "an unknown sender"
-UNNAMED = "another agent"
+SUMMARY, UNNAMED = "a summary of the session", "another agent"
 SYSTEM = re.compile(r"<(system-reminder|archductor_hidden_instruction)(?: [^>\n]*)?>.*?</\1>", re.DOTALL)
 # How Claude Code keeps a slash command: its name and, last, what came after it.
 COMMAND = re.compile(r"<command-(?:message|name)>.*<command-args>(.*)</command-args>\s*", re.DOTALL)
@@ -53,6 +53,8 @@ def speaker(message, managers=()):
     command = COMMAND.fullmatch(typed)
     below = command[1].strip() if command else typed if typed.startswith("/") else ""
     mark = MARK.fullmatch(typed.split("\n", 1)[0].rstrip()) or MARK.fullmatch(below.rsplit("\n", 1)[-1])
+    if typed.split("\n", 1)[0].rstrip() == "[Archivum] Summary of the session":
+        return SUMMARY
     if mark:
         kind, name, unknown, _ = mark.groups()
         return UNKNOWN if unknown else AUTOMATED if not kind else ("a manager" if kind == "manager" else UNNAMED) if name == "unknown" else named(name)
@@ -100,10 +102,10 @@ def credited(facts, text, end=None, managers=(), known=lambda text: False):
     who = speakers(text, end, managers)
     if not who or OWNER in who or not isinstance(facts, list):
         return facts
-    name = next((one for one in reversed(who) if one != AUTOMATED), AUTOMATED)
+    name = next((one for one in reversed(who) if one not in (AUTOMATED, SUMMARY)), SUMMARY if SUMMARY in who else AUTOMATED)
     # Only when the text speaks of the owner can it have passed on what the owner wants.
     passed_on = re.search(r"\b(?:owner|your user)\b", AROUND.sub("", text[:end]), re.IGNORECASE)
-    if name != AUTOMATED and any(CHOICE.search(words) for words in replies(text, end)):
+    if name not in (AUTOMATED, SUMMARY) and any(CHOICE.search(words) for words in replies(text, end)):
         name, passed_on = f"a conversation with {name}", True  # it may be the owner's own decision
     return [credit(fact, name, passed_on) if isinstance(fact, dict) and isinstance(fact.get("text"), str) and not known(fact["text"].strip()) else fact
             for fact in facts]
@@ -113,8 +115,8 @@ def credit(fact, name, passed_on):
     text, topic = fact["text"].strip(), fact.get("topic")
     if is_will(text):
         subject = re.match(SUBJECT, text)
-        if name == AUTOMATED:  # it wants nothing itself: the agent wrote this in its answer
-            text = f"According to an agent, t{text[1:]}"
+        if name in (AUTOMATED, SUMMARY):  # these want nothing themselves: a summary repeats it, or the agent wrote it in its answer
+            text = f"According to {'an agent' if name == AUTOMATED else name}, t{text[1:]}"
         elif subject["name"] == name or not passed_on:  # the model took the sender for the owner
             text = name[0].upper() + name[1:] + text[subject.end():]
         else:

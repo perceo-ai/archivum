@@ -3,8 +3,8 @@ import json
 
 import pytest
 
-from archivum_v2.hooks import NOT_TYPED, Spool
-from archivum_v2.speakers import OWNER, speakers
+from archivum_v2.hooks import NOT_TYPED, SUMMARY, Spool
+from archivum_v2.speakers import OWNER, credited, speakers
 
 
 def record(text, second=0, role="user", **fields):
@@ -25,7 +25,7 @@ TIMER = {"isMeta": True, "promptSource": "system", "wakeupSource": "cron"}
 
 @pytest.mark.parametrize("fields", [
     TIMER, {"isMeta": True, "promptSource": "system", "origin": {"kind": "auto-continuation"}}, {"isMeta": True},
-    {"isCompactSummary": True, "isMeta": False}, {"wakeupSource": "cron"},
+    {"wakeupSource": "cron"},
 ])
 def test_a_message_nobody_typed_is_marked_and_not_the_owners(tmp_path, fields):
     text = captured(tmp_path, record("Count the texts. Never skip one.", **fields), record("Counted.", 1, "assistant"))
@@ -34,7 +34,7 @@ def test_a_message_nobody_typed_is_marked_and_not_the_owners(tmp_path, fields):
 
 
 @pytest.mark.parametrize("fields", [
-    {}, {"isMeta": False}, {"promptSource": "sdk", "isMeta": False}, {"promptSource": "typed", "origin": {"kind": "human"}},
+    {}, {"isMeta": False}, {**TIMER, "promptSource": "typed"}, {**TIMER, "promptSource": "queued"}, {**TIMER, "origin": {"kind": "something-new"}}, {**TIMER, "origin": "new"}, {"promptSource": "sdk", "isMeta": False}, {"promptSource": "typed", "origin": {"kind": "human"}},
     {"isMeta": True, "origin": {"kind": "human"}}, {"isMeta": True, "origin": {"kind": "peer"}}, {"promptSource": "system", "origin": {"kind": "task-notification"}},
 ])
 def test_other_messages_stay_as_they_are(tmp_path, fields):
@@ -44,7 +44,15 @@ def test_other_messages_stay_as_they_are(tmp_path, fields):
 
 def test_the_owners_words_next_to_a_marked_message_stay_the_owners(tmp_path):
     text = captured(tmp_path, record([{"type": "text", "text": "A summary of the session so far."}], isCompactSummary=True), record("batch your pushes", 1), record("Yes.", 2, "assistant"))
-    assert speakers(text) == ["an automatic message", OWNER]
+    assert speakers(text) == ["a summary of the session", OWNER]
+
+
+def test_a_summary_repeats_the_owner_and_wants_nothing_itself(tmp_path):
+    text = captured(tmp_path, record("The user asked never to push on Fridays.", isCompactSummary=True), record("Going on.", 1, "assistant"))
+    assert text.startswith(f"[2026-08-01T10:00:00.000Z] user: {SUMMARY}\n\nThe user asked")
+    rule = {"text": "The owner never wants pushes on Fridays.", "topic": "owner:push-days"}
+    assert credited([rule], text) == [{"text": "According to a summary of the session, the owner never wants pushes on Fridays.", "topic": None}]
+    assert credited([rule], text, known=lambda stated: True) == [rule]
 
 
 def test_the_agents_own_messages_are_never_marked(tmp_path):

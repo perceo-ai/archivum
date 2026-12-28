@@ -81,6 +81,7 @@ def typed_during_turn(line):
 
 # Put above a user message that Claude Code marks as its own, so that the server does not take it for the owner's.
 NOT_TYPED = "[Archivum] Sent automatically"
+SUMMARY = "[Archivum] Summary of the session"  # it repeats what was said, also by the owner
 
 
 def marked(line, text):
@@ -91,12 +92,14 @@ def marked(line, text):
         return text
     record = json.loads(line)
     origin = record.get("origin")
-    if record.get("type") != "user" or isinstance(origin, dict) and origin.get("kind") in ("human", "peer", "task-notification"):
+    if record.get("type") != "user" or record.get("promptSource") in ("typed", "queued"):
         return text
+    if origin is not None and not (isinstance(origin, dict) and origin.get("kind") == "auto-continuation"):
+        return text  # a person, another agent, a background task, or something not known yet
     if record.get("isMeta") is not True and record.get("isCompactSummary") is not True and not record.get("wakeupSource"):
         return text
     before, role, said = text.partition("user: ")
-    return f"{before}{role}{NOT_TYPED}\n\n{said}"
+    return f"{before}{role}{SUMMARY if record.get('isCompactSummary') is True else NOT_TYPED}\n\n{said}"
 
 
 def read_record(transcript):
