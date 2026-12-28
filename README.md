@@ -80,7 +80,9 @@ and is shown as failed with "extraction stopped". A `202` response means queued,
 
 A long source does not hold up the others: before each further piece up to five turns go to other
 waiting sources, also to ones that have arrived since. All long sources share these turns, and each is
-read to its end.
+read to its end. A round of reading ends after about an hour; then failed sources that are due,
+embeddings and summaries have their turn. Sources that failed 19 times in a row come last, so while more
+than an hour of other work waits they are not tried again; they stay stored.
 
 Pending sources are read in the order they arrived, except turns that an automatic Archductor watch
 notice started: those are read after everything else, also after texts that arrive meanwhile, but for

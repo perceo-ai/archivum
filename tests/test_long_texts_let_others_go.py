@@ -1,10 +1,12 @@
 """Between two pieces of a long text other waiting texts are read, and the long text is still read to its end."""
+from datetime import timedelta
+
 import httpx
 import pytest
 from test_automatic import WATCH, automatic
 
+from archivum_v2.api import MAX_FAILURES, process_pending
 from archivum_v2.api import TEXTS_BETWEEN_PIECES as BETWEEN
-from archivum_v2.api import process_pending
 from archivum_v2.memory import Memory
 
 PIECE = 100
@@ -144,3 +146,54 @@ def test_a_chat_that_arrives_meanwhile_goes_before_waiting_automatic_turns(memor
     reader = Reader(lambda name: len(reader.names) == 1 and short(memory, "a"))
     process_pending(memory, reader)
     assert reader.names[:4] == ["L", "a", "L", "L"] and memory.pending() == []
+
+
+def make_due(memory):
+    with memory.connect() as database:
+        database.execute("UPDATE sources SET retry_at = NULL")
+
+
+def test_a_round_ends_after_a_while_so_that_failed_texts_get_their_turn(memory, monkeypatch):
+    source = long(memory, "L", 6)
+    short(memory, "f")
+
+    def model(piece, candidates):
+        if piece == "f" and "f" not in reader.names:
+            reader.names.append("f")
+            raise ValueError("unreadable answer")
+        return reader(piece, candidates)
+
+    def during(name):
+        short(memory, f"{len(reader.names)}")  # another text arrives with every request, so the round never runs out
+        if len(reader.names) == 8:  # as if an hour had passed
+            monkeypatch.setattr("archivum_v2.api.ROUND_TIME", timedelta())
+
+    reader = Reader(during)
+    process_pending(memory, model)
+    assert len(reader.names) == 8 and memory.source_status(source) == "pending" and reader.names.count("f") == 1
+    monkeypatch.setattr("archivum_v2.api.ROUND_TIME", timedelta(hours=1))
+    reader.during = lambda name: None
+    process_pending(memory, model)
+    assert reader.names.count("f") == 2 and memory.pending() == []
+
+
+def test_a_long_text_that_needs_smaller_pieces_keeps_them_in_the_next_round(memory, monkeypatch):
+    source = long(memory, "L", 2)
+    memory.failure(source, f"extraction failed: ReadTimeout in pieces of {PIECE // 2}")
+    reader = Reader(lambda name: len(reader.names) == 2 and monkeypatch.setattr("archivum_v2.api.ROUND_TIME", timedelta()))
+    process_pending(memory, reader)
+    assert [len(piece) for piece in reader.pieces] == [PIECE // 4] * 2
+    monkeypatch.setattr("archivum_v2.api.ROUND_TIME", timedelta(hours=1))
+    process_pending(memory, reader)
+    assert [len(piece) for piece in reader.pieces] == [PIECE // 4] * 8 and memory.pending() == []
+
+
+def test_a_text_at_the_retry_limit_still_comes_after_all_of_a_long_one(memory):
+    long(memory, "L", 3)
+    stuck = short(memory, "a", "c")[0]
+    for _ in range(MAX_FAILURES - 1):
+        memory.failure(stuck, "extraction failed: ReadTimeout")
+    make_due(memory)
+    reader = Reader()
+    process_pending(memory, reader)
+    assert reader.names == ["L", "c", "L", "L", "a"]
