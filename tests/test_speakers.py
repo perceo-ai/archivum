@@ -1,3 +1,5 @@
+import time
+
 import pytest
 
 from archivum_v2.api import process_pending
@@ -276,3 +278,11 @@ def test_a_choice_in_a_dialog_and_the_owners_older_rule_both_stay(tmp_path):
                    "[2026-08-02T10:01:00.000Z] assistant: You chose in the dialog: deploy whenever the checks are green.")
     process_pending(memory, Model({**FREELY, "occurred_at": "2026-08-02"}))
     assert shown(memory) == {OWNERS["text"], "According to a conversation with Willow, the owner wants Tidepool deployed whenever the checks are green."}
+
+
+@pytest.mark.parametrize("part", ["<command-args>", "<command-name></command-args>", "<system-reminder>", "[Archductor] Sent by: ", "\nCurrent user message:", "From a (manager"])
+def test_the_time_to_find_a_sender_grows_with_length_only(part):
+    for start in ("", "<command-name>", RECOVERED[:99]):
+        began = time.process_time()
+        speakers(turn(("user", start + part * (300000 // len(part)))), None, ("Willow Example",))
+        assert time.process_time() - began < 2

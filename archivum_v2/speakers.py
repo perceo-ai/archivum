@@ -8,9 +8,7 @@ from .replacing import STAMP
 
 OWNER, AUTOMATED, UNKNOWN = "owner", "an automatic message", "an unknown sender"
 SUMMARY, UNNAMED = "a summary of the session", "another agent"
-SYSTEM = re.compile(r"<(system-reminder|archductor_hidden_instruction)(?: [^>\n]*)?>.*?</\1>", re.DOTALL)
-# How Claude Code keeps a slash command: its name and, last, what came after it.
-COMMAND = re.compile(r"<command-(?:message|name)>.*<command-args>(.*)</command-args>\s*", re.DOTALL)
+SYSTEM = re.compile(r"<(system-reminder|archductor_hidden_instruction)(?: [^>\n]*)?>|</(system-reminder|archductor_hidden_instruction)>")
 SENDER = re.compile(r'<cross-session-message[^>\n]*? from-name="([^"\n]{1,60})"')
 # "From Willow (agent manager)." is a sender. A sentence that goes on is not: "From Willow I want fewer reports".
 ENDS = r"(?=[^\S\n]*(?:[.,:;–—-]|\n|$))"
@@ -44,12 +42,24 @@ def is_will(text):
     return bool(WHOSE.match(text) or WILL.match(text) and not PLAIN.match(text))
 
 
+def without_system_text(message):
+    """The message without the blocks that the harness or Archductor put into it. One that does not end stays."""
+    kept, at, begun = [], 0, None
+    for tag in SYSTEM.finditer(message):
+        if begun is None and tag[1]:
+            begun = tag
+        elif begun is not None and tag[2] == begun[1]:
+            kept.append(message[at:begun.start()])
+            at, begun = tag.end(), None
+    return "".join(kept) + message[at:]
+
+
 def speaker(message, managers=()):
     """Who wrote one user message: the owner, a name, or an automatic message. In doubt it is the owner."""
     message = message.strip()
     if AUTOMATIC.fullmatch(message):
         return AUTOMATED
-    typed = SYSTEM.sub("", message).strip()
+    typed = without_system_text(message).strip()
     recovered = RECOVERED.match(typed)
     if recovered and len(re.findall(r"^Current user message:", typed, re.MULTILINE)) > 1:
         return OWNER  # which of them begins the new message is not certain
@@ -57,8 +67,9 @@ def speaker(message, managers=()):
         return speaker(typed[recovered.end():], managers)
     if not typed:
         return AUTOMATED if message else OWNER
-    command = COMMAND.fullmatch(typed)
-    below = command[1].strip() if command else typed if typed.startswith("/") else ""
+    below = typed if typed.startswith("/") else ""
+    if typed.startswith(("<command-message>", "<command-name>")) and typed.endswith("</command-args>"):  # how Claude Code keeps a slash command
+        below = typed.removesuffix("</command-args>").rpartition("<command-args>")[2].strip()
     mark = MARK.fullmatch(typed.split("\n", 1)[0].rstrip()) or MARK.fullmatch(below.rsplit("\n", 1)[-1])
     if typed.split("\n", 1)[0].rstrip() == "[Archivum] Summary of the session":
         return SUMMARY
