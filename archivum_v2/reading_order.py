@@ -31,6 +31,15 @@ def group(source):
     return AUTOMATIC if is_automatic(source["text"]) else AGENT if is_from_agents(source["text"]) else TYPED
 
 
+def waiting_counts(sources):
+    """How many texts of each group wait and when the oldest of them arrived. Never what they say."""
+    arrived = {TYPED: [], AGENT: [], AUTOMATIC: []}
+    for source in sources:
+        arrived[group(source)].append(source["recorded_at"])
+    return {name: {"waiting": len(arrived[which]), "oldest": min(arrived[which], default=None)}
+            for name, which in (("typed", TYPED), ("agents", AGENT), ("automatic", AUTOMATIC))}
+
+
 class ReadingOrder:
     """The turns of one round. Remembers whose turns there were, and recognises each text only once."""
 

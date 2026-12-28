@@ -86,6 +86,8 @@ limit on the wait: while more arrives than can be read, automatic turns can wait
 skipped. Only messages that `archivum_v2/automatic.py` recognises as a whole count as automatic or from agents;
 anything else, notes and company sources count as typed. A message typed while such a turn is running does not count
 when the hooks did not record it.
+`GET /v1/sources/waiting` tells the owner how many texts of each kind wait and when the oldest arrived, so a growing
+backlog of automatic turns is noticed.
 
 A long source does not hold up others of its kind: before each further piece up to five turns go to other
 waiting sources, also to ones that have arrived since. All long sources of a kind share these turns, and each is

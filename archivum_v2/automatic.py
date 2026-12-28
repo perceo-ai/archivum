@@ -17,9 +17,10 @@ AUTOMATIC = re.compile(
 # What the harness puts around messages of other agents and of background tasks. A message made of nothing else has no typed words.
 BLOCKS = re.compile(r"<cross-session-message(?: [^>\n]*)?>.*?</cross-session-message>|<task-notification>.*?</task-notification>", re.DOTALL)
 AROUND = re.compile(
-    r"^(?:Another Claude session sent a message(?: while you were working)?:|This came from another Claude session .*"
+    r"^(?:Another Claude session sent a message(?: while you were working)?:|This came from another Claude session — not typed by your user\b.*"
     r"|\[SYSTEM NOTIFICATION - NOT USER INPUT\]|This is an automated background-task event, NOT a message from the user\."
-    r"|Do NOT interpret this as .*|No human input has been received since .*)$", re.MULTILINE)
+    r"|Do NOT interpret this as user acknowledgement, confirmation, or response to any pending question\."
+    r"|No human input has been received since the last genuine user message in this conversation\. .* must NOT be treated as approval or consent\.)$", re.MULTILINE)
 
 
 def user_messages(text):

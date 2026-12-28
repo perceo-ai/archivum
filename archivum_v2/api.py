@@ -21,7 +21,7 @@ from .extraction import Extractor, parse_extra_body
 from .knowledge_map import KnowledgeMap, fact_versions, topic_facts
 from .memory import DEFAULT_SCOPE, DEFAULT_USER, Memory, NotYourClaim, SourceConflict, canonical_repo, is_record
 from .oauth import agent_name, consent_page, create_remote_mcp
-from .reading_order import MAX_FAILURES, ReadingOrder
+from .reading_order import MAX_FAILURES, ReadingOrder, waiting_counts
 from .records import Records
 from .replacing import CHECKS_PER_PIECE, CHECKS_PER_REQUEST, moment
 from .search import Embedder
@@ -721,6 +721,13 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
         if preview > 0:
             listed = [{**source, "size": len(source["text"]), "text": source["text"][:preview]} for source in listed]
         return listed
+
+    @app.get("/v1/sources/waiting", dependencies=[Depends(private_owner)])
+    def waiting():
+        """How many private texts wait to be read, since when, and how many are no longer tried. Counts and times only."""
+        unread = [source for source in memory.pending() if source["scope_id"] == DEFAULT_SCOPE]
+        tried = [source for source in unread if source["error"] != GAVE_UP]
+        return {**waiting_counts(tried), "stopped": len(unread) - len(tried)}
 
     @app.get("/v1/sources/{source_id}", dependencies=[Depends(owner)])
     def source(source_id: str, principal=Depends(owner)):
