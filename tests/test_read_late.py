@@ -188,6 +188,18 @@ def test_a_replaced_fact_about_an_earlier_day_or_the_past_does_not_replace_a_lat
     assert model.asked == [] and current(memory) == {OLD["text"], NEW["text"]}
 
 
+@pytest.mark.parametrize("repeated", [False, True])
+def test_a_fact_that_the_owner_rejected_does_not_replace_a_late_one(memory, repeated):
+    read(memory, "dawn", DAWN, FIRST)
+    corrected = {**NEW, "text": "The tests of the tide app run on slate"}
+    memory.correct(fact_id(memory, FIRST), corrected["text"])
+    if repeated:  # the newest copy of the correction is then no longer the owner's
+        read(memory, "next year", "2027-03-04T09:00:00.000Z", {**corrected, "occurred_at": "2027-03-04"})
+        assert [row["text"] for row in memory.history()].count(corrected["text"]) == 2
+    _, model = read(memory, "night", NIGHT, OLD)
+    assert (OLD["text"], FIRST["text"]) not in sum(model.asked, []) and current(memory) == {corrected["text"], OLD["text"]}
+
+
 def test_in_a_longer_history_late_facts_take_their_places_in_any_order(memory):
     hosts = [{**OLD, "text": f"The tide app runs on {name}"} for name in ("slate", "flint", "marlin", "basalt", "juniper")]
     ats = [f"2026-03-04T{hour:02}:00:00.000Z" for hour in (5, 8, 11, 14, 17)]
