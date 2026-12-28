@@ -3,8 +3,9 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 
 import httpx
+import pytest
 
-from archivum_v2.api import PIECE_CHARS, next_piece, process_pending
+from archivum_v2.api import GAVE_UP, MAX_FAILURES, MIN_PIECE_CHARS, PIECE_CHARS, next_piece, process_pending
 from archivum_v2.memory import Memory
 
 
@@ -93,6 +94,189 @@ def test_a_text_begun_in_larger_pieces_goes_on_without_repeating_facts(tmp_path)
     assert sorted(fact["text"] for fact in memory.history()) == expected(50)
 
 
+class SlowModel:
+    """Answers in time only when given at most `answers_up_to` characters, and says which pieces it read."""
+
+    def __init__(self, answers_up_to):
+        self.answers_up_to, self.asked, self.read = answers_up_to, [], []
+
+    def __call__(self, piece, candidates):
+        self.asked.append(len(piece))
+        if len(piece) > self.answers_up_to:
+            raise httpx.ReadTimeout("slow")
+        self.read.append(piece)
+        return slow_model(piece, candidates)
+
+
+def run_until_settled(memory, model, runs=60):
+    """Let every retry come due at once. Returns how many runs still asked the model."""
+    for run in range(runs):
+        before = len(model.asked)
+        make_due(memory)
+        process_pending(memory, model)
+        if len(model.asked) == before:
+            return run
+    raise AssertionError("still retrying")
+
+
+@pytest.mark.parametrize("answers_up_to", [12000, 6000, 2500])
+def test_a_text_that_keeps_timing_out_gets_through_in_smaller_pieces(tmp_path, answers_up_to):
+    memory = Memory(tmp_path / "brain.sqlite")
+    text, model = numbered(30), SlowModel(answers_up_to)
+    source = memory.capture("claude", "session/1", text)
+    run_until_settled(memory, model)
+    assert memory.source_status(source) == "done"
+    assert "".join(model.read) == text  # every part read once, in order
+    assert sorted(fact["text"] for fact in memory.history()) == expected(30)
+
+
+def test_a_timeout_after_saved_pieces_repeats_none_of_them(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    text, model = numbered(30), SlowModel(PIECE_CHARS)
+    source = memory.capture("claude", "session/1", text)
+
+    def slower_later(piece, candidates):
+        model.answers_up_to = 6000 if len(model.read) >= 2 else PIECE_CHARS
+        return model(piece, candidates)
+
+    process_pending(memory, slower_later)
+    assert len(model.read) == 2 and memory.source(source)["processed"] == len("".join(model.read))
+    for _ in range(5):
+        make_due(memory)
+        process_pending(memory, slower_later)
+    assert memory.source_status(source) == "done"
+    assert "".join(model.read) == text
+    assert sorted(fact["text"] for fact in memory.history()) == expected(30)
+
+
+def test_only_the_text_that_timed_out_gets_smaller_pieces(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    memory.capture("claude", "session/1", "stuck " + transcript(15000))
+    memory.capture("claude", "session/2", "other " + transcript(19000))
+    asked = []
+
+    def model(piece, candidates):
+        asked.append((piece[:5], len(piece)))
+        if piece.startswith("stuck") and len(piece) > 10000:
+            raise httpx.ReadTimeout("slow")
+        return []
+
+    process_pending(memory, model)
+    process_pending(memory, model)
+    assert asked[:2] == [("stuck", 15006), ("other", 19006)]
+    assert len(asked) == 4 and all(size <= 10000 for _, size in asked[2:])
+    assert memory.pending() == []
+
+
+def test_a_text_that_always_times_out_is_left_after_a_limit(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    text, asked = numbered(10), []
+
+    def model(piece, candidates):
+        asked.append(piece)
+        if piece != "fine":
+            raise httpx.ReadTimeout("slow")
+        return []
+
+    stuck = memory.capture("claude", "session/stuck", text)
+    for run in range(MAX_FAILURES + 5):
+        other = memory.capture("claude", f"session/{run}", "fine")
+        make_due(memory)
+        process_pending(memory, model)
+        assert memory.source_status(other) == "done"
+    tried = [piece for piece in asked if piece != "fine"]
+    assert len(tried) == MAX_FAILURES and len(tried[-1]) <= MIN_PIECE_CHARS
+    kept = memory.source(stuck)
+    assert (kept["status"], kept["text"], kept["error"]) == ("failed", text, GAVE_UP)
+
+
+def test_an_outage_longer_than_the_limit_gives_up_no_text(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    model = SlowModel(0)
+    waiting = [memory.capture("claude", "session/long", numbered(10))]
+    waiting += [memory.capture("claude", f"session/{number}", f"user: Room {number} is painted.\n") for number in range(100, 103)]
+    for _ in range(MAX_FAILURES + 10):
+        make_due(memory)
+        process_pending(memory, model)
+    assert {memory.source_status(source) for source in waiting} == {"failed"}
+    assert GAVE_UP not in {source["error"] for source in memory.sources()}
+
+    calls = len(model.asked)  # the model comes back in the middle of a round, after two more timeouts
+
+    def back_again(piece, candidates):
+        model.answers_up_to = PIECE_CHARS if len(model.asked) >= calls + 2 else 0
+        return model(piece, candidates)
+
+    make_due(memory)
+    process_pending(memory, back_again)
+    assert GAVE_UP not in {source["error"] for source in memory.sources()}
+    make_due(memory)
+    process_pending(memory, back_again)
+    assert {memory.source_status(source) for source in waiting} == {"done"}
+    rooms = [f"Room {number} is painted." for number in range(100, 103)]
+    assert sorted(fact["text"] for fact in memory.history()) == sorted(expected(10) + rooms)
+
+
+def test_a_stuck_text_alone_is_not_given_up_but_waits_an_hour_between_tries(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    stuck, model = memory.capture("claude", "session/1", numbered(10)), SlowModel(0)
+    for _ in range(MAX_FAILURES + 5):
+        make_due(memory)
+        process_pending(memory, model)
+        asked = len(model.asked)
+        if memory.source(stuck)["attempts"] > 1:
+            process_pending(memory, model)  # the next cycle comes too early for it
+            assert len(model.asked) == asked
+    assert memory.source(stuck)["error"] != GAVE_UP
+    assert round(wait_seconds(memory) / 60) == 60
+    model.answers_up_to = MIN_PIECE_CHARS
+    make_due(memory)
+    process_pending(memory, model)
+    assert memory.source_status(stuck) == "done"
+
+
+def test_a_text_at_the_limit_is_tried_after_the_others(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    stuck = memory.capture("claude", "session/1", "stuck")
+    for _ in range(MAX_FAILURES - 1):
+        memory.failure(stuck, f"extraction failed: ReadTimeout in pieces of {MIN_PIECE_CHARS}")
+    memory.capture("claude", "session/2", "first")
+    memory.capture("claude", "session/3", "second")
+    make_due(memory)
+    seen = []
+    process_pending(memory, lambda piece, candidates: seen.append(piece) or [])
+    assert seen == ["first", "second", "stuck"]
+
+
+def test_a_text_that_failed_often_before_is_still_tried_in_smaller_pieces(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    text, model = numbered(10), SlowModel(MIN_PIECE_CHARS)
+    source = memory.capture("claude", "session/1", text)
+    for _ in range(MAX_FAILURES + 5):  # by a server that only knew full pieces
+        memory.failure(source, "extraction failed: ReadTimeout")
+    run_until_settled(memory, model)
+    assert memory.source_status(source) == "done"
+    assert max(model.asked) <= PIECE_CHARS // 2
+    assert sorted(fact["text"] for fact in memory.history()) == expected(10)
+
+
+def test_progress_starts_the_limit_over(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    source = memory.capture("claude", "session/1", numbered(10))
+    for _ in range(MAX_FAILURES - 1):
+        memory.failure(source, f"extraction failed: ReadTimeout in pieces of {MIN_PIECE_CHARS}")
+    model = SlowModel(PIECE_CHARS)
+
+    def once(piece, candidates):
+        model.answers_up_to = 0 if model.read else PIECE_CHARS
+        return model(piece, candidates)
+
+    make_due(memory)
+    process_pending(memory, once)
+    row = memory.source(source)
+    assert row["processed"] and row["attempts"] == 1 and row["error"] != GAVE_UP
+
+
 def test_nul_characters_do_not_end_a_source_early(tmp_path):
     memory = Memory(tmp_path / "brain.sqlite")
     text = "a\x00" + transcript(120000)
@@ -112,11 +296,11 @@ def test_failure_resumes_at_the_failed_piece(tmp_path):
     def flaky(piece, candidates):
         calls.append(piece)
         if len(calls) == 2:
-            raise httpx.ReadTimeout("slow")
+            raise httpx.ReadError("broken")
         return [{"text": f"Fact {len(calls)}"}]
 
     process_pending(memory, flaky)
-    assert memory.pending()[0]["error"] == "extraction failed: ReadTimeout"
+    assert memory.pending()[0]["error"] == "extraction failed: ReadError"
     assert [fact["text"] for fact in memory.recall()] == ["Fact 1"]
     process_pending(memory, flaky)
     assert memory.pending() == []

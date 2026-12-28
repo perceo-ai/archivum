@@ -73,7 +73,10 @@ memory, not browser storage; to stay signed in, see
 sources are extracted in pieces of up to 20,000 characters, saving progress after each,
 while the stored source stays whole. Failures remain visible and are retried: once
 on the next cycle, then after waits that double up to an hour. An unreachable provider
-is retried every cycle. A `202` response means queued, not extracted.
+is retried every cycle. A text that times out goes on in pieces half as long, down to
+2,500 characters. If it still times out after 20 failures in a row (about 13 hours), the
+service stops trying, unless the model answers no other text either: the text stays stored
+and is shown as failed with "extraction stopped". A `202` response means queued, not extracted.
 
 Extraction requests use a temperature of 0.2 unless `ARCHIVUM_LLM_EXTRA_BODY` sets another.
 
