@@ -1323,7 +1323,7 @@ class Memory:
             results.sort(key=lambda fact: sum(term in fact["text"].lower() for term in terms), reverse=True)
         return results[:limit]
 
-    def candidates(self, text, limit=40, scope_id=DEFAULT_SCOPE):
+    def candidates(self, text, limit=60, scope_id=DEFAULT_SCOPE):
         """Current facts most related to a source, so updates can reach older facts.
 
         Each message proposes its closest facts in turn. Ranked against the text as a whole, long
