@@ -1,6 +1,9 @@
 """Embeddings and rank fusion for hybrid recall."""
 import json
+import math
+import re
 import time
+from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 
 import httpx
@@ -57,6 +60,59 @@ def rrf(rankings, k=60):
             scores[key] = scores.get(key, 0.0) + 1.0 / (k + rank)
             first_seen.setdefault(key, len(first_seen))
     return sorted(scores.items(), key=lambda item: (-item[1], first_seen[item[0]]))
+
+
+PASSAGE_CHARS = 400
+CLOSEST = 20  # facts each passage may propose
+HEADER = re.compile(r"^(?:\[[^\]\n]*\] )?(?:user|assistant): ")
+
+
+def words(text):
+    return {word for word in re.findall(r"\w+", text.lower()) if len(word) > 2 or word.isdigit()}
+
+
+def passages(text):
+    """The text's lines without message headers, long ones split at whitespace."""
+    found = []
+    for line in text.splitlines():
+        line = HEADER.sub("", line)
+        while len(line) > PASSAGE_CHARS:
+            cut = line.rfind(" ", 0, PASSAGE_CHARS)
+            cut = cut if cut > 0 else PASSAGE_CHARS
+            found.append(line[:cut])
+            line = line[cut:]
+        found.append(line)
+    return list(dict.fromkeys(part for part in map(str.strip, found) if part))
+
+
+def related(parts, texts, limit):
+    """Indexes of the texts closest to any of the parts, each part's closest first, then each part's second, and so on.
+
+    Closeness is the weight of the shared words, rare ones weighing more, relative to the text's own weight."""
+    holding = defaultdict(list)
+    for index, text in enumerate(texts):
+        for word in words(text):
+            holding[word].append(index)
+    weight = {word: math.log(1 + len(texts) / len(indexes)) for word, indexes in holding.items()}
+    size = [0.0] * len(texts)
+    for word, indexes in holding.items():
+        for index in indexes:
+            size[index] += weight[word]
+    rounds = defaultdict(dict)
+    for part in parts:
+        shared = Counter()
+        for word in words(part):
+            for index in holding.get(word, ()):
+                shared[index] += weight[word]
+        close = sorted(((total / math.sqrt(size[index]), -index) for index, total in shared.items()), reverse=True)[:CLOSEST]
+        for place, (closeness, index) in enumerate(close):
+            rounds[place][-index] = max(closeness, rounds[place].get(-index, 0))
+    ordered = {}
+    for place in sorted(rounds):
+        for index, _ in sorted(rounds[place].items(), key=lambda item: (-item[1], item[0])):
+            ordered.setdefault(index)
+    # Texts that share no word come last, newest first, so a small memory is still shown whole.
+    return list(ordered)[:limit] + [index for index in range(len(texts)) if index not in ordered][:max(0, limit - len(ordered))]
 
 
 class VectorIndex:

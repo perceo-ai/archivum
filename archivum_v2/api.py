@@ -172,7 +172,7 @@ def process_pending(memory, extractor, company_provider_approved=False):
                     if scope_id != DEFAULT_SCOPE and hasattr(extractor, "with_context")
                     else extractor
                 )
-                facts = active_extractor(piece, memory.candidates(piece, limit=100, scope_id=scope_id))
+                facts = active_extractor(piece, memory.candidates(piece, scope_id=scope_id))
                 reasons = confirm_replacements(memory, extractor, source["id"], facts, end) if scope_id == DEFAULT_SCOPE else None
                 memory.apply(source["id"], facts, processed=end, scope_id=scope_id, reasons=reasons)
                 start = end
