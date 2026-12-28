@@ -6,6 +6,7 @@ import os
 import re
 import time
 from contextlib import asynccontextmanager, contextmanager, suppress
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Annotated
 
@@ -22,7 +23,7 @@ from .knowledge_map import KnowledgeMap, fact_versions, topic_facts
 from .memory import DEFAULT_SCOPE, DEFAULT_USER, Memory, NotYourClaim, SourceConflict, canonical_repo, is_record
 from .oauth import agent_name, consent_page, create_remote_mcp
 from .records import Records
-from .replacing import CHECKS_PER_PIECE
+from .replacing import CHECKS_PER_PIECE, moment
 from .search import Embedder
 from .transcripts import Transcripts, parse_audiences
 from .turns import TurnTickets
@@ -38,6 +39,8 @@ MIN_PIECE_CHARS = 2500
 # A text that still times out in the shortest pieces is left after this many failures in a row, about 13 hours,
 # but only once the model has just answered another text: in an outage nothing is given up.
 MAX_FAILURES = 20
+# Turns that an automatic message started are read last, but after this long they take their place by arrival again.
+AUTOMATIC_WAIT = timedelta(hours=2)
 GAVE_UP = "extraction stopped: the model keeps timing out"
 TIMED_OUT = re.compile(r"extraction failed: ReadTimeout(?: in pieces of (\d+))?")
 BRIEF_CHARS = 4000
@@ -168,19 +171,30 @@ def piece_limit(source):
     return max(MIN_PIECE_CHARS, int(timed_out[1] or PIECE_CHARS) // 2) if timed_out else PIECE_CHARS
 
 
-def process_pending(memory, extractor, company_provider_approved=False, skip_automatic=False):
-    answered = False
-    # Texts at the limit come last, so that by then the others have shown whether the model answers at all.
-    for source in sorted(memory.pending(due_only=True), key=lambda source: source["attempts"] >= MAX_FAILURES - 1):
-        scope_id = source.get("scope_id", DEFAULT_SCOPE)
+def can_wait(source):
+    """Whether a text is an automatic turn that lets every other text go first."""
+    if source["scope_id"] != DEFAULT_SCOPE or source["kind"] != "session" or not is_automatic(source["text"]):
+        return False
+    arrived = moment(source["recorded_at"])
+    return bool(arrived) and datetime.now(timezone.utc) - arrived < AUTOMATIC_WAIT
+
+
+def process_pending(memory, extractor, company_provider_approved=False):
+    def readable():
         # Approval covers company text only, never another person's private scope.
-        if scope_id != DEFAULT_SCOPE and not (scope_id == "company" and company_provider_approved):
-            continue
-        if source["error"] == GAVE_UP:
-            continue
-        if (skip_automatic and scope_id == DEFAULT_SCOPE and source["kind"] == "session" and not source["processed"]
-                and is_automatic(source["text"]) and memory.skip(source["id"])):
-            continue
+        scopes = {DEFAULT_SCOPE, "company"} if company_provider_approved else {DEFAULT_SCOPE}
+        return [source for source in memory.pending(due_only=True) if source["scope_id"] in scopes and source["error"] != GAVE_UP]
+
+    answered = overtaken = False
+    waiting = readable()
+    known, last = {source["id"] for source in waiting}, {source["id"] for source in waiting if can_wait(source)}
+    # Texts at the limit come last, so that by then the others have shown whether the model answers at all.
+    for source in sorted(waiting, key=lambda source: (source["attempts"] >= MAX_FAILURES - 1, source["id"] in last)):
+        if source["id"] in last:
+            # A round can take an hour. Texts that arrived meanwhile go first, in the next round.
+            overtaken = overtaken or any(new["id"] not in known and not can_wait(new) for new in readable())
+            if overtaken:
+                continue
         text, start = source["text"], source["processed"]
         limit, failures = piece_limit(source), source["attempts"]
         try:
@@ -277,13 +291,12 @@ def summarize_dirty(memory, summarizer, limit=SUMMARIES_PER_CYCLE):
             memory.summary_failure(entity["key"])
 
 
-def worker_cycle(memory, extractor, summarizer=None, company_provider_approved=False, skip_automatic=False):
+def worker_cycle(memory, extractor, summarizer=None, company_provider_approved=False):
     """Extraction first, so new sources never wait behind embeddings or summaries.
 
     Never raises: the worker loop must outlive any one failing step, or extraction stops.
     """
-    steps = [("extraction", lambda: process_pending(memory, extractor, company_provider_approved=company_provider_approved,
-                                                      skip_automatic=skip_automatic))]
+    steps = [("extraction", lambda: process_pending(memory, extractor, company_provider_approved=company_provider_approved))]
     if memory.embedder:  # failures are retried next cycle; recall stays keyword for unembedded facts
         steps.append(("embedding", lambda: embed_pending(memory, memory.embedder, max_batches=EMBED_BATCHES_PER_CYCLE,
                                                         company_provider_approved=company_provider_approved)))
@@ -379,11 +392,10 @@ def brief_text(memory, q="", repo=None, scope_id=DEFAULT_SCOPE, recent="", recor
 
 
 def create_app(memory, extractor, worker=True, public_url=None, summarizer=None, transcripts=None,
-               company_capture_enabled=False, company_provider_approved=False, vault=frozenset(), skip_automatic=False):
+               company_capture_enabled=False, company_provider_approved=False, vault=frozenset()):
     """`public_url` (the address remote agents use) enables the OAuth MCP endpoint at /mcp.
     `transcripts` says which audiences have session search, and `vault` which have
-    vault pages; by default none do. `skip_automatic` stores turns started by an automatic
-    message without reading them."""
+    vault pages; by default none do."""
     transcripts = transcripts or Transcripts(memory)
     records = Records(memory, transcripts)
     memory.company_provider_approved = bool(company_provider_approved)
@@ -410,8 +422,7 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
         async def run():
             while True:
                 try:
-                    await asyncio.to_thread(worker_cycle, memory, extractor, summarizer, company_provider_approved=company_provider_approved,
-                                            skip_automatic=skip_automatic)
+                    await asyncio.to_thread(worker_cycle, memory, extractor, summarizer, company_provider_approved=company_provider_approved)
                 except Exception:  # worker_cycle catches its own; this guards against anything else
                     log.exception("worker cycle failed")
                 await asyncio.sleep(30)
@@ -711,11 +722,6 @@ def create_app(memory, extractor, worker=True, public_url=None, summarizer=None,
             listed = [{**source, "size": len(source["text"]), "text": source["text"][:preview]} for source in listed]
         return listed
 
-    @app.post("/v1/sources/read-skipped", dependencies=[Depends(private_owner)])
-    def read_skipped(limit: int = Query(20, ge=1, le=200)):
-        """Have the oldest skipped turns read after all, a few at a time, because they go ahead of newer texts."""
-        return memory.read_skipped(limit)
-
     @app.get("/v1/sources/{source_id}", dependencies=[Depends(owner)])
     def source(source_id: str, principal=Depends(owner)):
         if principal["scope_id"] != DEFAULT_SCOPE:
@@ -998,5 +1004,4 @@ def create_default_app():
         company_capture_enabled=os.environ.get("ARCHIVUM_COMPANY_CAPTURE") == "1",
         company_provider_approved=os.environ.get("ARCHIVUM_COMPANY_PROVIDER_APPROVED") == "1",
         vault=parse_vault_audiences(os.environ.get("ARCHIVUM_VAULT_AUDIENCES")),
-        skip_automatic=os.environ.get("ARCHIVUM_SKIP_AUTOMATIC") == "1",
     )

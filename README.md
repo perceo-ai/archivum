@@ -78,13 +78,13 @@ is retried every cycle. A text that times out goes on in pieces half as long, do
 service stops trying, unless the model answers no other text either: the text stays stored
 and is shown as failed with "extraction stopped". A `202` response means queued, not extracted.
 
-`ARCHIVUM_SKIP_AUTOMATIC=1` stores turns that an automatic Archductor message started, but does
-not have the model read them, so no facts come from them. It is off by default. Only messages that match
-`archivum_v2/automatic.py` count: Archductor's watch notices word for word, and prompts that begin
-with `Scheduled update: `. A turn with any other user message is read. The console lists skipped turns as
-"automatic, not read". To have them read after all, oldest first and 20 at a time (`?limit=` up to 200), the owner sends
-`POST /v1/sources/read-skipped`; the answer says how many are left. A message typed while such a turn is
-running is not in the stored text, because the hooks do not record it, so it does not stop the skip.
+Pending sources are read in the order they arrived, except turns that an automatic Archductor watch
+notice started: those are read after everything else, also after texts that arrive meanwhile, but for
+at most two hours, after which they take their place by arrival. Only notices that match
+`archivum_v2/automatic.py` word for word count; a turn with any other user message keeps its normal
+place. A message typed while such a turn is running does not count when the hooks did not record it.
+In private memory "newest first" follows when a fact was said, not when it was read, so an older turn
+read late does not come before newer facts, and it never replaces one.
 
 Extraction requests use a temperature of 0.2 unless `ARCHIVUM_LLM_EXTRA_BODY` sets another.
 

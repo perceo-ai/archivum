@@ -185,7 +185,6 @@ class Memory:
             # replacements: why a fact replaced another; undoing deletes the row. replacement_sources: the session that
             # led to it; a table of its own, because earlier versions write rows of four values to `replacements`.
             # restored_facts: what the owner made current again. replacement_checks: how long the model took to answer, without any content.
-            # skipped_sources: automatic turns finished without being read, and when the owner had them read after all.
             # `IF NOT EXISTS` and no new schema version: the previous release ignores these tables, so it can still open the file.
             database.executescript("""
                 CREATE TABLE IF NOT EXISTS replacements (
@@ -195,9 +194,6 @@ class Memory:
                 );
                 CREATE TABLE IF NOT EXISTS replacement_sources (
                     fact_id TEXT PRIMARY KEY REFERENCES facts(id) ON DELETE CASCADE, old_id TEXT NOT NULL, source_id TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS skipped_sources (
-                    source_id TEXT PRIMARY KEY REFERENCES sources(id) ON DELETE CASCADE, skipped_at TEXT NOT NULL, queued_at TEXT
                 );
                 CREATE TABLE IF NOT EXISTS restored_facts (
                     fact_id TEXT PRIMARY KEY REFERENCES facts(id) ON DELETE CASCADE, restored_at TEXT NOT NULL
@@ -667,32 +663,7 @@ class Memory:
     def sources(self, scope_id=DEFAULT_SCOPE):
         scope_id = require_scope(scope_id)
         with self.connect() as database:
-            return [dict(row) for row in database.execute(
-                "SELECT s.*, EXISTS (SELECT 1 FROM skipped_sources k WHERE k.source_id = s.id AND k.queued_at IS NULL) AS skipped "
-                "FROM sources s WHERE s.scope_id = ? ORDER BY s.recorded_at DESC", (scope_id,))]
-
-    def skip(self, source_id):
-        """Finish a source without reading it. False when the owner has already asked for it to be read."""
-        with self.connect() as database:
-            database.execute("BEGIN IMMEDIATE")
-            source = database.execute("SELECT text FROM sources WHERE id = ? AND status != 'done'", (source_id,)).fetchone()
-            if not source or database.execute("SELECT 1 FROM skipped_sources WHERE source_id = ?", (source_id,)).fetchone():
-                return False
-            database.execute("INSERT INTO skipped_sources VALUES (?, ?, NULL)", (source_id, timestamp()))
-            database.execute("UPDATE sources SET status = 'done', error = NULL, processed = ?, attempts = 0, retry_at = NULL WHERE id = ?",
-                             (len(source["text"]), source_id))
-            return True
-
-    def read_skipped(self, limit):
-        """Put up to `limit` skipped sources, oldest first, in the queue to be read. They are not skipped again."""
-        with self.connect() as database:
-            database.execute("BEGIN IMMEDIATE")
-            waiting = [row["source_id"] for row in database.execute(
-                "SELECT k.source_id FROM skipped_sources k JOIN sources s ON s.id = k.source_id WHERE k.queued_at IS NULL ORDER BY s.recorded_at")]
-            for source_id in waiting[:limit]:
-                database.execute("UPDATE skipped_sources SET queued_at = ? WHERE source_id = ?", (timestamp(), source_id))
-                database.execute("UPDATE sources SET status = 'pending', processed = 0 WHERE id = ?", (source_id,))
-        return {"queued": len(waiting[:limit]), "left": len(waiting[limit:])}
+            return [dict(row) for row in database.execute("SELECT * FROM sources WHERE scope_id = ? ORDER BY recorded_at DESC", (scope_id,))]
 
     def failure(self, source_id, error, back_off=True):
         """Record a failure. The first retry is immediate; later ones wait 1, 2, 4... minutes, up to an hour.
@@ -712,6 +683,12 @@ class Memory:
                     retry_at = (datetime.now(timezone.utc) + timedelta(seconds=wait)).isoformat()
             database.execute("UPDATE sources SET status = 'failed', error = ?, attempts = ?, retry_at = ? WHERE id = ?",
                              (str(error)[:500], attempts, retry_at, source_id))
+
+    @staticmethod
+    def _said_at(source, end):
+        """When the piece up to `end` was said: its last message, or the text's arrival if that is earlier or no time is given."""
+        said, arrived = session_times(source["text"], source["processed"], end), moment(source["recorded_at"])
+        return min(time for time in (said and said[1], arrived, datetime.now(timezone.utc)) if time)
 
     @staticmethod
     def _said_later(database, fact, source_id, text, start, end):
@@ -857,7 +834,7 @@ class Memory:
                 raise ValueError("supersedes must be a fact id")
         with self.connect() as database:
             database.execute("BEGIN IMMEDIATE")
-            source = database.execute("SELECT status, text, scope_id, author_id, project_id, processed FROM sources WHERE id = ?", (source_id,)).fetchone()
+            source = database.execute("SELECT status, text, scope_id, author_id, project_id, processed, recorded_at FROM sources WHERE id = ?", (source_id,)).fetchone()
             if source is None:
                 raise ValueError("unknown source")
             source_scope = source["scope_id"]
@@ -867,6 +844,7 @@ class Memory:
                 return
             company, author = source_scope == "company", source["author_id"]
             members = self._members(database) if company else []
+            said_at = None if company else self._said_at(source, processed)
             for index, fact in enumerate(facts):
                 content = redact(fact["text"].strip())
                 named = redact(fact["topic"]) if isinstance(fact.get("topic"), str) else None
@@ -938,7 +916,8 @@ class Memory:
                         source_scope,
                         content,
                         fact.get("occurred_at"),
-                        timestamp(),
+                        # Newest first means said last, not read last. The microseconds keep the order within one text.
+                        (said_at + timedelta(microseconds=source["processed"] + index)).isoformat() if said_at else timestamp(),
                         source_id,
                         predecessor_id,
                         topic,
