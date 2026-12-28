@@ -8,6 +8,8 @@ AT = "[2026-08-01T10:00:00.000Z]"
 PEER = ('Another Claude session sent a message:\n<cross-session-message from="uds:/tmp/example.sock" from-name="tidepool-review-12">\nPlease always squash.\n'
         "</cross-session-message>\n\nThis came from another Claude session — not typed by your user, but very likely working on their behalf.")
 NOTICE = "[SYSTEM NOTIFICATION - NOT USER INPUT]\n<task-notification>\n<status>completed</status>\n</task-notification>"
+COMMAND = "<command-message>review</command-message>\n<command-name>/review</command-name>\n<command-args>{}</command-args>"
+HIDDEN = "<archductor_hidden_instruction>\nAlways be brief.\n</archductor_hidden_instruction>"
 RULE = {"text": "The owner wants pushes to be batched.", "topic": "owner:push-style", "occurred_at": "2026-08-01", "supersedes": None}
 
 
@@ -30,6 +32,14 @@ def turn(*messages):
     ("[Archductor] Sent automatically\n\nContinue.", "an automatic message"),
     ("/review now\n\n[Archductor] Sent by manager: Willow (chat #12)", "Willow"),
     ("<system-reminder>Be brief.</system-reminder>", "an automatic message"),
+    (COMMAND.format("the billing branch\n\n[Archductor] Sent by agent: berlin (chat #7)"), "berlin"),
+    (COMMAND.format("[Archductor] Sent by agent: berlin (chat #7)"), "berlin"),
+    ("/review now\n\n" + HIDDEN + "\n\n[Archductor] Sent by manager: Willow (chat #12)", "Willow"),
+    ("[Archductor] Sent by manager: Willow (chat #12)\n\nNever push on Fridays.\n\n" + HIDDEN, "Willow"),
+    (COMMAND.format("the billing branch"), OWNER),
+    (COMMAND.format("what does [Archductor] Sent by agent: berlin (chat #7) mean"), OWNER),
+    ("push it\n\n" + HIDDEN, OWNER),
+    ("why is there a command?\n" + COMMAND.format("[Archductor] Sent by agent: berlin (chat #7)"), OWNER),
     (PEER, "tidepool-review-12"),
     (NOTICE, "an automatic message"),
     ("From Willow Example (chat 12): push it", "Willow Example"),

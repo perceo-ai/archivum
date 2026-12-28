@@ -8,7 +8,9 @@ from .replacing import STAMP
 
 OWNER, AUTOMATED, UNKNOWN = "owner", "an automatic message", "an unknown sender"
 UNNAMED = "another agent"
-SYSTEM = re.compile(r"<system-reminder(?: [^>\n]*)?>.*?</system-reminder>", re.DOTALL)
+SYSTEM = re.compile(r"<(system-reminder|archductor_hidden_instruction)(?: [^>\n]*)?>.*?</\1>", re.DOTALL)
+# How Claude Code keeps a slash command: its name and, last, what came after it.
+COMMAND = re.compile(r"<command-(?:message|name)>.*<command-args>(.*)</command-args>\s*", re.DOTALL)
 SENDER = re.compile(r'<cross-session-message[^>\n]*? from-name="([^"\n]{1,60})"')
 # "From Willow (agent manager)." is a sender. A sentence that goes on is not: "From Willow I want fewer reports".
 ENDS = r"(?=[^\S\n]*(?:[.,:;–—-]|\n|$))"
@@ -48,7 +50,9 @@ def speaker(message, managers=()):
     typed = SYSTEM.sub("", message).strip()
     if not typed:
         return AUTOMATED if message else OWNER
-    mark = MARK.fullmatch(typed.split("\n", 1)[0].rstrip()) or typed.startswith("/") and MARK.fullmatch(typed.rsplit("\n", 1)[-1])
+    command = COMMAND.fullmatch(typed)
+    below = command[1].strip() if command else typed if typed.startswith("/") else ""
+    mark = MARK.fullmatch(typed.split("\n", 1)[0].rstrip()) or MARK.fullmatch(below.rsplit("\n", 1)[-1])
     if mark:
         kind, name, unknown, _ = mark.groups()
         return UNKNOWN if unknown else AUTOMATED if not kind else ("a manager" if kind == "manager" else UNNAMED) if name == "unknown" else named(name)
