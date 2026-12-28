@@ -102,8 +102,8 @@ DEFAULT_SCOPE = "private:owner"
 
 
 def require_capture_scope(scope_id):
-    if scope_id != "company" and not scope_id.startswith("private:"):
-        raise ValueError("scope_id must be company or private:<user_id>")
+    if not scope_id.startswith("private:"):  # company sessions never use the spool; see company_hook
+        raise ValueError("scope_id must be private:<user_id>")
     return scope_id
 
 
@@ -210,24 +210,15 @@ class Spool:
         path,
         destination=None,
         *,
-        scope_id=DEFAULT_SCOPE,
-        project_id=None,
-        repo_id=None,
-        credential_id=None,
-        branch=None,
-        company_enabled=False,
         paused=False,
     ):
-        scope_id = require_capture_scope(scope_id)
-        if scope_id == "company" and (not destination or not project_id or not repo_id or not credential_id):
-            raise ValueError("company capture requires destination, project, repo and credential policy")
-        if scope_id == "company" and not company_enabled:
-            raise ValueError("company capture is disabled")
+        """Note where a pause began or ended. Only the owner's own sessions are marked."""
+        scope_id = DEFAULT_SCOPE
         session_key = self._session_key(agent, session_id, path)
         try:
             key, stat = self._cursor_key(agent, session_id, path)
         except OSError:
-            if (scope_id == DEFAULT_SCOPE and paused) or scope_id == "company":
+            if paused:
                 with sqlite3.connect(self.path, timeout=5) as database:
                     database.execute("BEGIN IMMEDIATE")
                     self._remember_pause(database, session_key, 0, scope_id, destination, session_id)
@@ -236,36 +227,25 @@ class Spool:
         with sqlite3.connect(self.path, timeout=5) as database:
             database.execute("BEGIN IMMEDIATE")
             row = database.execute(
-                "SELECT scope_id, destination, session_id, private_paused_open FROM cursors WHERE key = ?",
+                "SELECT scope_id, private_paused_open FROM cursors WHERE key = ?",
                 (key,),
             ).fetchone()
             paused_row = database.execute("SELECT offset FROM paused_sessions WHERE key = ?", (session_key,)).fetchone()
-            if scope_id == DEFAULT_SCOPE:
-                if row and row[0] != DEFAULT_SCOPE:
-                    raise ValueError("session scope changed; cursor not advanced")
-                if paused:
-                    self._remember_pause(database, session_key, stat.st_size, scope_id, destination, session_id)
-                if paused or (row and row[3]) or paused_row:
-                    database.execute(
-                        "INSERT INTO cursors(key, offset, scope_id, destination, session_id, private_key_open, private_paused_open) "
-                        "VALUES (?, ?, ?, ?, ?, 0, ?) "
-                        "ON CONFLICT(key) DO UPDATE SET offset = excluded.offset, scope_id = excluded.scope_id, "
-                        "destination = excluded.destination, session_id = excluded.session_id, private_key_open = 0, "
-                        "private_paused_open = excluded.private_paused_open",
-                        (key, stat.st_size, scope_id, destination, session_id, int(paused)),
-                    )
-                    if not paused:
-                        self._forget_pause(database, session_key)
-                return
-            if row and (row[0] != scope_id or row[1] != destination or row[2] != session_id):
+            if row and row[0] != DEFAULT_SCOPE:
                 raise ValueError("session scope changed; cursor not advanced")
-            database.execute(
-                "INSERT INTO cursors(key, offset, scope_id, destination, session_id, private_key_open, private_paused_open) "
-                "VALUES (?, ?, ?, ?, ?, 0, 0) "
-                "ON CONFLICT(key) DO UPDATE SET offset = excluded.offset, scope_id = excluded.scope_id, "
-                "destination = excluded.destination, session_id = excluded.session_id, private_paused_open = 0",
-                (key, stat.st_size, scope_id, destination, session_id),
-            )
+            if paused:
+                self._remember_pause(database, session_key, stat.st_size, scope_id, destination, session_id)
+            if paused or (row and row[1]) or paused_row:
+                database.execute(
+                    "INSERT INTO cursors(key, offset, scope_id, destination, session_id, private_key_open, private_paused_open) "
+                    "VALUES (?, ?, ?, ?, ?, 0, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET offset = excluded.offset, scope_id = excluded.scope_id, "
+                    "destination = excluded.destination, session_id = excluded.session_id, private_key_open = 0, "
+                    "private_paused_open = excluded.private_paused_open",
+                    (key, stat.st_size, scope_id, destination, session_id, int(paused)),
+                )
+                if not paused:
+                    self._forget_pause(database, session_key)
 
     def mark_searchable(self, agent, session_id, scope_id, on):
         """Record whether a session's text may become searchable, and since when.
@@ -295,16 +275,11 @@ class Spool:
         branch=None,
         kind="session",
         enabled=True,
-        company_enabled=False,
         search=False,
     ):
         scope_id = require_capture_scope(scope_id)
         if kind not in ("session", "manual", "page"):
             raise ValueError("source kind must be session, manual or page")
-        if scope_id == "company" and (not destination or not project_id or not repo_id or not credential_id):
-            raise ValueError("company capture requires destination, project, repo and credential policy")
-        if scope_id == "company" and not company_enabled:
-            raise ValueError("company capture is disabled")
         path = Path(path)
         session_key = self._session_key(agent, session_id, path)
         key, stat = self._cursor_key(agent, session_id, path)
@@ -312,21 +287,15 @@ class Spool:
             database.execute("BEGIN IMMEDIATE")
             machine = database.execute("SELECT value FROM settings WHERE key = 'machine'").fetchone()[0]
             row = database.execute(
-                "SELECT offset, private_key_open, scope_id, destination, session_id FROM cursors WHERE key = ?",
+                "SELECT offset, private_key_open, scope_id FROM cursors WHERE key = ?",
                 (key,),
             ).fetchone()
-            paused_row = database.execute("SELECT offset, scope_id, destination, session_id FROM paused_sessions WHERE key = ?", (session_key,)).fetchone()
-            if scope_id == "company" and row is None and not paused_row:
-                raise ValueError("company capture requires start marker; cursor not advanced")
-            if scope_id == "company" and paused_row and (paused_row[1] != scope_id or paused_row[2] != destination or paused_row[3] != session_id):
-                raise ValueError("session scope changed; cursor not advanced")
+            paused_row = database.execute("SELECT offset FROM paused_sessions WHERE key = ?", (session_key,)).fetchone()
             offset = row[0] if row else paused_row[0] if paused_row else 0
             private_key_open = bool(row[1]) if row else False
             if scope_id == DEFAULT_SCOPE and paused_row and row is None:
                 offset = max(offset, paused_row[0])
             if row and row[2] != scope_id:
-                raise ValueError("session scope changed; cursor not advanced")
-            if scope_id == "company" and row and (row[3] != destination or row[4] != session_id):
                 raise ValueError("session scope changed; cursor not advanced")
             if stat.st_size < offset:
                 raise ValueError("transcript shrank; cursor not advanced")
@@ -389,9 +358,8 @@ class Spool:
                 if len(content) > MAX_TEXT:
                     raise ValueError("capture chunk too large; cursor not advanced")
                 external_id = f"{machine}/{key}/{offset}-{end}"
-                queue_table = "company_queue" if scope_id == "company" else "queue"
                 database.execute(
-                    f"INSERT OR IGNORE INTO {queue_table}(external_id, agent, text) VALUES (?, ?, ?)",
+                    "INSERT OR IGNORE INTO queue(external_id, agent, text) VALUES (?, ?, ?)",
                     (external_id, agent, content),
                 )
                 database.execute(
@@ -451,32 +419,21 @@ class Spool:
         return (f"Archivum: this conversation is not being saved any more. Its last {(stat.st_size - offset) // 1024 + 1} KB are only on "
                 "this machine, because something in the transcript cannot be read.")
 
-    def pending(self, destination=None, limit=-1, scope_id=DEFAULT_SCOPE, credential_id=None):
-        """Queued chunks bound to this destination.
+    def pending(self, destination=None, limit=-1, scope_id=DEFAULT_SCOPE):
+        """Queued chunks bound to this destination, and older ones bound to none.
 
-        Private replay may include legacy destination-less chunks. Company replay requires an
-        explicit company queue row, matching destination and matching credential so old private
-        rows or another company user's rows cannot be uploaded with a company credential.
-        """
+        Company rows that earlier versions queued stay in `company_queue`, which is never sent."""
         scope_id = require_capture_scope(scope_id)
-        if scope_id == "company":
-            queue_table = "company_queue"
-            where = "d.destination = ? AND COALESCE(m.scope_id, 'private:owner') = ? AND m.client_id = ?"
-            values = (destination, scope_id, credential_id, limit)
-        else:
-            queue_table = "queue"
-            where = "(d.destination IS NULL OR d.destination = ?) AND COALESCE(m.scope_id, 'private:owner') = ?"
-            values = (destination, scope_id, limit)
         with sqlite3.connect(self.path) as database:
             database.row_factory = sqlite3.Row
             rows = [dict(row) for row in database.execute(
                 "SELECT q.external_id, q.agent, q.text, COALESCE(m.scope_id, 'private:owner') AS scope_id, "
                 "m.project_id, m.repo_id, m.client_id, m.session_id, m.branch, COALESCE(m.kind, 'session') AS kind, c.chunks "
-                f"FROM {queue_table} q LEFT JOIN queue_destinations d ON d.external_id = q.external_id "
+                "FROM queue q LEFT JOIN queue_destinations d ON d.external_id = q.external_id "
                 "LEFT JOIN queue_metadata m ON m.external_id = q.external_id "
                 "LEFT JOIN queue_chunks c ON c.external_id = q.external_id "
-                f"WHERE {where} ORDER BY q.rowid LIMIT ?",
-                values,
+                "WHERE (d.destination IS NULL OR d.destination = ?) AND COALESCE(m.scope_id, 'private:owner') = ? ORDER BY q.rowid LIMIT ?",
+                (destination, scope_id, limit),
             )]
         for row in rows:
             chunks = row.pop("chunks")
@@ -485,10 +442,9 @@ class Spool:
         return rows
 
     def waiting(self, scope_id=DEFAULT_SCOPE):
-        table = "company_queue" if scope_id == "company" else "queue"
         with sqlite3.connect(self.path) as database:
             return database.execute(
-                f"SELECT COUNT(*) FROM {table} q LEFT JOIN queue_metadata m ON m.external_id = q.external_id "
+                "SELECT COUNT(*) FROM queue q LEFT JOIN queue_metadata m ON m.external_id = q.external_id "
                 "WHERE COALESCE(m.scope_id, 'private:owner') = ?", (scope_id,)).fetchone()[0]
 
     def should_warn(self, scope_id, failing, at_once, new_session):
@@ -517,10 +473,10 @@ class Spool:
             database.execute("DELETE FROM queue_chunks WHERE external_id NOT IN (SELECT external_id FROM queue UNION ALL SELECT external_id FROM company_queue)")
 
 
-def send_pending(spool, base_url, token, scope_id=DEFAULT_SCOPE, credential_id=None, deadline=None):
+def send_pending(spool, base_url, token, scope_id=DEFAULT_SCOPE, deadline=None):
     """Upload up to five waiting pieces; after `deadline` no further one is started."""
     with httpx.Client(timeout=2) as client:
-        for item in spool.pending(base_url, limit=5, scope_id=scope_id, credential_id=credential_id):
+        for item in spool.pending(base_url, limit=5, scope_id=scope_id):
             if deadline is not None and time.monotonic() >= deadline:
                 return
             response = client.post(f"{base_url}/v1/sources", headers={"Authorization": f"Bearer {token}"}, json=item)
@@ -554,7 +510,7 @@ def delivery_warning(spool, scope_id, base_url, error, new_session):
             reason, at_once = f"the server answers with an error (HTTP {status})" if status else "the server cannot be reached", False
         else:  # sending works; a few left over go with the next turns, unless they belong to another address
             reason, at_once = "they were saved for another server address", False
-            waiting = 0 if spool.pending(base_url, limit=1, scope_id=scope_id) or scope_id == "company" else waiting
+            waiting = 0 if spool.pending(base_url, limit=1, scope_id=scope_id) else waiting
         if not spool.should_warn(scope_id, waiting > 0, at_once, new_session):
             return ""
         return f"Archivum: {waiting} saved piece{'s' if waiting != 1 else ''} of conversation still on this machine, not on the server: {reason}."
@@ -748,7 +704,6 @@ def main():
                         event["session_id"],
                         event["transcript_path"],
                         base_url or None,
-                        **policy,
                         paused=paused,
                     )
                 except (ValueError, OSError, sqlite3.Error):
@@ -787,7 +742,7 @@ def main():
             lookup.start()
             deadline = time.monotonic() + REPO_LOOKUP_SECONDS
         try:
-            send_pending(spool, base_url, token, scope_id=scope_id, credential_id=policy["credential_id"],
+            send_pending(spool, base_url, token, scope_id=scope_id,
                          deadline=started + STOP_SENDING_SECONDS if operation == "stop" else None)
         except httpx.HTTPError as error:
             warning = delivery_warning(spool, scope_id, base_url, error, operation == "start") or stalled

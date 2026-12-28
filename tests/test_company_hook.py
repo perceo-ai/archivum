@@ -697,6 +697,11 @@ def test_company_rows_queued_by_an_earlier_version_are_never_sent(company):
         database.execute("INSERT INTO queue_destinations VALUES ('old', ?)", (company.url,))
     session.turn("work")
     assert shared(company) == ["user: work"]
+    private = Session(company, name="personal")
+    private.start(env=private.private())
+    private.turn("dear diary", env=private.private())
+    assert [source["text"].split("] ")[-1] for source in company.memory.sources()] == ["user: dear diary"]
+    assert shared(company) == ["user: work"]
 
 
 def test_the_user_is_told_once_when_sharing_ends(company):

@@ -213,28 +213,23 @@ def test_chunks_survive_the_offline_queue(rig):
     assert (rig.spool.stat().st_mode & 0o777) == 0o600
 
 
-def test_sending_one_scope_keeps_chunks_the_other_still_has_queued(tmp_path):
+def test_sending_private_text_keeps_the_chunks_of_old_company_rows(tmp_path):
     spool = Spool(tmp_path / "spool.sqlite")
-    company = {"scope_id": "company", "project_id": "queue", "repo_id": "github.com/hexera/queue", "credential_id": "alice", "company_enabled": True}
-    for scope, policy in (("private:owner", {}), ("company", company)):
-        transcript = tmp_path / f"{scope[:7]}.jsonl"
-        transcript.touch()
-        spool.mark_searchable("claude", scope, scope, True)
-        spool.mark_session("claude", scope, transcript, "http://here", **policy)
-        say(transcript, "user", f"{scope} zebra")
-        spool.capture("claude", scope, transcript, "http://here", search=True, **policy)
-
-    def queued(scope, credential=None):
-        return [[chunk["text"] for chunk in item["chunks"]] for item in spool.pending("http://here", scope_id=scope, credential_id=credential)]
-
+    transcript = tmp_path / "session.jsonl"
+    transcript.touch()
+    spool.mark_searchable("claude", "s", "private:owner", True)
+    say(transcript, "user", "private zebra")
+    spool.capture("claude", "s", transcript, "http://here", search=True)
+    with sqlite3.connect(spool.path) as database:  # as an earlier version queued it
+        database.execute("INSERT INTO company_queue VALUES ('old', 'claude', 'company zebra')")
+        database.execute("INSERT INTO queue_metadata(external_id, scope_id) VALUES ('old', 'company')")
+        database.execute("INSERT INTO queue_chunks VALUES ('old', '[]')")
     private, = spool.pending("http://here")
+    assert [chunk["text"] for chunk in private["chunks"]] == ["private zebra"]
     spool.ack(private["external_id"])
-    assert queued("private:owner") == []
-    assert queued("company", "alice") == [["company zebra"]]
-    item, = spool.pending("http://here", scope_id="company", credential_id="alice")
-    spool.ack(item["external_id"])
+    assert spool.pending("http://here") == []
     with sqlite3.connect(spool.path) as database:
-        assert database.execute("SELECT COUNT(*) FROM queue_chunks").fetchone()[0] == 0
+        assert database.execute("SELECT external_id FROM queue_chunks").fetchall() == [("old",)]
 
 
 def test_an_earlier_session_only_becomes_searchable_from_the_moment_it_resumes(rig):

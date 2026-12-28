@@ -88,7 +88,7 @@ def test_phase1_hook_safety_and_private_retain_still_work(tmp_path):
     with sqlite3.connect(spool_path) as database:
         legacy_private_rows = [row[0] for row in database.execute("SELECT text FROM queue ORDER BY rowid")]
     assert legacy_private_rows == ["user: Private only retain phrase"]
-    assert texts(spool.pending("https://test.example", scope_id="company", credential_id="company-client")) == ["Company queued phrase"]
+    assert texts(spool.pending("https://test.example")) == ["user: Private only retain phrase"]
 
     memory = Memory(tmp_path / "brain.sqlite")
     token = memory.issue_client("owner", "owner")["token"]
