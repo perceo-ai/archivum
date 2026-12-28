@@ -41,6 +41,12 @@ MIN_PIECE_CHARS = 2500
 MAX_FAILURES = 20
 # Turns that an automatic message started are read last, but after this long they take their place by arrival again.
 AUTOMATIC_WAIT = timedelta(hours=2)
+# How many turns other waiting texts get before a long text that was begun goes on with its next piece.
+# All long texts together share one such turn, so that many of them do not shut out short ones.
+TEXTS_BETWEEN_PIECES = 5
+# A round takes in new texts while a long one is unfinished, so it ends after this long in any case: failed texts,
+# embeddings and summaries wait for the next one.
+ROUND_TIME = timedelta(hours=1)
 GAVE_UP = "extraction stopped: the model keeps timing out"
 TIMED_OUT = re.compile(r"extraction failed: ReadTimeout(?: in pieces of (\d+))?")
 BRIEF_CHARS = 4000
@@ -190,43 +196,70 @@ def process_pending(memory, extractor, company_provider_approved=False):
     answered = overtaken = False
     waiting = readable()
     known, last = {source["id"] for source in waiting}, {source["id"] for source in waiting if can_wait(source)}
-    # Texts at the limit come last, so that by then the others have shown whether the model answers at all.
-    waiting.sort(key=lambda source: (source["attempts"] >= MAX_FAILURES - 1, source["id"] in last))
-    while waiting:
+
+    def order(source):
+        # Texts at the limit come last, so that by then the others have shown whether the model answers at all.
+        return source["attempts"] >= MAX_FAILURES - 1, source["id"] in last
+
+    waiting.sort(key=order)
+    since_piece = 0  # turns since the last piece that went on with a long text, whichever text it was
+
+    def next_of(texts):
         # A round can take hours, so an automatic turn that has waited long enough by now goes ahead of texts that arrived after it.
-        overdue = [source for source in waiting if source["id"] in last and source["attempts"] < MAX_FAILURES - 1 and not in_time(source)]
-        source = min([waiting[0]] + overdue, key=lambda source: source["recorded_at"])
-        waiting.remove(source)
-        if source["id"] in last and source not in overdue:
+        overdue = [source for source in texts if source["id"] in last and source["attempts"] < MAX_FAILURES - 1 and not in_time(source)]
+        return min([texts[0]] + overdue, key=lambda source: source["recorded_at"])
+
+    began = time.monotonic()
+    while waiting and time.monotonic() - began < ROUND_TIME.total_seconds():
+        source = next_of(waiting)
+        if source["processed"] and since_piece < TEXTS_BETWEEN_PIECES:
+            # The rest of a long text lets others go first, also those that have arrived since; automatic turns stay behind it.
+            new = [text for text in readable() if text["id"] not in known and not can_wait(text)]
+            known.update(text["id"] for text in new)
+            waiting = sorted(waiting + new, key=order)
+            others = [text for text in waiting if not text["processed"] and text["attempts"] < MAX_FAILURES - 1
+                      and (text["id"] not in last or source["id"] in last or not in_time(text))]
+            source = next_of(others) if others else source
+        if source["processed"] and memory.source_status(source["id"]) in (None, "done"):
+            waiting.remove(source)  # deleted since its last piece
+            memory.piece_limits.pop(source["id"], None)
+            continue
+        since_piece = 0 if source["processed"] else since_piece + 1
+        if source["id"] in last and in_time(source):
             # Texts that arrived meanwhile go first, in the next round.
             overtaken = overtaken or any(new["id"] not in known and not can_wait(new) for new in readable())
             if overtaken:
+                waiting.remove(source)
                 continue
         text, start = source["text"], source["processed"]
-        limit, failures = piece_limit(source), source["attempts"]
+        limit, failures = min(piece_limit(source), memory.piece_limits.get(source["id"], PIECE_CHARS)), source["attempts"]
+        memory.piece_limits[source["id"]] = limit
         try:
             # Progress is saved per piece, so a failure repeats only the piece that failed,
             # and later pieces can supersede facts from earlier ones.
-            while start < len(text):
-                end = next_piece(text, start, limit)
-                piece = text[start:end]
-                scope_id = source.get("scope_id", "private:owner")
-                active_extractor = (
-                    extractor.with_context(source_context(source))
-                    if scope_id != DEFAULT_SCOPE and hasattr(extractor, "with_context")
-                    else extractor
-                )
-                facts = active_extractor(piece, memory.candidates(piece, scope_id=scope_id))
-                answered = True
-                reasons = confirm_replacements(memory, extractor, source["id"], facts, end) if scope_id == DEFAULT_SCOPE else None
-                memory.apply(source["id"], facts, processed=end, scope_id=scope_id, reasons=reasons)
-                start, failures = end, 0
+            end = next_piece(text, start, limit)
+            piece = text[start:end]
+            scope_id = source.get("scope_id", "private:owner")
+            active_extractor = (
+                extractor.with_context(source_context(source))
+                if scope_id != DEFAULT_SCOPE and hasattr(extractor, "with_context")
+                else extractor
+            )
+            facts = active_extractor(piece, memory.candidates(piece, scope_id=scope_id))
+            answered = True
+            reasons = confirm_replacements(memory, extractor, source["id"], facts, end) if scope_id == DEFAULT_SCOPE else None
+            memory.apply(source["id"], facts, processed=end, scope_id=scope_id, reasons=reasons)
+            source.update(processed=end, attempts=0)
+            if end >= len(text):
+                waiting.remove(source)
+                del memory.piece_limits[source["id"]]
         except Exception as error:
             problem = f"extraction failed: {type(error).__name__}"
             if isinstance(error, httpx.ReadTimeout):
                 problem += f" in pieces of {limit}"
                 if answered and limit == MIN_PIECE_CHARS and failures + 1 >= MAX_FAILURES:
                     problem = GAVE_UP
+            waiting.remove(source)
             memory.failure(source["id"], problem,
                            back_off=not isinstance(error, httpx.ConnectError))
 
