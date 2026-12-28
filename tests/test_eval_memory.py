@@ -132,3 +132,34 @@ def test_the_pair_check_does_not_ask_what_the_server_refuses(capsys):
     undated = [pair["new"] for pair in asked if not pair["new_date"]]
     assert undated and all("now" in text for text in undated)
     assert "6 refused without asking, 0 of them real changes" in capsys.readouterr().out
+
+
+class Two:
+    """Approves the real changes and one fact with a rule; then finds that rule, and something in one real change."""
+    known = {(pair["old"], pair["new"]): pair for pair in PAIRS}
+    rule = next(pair for pair in PAIRS if "left" in pair)
+    change = next(pair for pair in PAIRS if pair["replaces"])
+
+    def approved(self, pairs):
+        return ["Yes." if self.known[pair["old"], pair["new"]]["replaces"] or pair["old"] == self.rule["old"] else "" for pair in pairs]
+
+    def lost(self, pairs):
+        return [[self.rule["left"]] if pair["old"] == self.rule["old"] else ["version"] if pair["old"] == self.change["old"] else [] for pair in pairs]
+
+    def confirm(self, pairs):
+        return [reason if reason and not lost else "" for reason, lost in zip(self.approved(pairs), self.lost(pairs))]
+
+
+def test_the_pair_check_shows_what_the_second_question_stopped(capsys):
+    assert eval_memory.judge_pairs(eval_memory.Timed(Two()), 4) is True
+    shown = capsys.readouterr().out
+    assert f"the first question approved {CHANGES + 1}, the second stopped 2 of them: 1 true facts saved, 1 real changes missed" in shown
+    assert f"saved by the second question: {Two.rule['old']}" in shown and f"lost: ['{Two.rule['left']}']" in shown
+
+
+def test_the_second_question_alone_is_asked_only_where_it_decides():
+    asked = []
+    judge = Answers(lambda pair: asked.append(pair) or pair["replaces"])
+    assert eval_memory.judge_pairs(judge, 4, second=True) is True
+    assert asked and all(pair["replaces"] or pair["left"] in pair["old"] for pair in asked)
+    assert len(asked) < sum(not eval_memory.may_be_past(pair["new"], pair["new_date"]) for pair in PAIRS)
