@@ -376,3 +376,81 @@ def test_the_question_asks_for_a_verdict_in_every_answer_and_one_without_it_is_n
     answer = {"n": 1, "old": "The tide app on basalt", "new": "The tide app on juniper", "lost": [], "why": "It moved."}
     assert read_answers({"answers": [answer]}, 1) == [None]
     assert read_answers({"answers": [{**answer, "replaces": False}]}, 1) == [""]
+
+
+def test_a_restored_fact_stays_protected_when_only_its_newer_copy_is_left(memory):
+    replace(memory)
+    undo(memory)
+    add(memory, "restated", "2026-03-06T10:00:00Z", Proposes({**OLD, "occurred_at": "2026-03-06"}, None))
+    memory.delete_source(next(source["id"] for source in memory.sources() if source["external_id"] == "old"))
+    model = add(memory, "again", "2026-03-09T10:00:00Z", Proposes({**NEW, "occurred_at": "2026-03-09"}, OLD["text"]))
+    assert current(memory) == {OLD["text"], NEW["text"]} and model.asked == []
+
+
+def test_an_undo_does_not_show_a_statement_twice(memory):
+    replace(memory)
+    add(memory, "unclear", None, Proposes({**OLD, "occurred_at": None}, None))  # both are current already
+    assert sorted(text for text, is_current in stored(memory) if is_current) == sorted([OLD["text"], NEW["text"]])
+    undo(memory)
+    assert sorted(text for text, is_current in stored(memory) if is_current) == sorted([OLD["text"], NEW["text"]])
+    model = add(memory, "again", "2026-03-09T10:00:00Z", Proposes({**NEW, "occurred_at": "2026-03-09"}, OLD["text"]))
+    assert OLD["text"] in current(memory) and model.asked == []
+
+
+def test_deleting_the_session_that_led_to_a_link_removes_the_link(memory):
+    add(memory, "old", "2026-03-04T09:00:00Z", Proposes(OLD, None))
+    add(memory, "unlinked", "2026-03-04T10:00:00Z", Proposes(NEW, None))
+    add(memory, "linked", "2026-03-04T18:00:00Z", Proposes(NEW, OLD["text"]))
+    assert current(memory) == {NEW["text"]}
+    memory.delete_source(next(source["id"] for source in memory.sources() if source["external_id"] == "linked"))
+    assert current(memory) == {OLD["text"], NEW["text"]}
+    assert memory.recall("basalt")[0]["text"] == OLD["text"]  # searchable again
+
+
+def delete(memory, name):
+    memory.delete_source(next(source["id"] for source in memory.sources() if source["external_id"] == name))
+
+
+def shown(memory):
+    return sorted(text for text, is_current in stored(memory) if is_current)
+
+
+def test_an_earlier_version_can_still_write_replacements(memory):
+    with memory.connect() as database:  # it names no columns, so a fifth one would fail every extraction
+        assert [row["name"] for row in database.execute("PRAGMA table_info(replacements)")] == ["fact_id", "old_id", "reason", "replaced_at"]
+
+
+def test_deleting_the_session_takes_its_replacement_back_from_a_newer_copy(memory):
+    replace(memory)
+    add(memory, "repeated", "2026-03-09T10:00:00Z", Proposes({**NEW, "occurred_at": "2026-03-09"}, None))
+    assert shown(memory) == [NEW["text"]]
+    delete(memory, "new")
+    assert shown(memory) == sorted([OLD["text"], NEW["text"]])
+
+
+def test_deleting_a_session_in_the_middle_keeps_the_first_fact_replaced(memory):
+    newest = {**OLD, "text": "The tide app runs on marlin", "occurred_at": "2026-03-12"}
+    replace(memory)
+    add(memory, "repeated", "2026-03-09T10:00:00Z", Proposes({**NEW, "occurred_at": "2026-03-09"}, None))
+    add(memory, "newest", "2026-03-12T10:00:00Z", Proposes(newest, NEW["text"]))
+    delete(memory, "new")
+    assert shown(memory) == [newest["text"]]
+
+
+def test_a_restored_fact_stays_protected_when_only_its_older_copy_is_left(memory):
+    add(memory, "older", "2026-03-02T09:00:00Z", Proposes({**OLD, "occurred_at": "2026-03-02"}, None))
+    replace(memory)
+    undo(memory)
+    delete(memory, "old")
+    model = add(memory, "again", "2026-03-09T10:00:00Z", Proposes({**NEW, "occurred_at": "2026-03-09"}, OLD["text"]))
+    assert shown(memory) == sorted([OLD["text"], NEW["text"]]) and model.asked == []
+
+
+def test_an_undo_shows_a_statement_once_when_its_copy_replaced_something_itself(memory):
+    other = {**OLD, "text": "The tide app is hosted by Quillcloud", "topic": "service:quillcloud:tide-app", "occurred_at": "2026-03-05"}
+    replace(memory)
+    add(memory, "other", "2026-03-05T10:00:00Z", Proposes(other, None))
+    add(memory, "back", "2026-03-06T10:00:00Z", Proposes({**OLD, "occurred_at": "2026-03-06"}, other["text"]))
+    assert shown(memory) == sorted([OLD["text"], NEW["text"]])
+    memory.undo_replacement(next(fact["id"] for fact in memory.history() if fact["text"] == NEW["text"]))
+    assert shown(memory) == sorted([OLD["text"], NEW["text"]])

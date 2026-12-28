@@ -55,3 +55,8 @@ guard | back to an earlier version | recall Which Paper Kite version is installe
 1 | two versions side by side | current 3\.11
 1 | two versions side by side | current 3\.13
 1 | correction, then a note without a time but with a later date | current Harbour Climbing
+1 | replaced fact in an older session that arrives late | replaced 8600
+guard | newer facts about similar machines | recall Which machine does Lighthouse run on?
+guard | newer facts about similar machines | current basalt
+guard | newer facts about similar parts | recall Where is the Moonbase wiki backed up?
+guard | newer facts about similar parts | current marlin
