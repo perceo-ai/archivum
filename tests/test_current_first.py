@@ -1,7 +1,11 @@
+import zlib
+
 import pytest
 
+from archivum_v2 import memory as memory_module
+from archivum_v2.api import brief_text, embed_pending
 from archivum_v2.memory import Memory
-from archivum_v2.api import brief_text
+from archivum_v2.search import words
 
 
 @pytest.fixture
@@ -91,3 +95,59 @@ def test_an_old_match_is_found_among_many_newer_facts_of_the_same_entity(memory)
     add(memory, "old", ("The lamp keeps its spare bulbs in drawer nine", "project:lamp:spares", "2025-01-01"))
     add(memory, "new", *((f"The lamp had visitor number {n}", f"project:lamp:visitor-{n}", "2026-06-01") for n in range(120)))
     assert "drawer nine" in texts(memory.recall("where are the spare bulbs of the lamp"))[0]
+
+
+# An old fact that is still true, a question about it, and newer facts about something alike.
+LOOK_ALIKES = [
+    ("Zebrafin runs on host basalt", "project:zebrafin:host", "Which host does Zebrafin run on?", "Zebrafin worker {n} runs on host fir{n}"),
+    ("The Harbor Map API listens on port 9000", "project:harbor-map:port", "Which port does the Harbor Map API listen on?", "The Harbor Map test API {n} listens on port 91{n}0"),
+    ("Orchard backups are stored on marlin", "project:orchard:backups", "Where are the Orchard backups stored?", "The Orchard backups of branch {n} are stored on disk {n}"),
+    ("Ada reviews the Moonbase releases", "person:ada:reviews", "Who reviews the Moonbase releases?", "Tester {n} reviews the Moonbase releases for screen size {n}"),
+    ("Paper Kite uses Postgres 16", "project:paper-kite:database", "Which Postgres does Paper Kite use?", "Paper Kite plugin {n} uses Postgres 1{n}"),
+    ("The certificate of Night Train expires in May", "project:night-train:certificate", "When does the certificate of Night Train expire?", "The certificate of Night Train mirror {n} expires in week {n}"),
+]
+
+
+def by_words(texts, timeout=None):
+    """Embeddings in which texts that share words are close."""
+    vectors = []
+    for text in texts:
+        vector = [0.0] * 256
+        for word in words(text):
+            vector[zlib.crc32(word.encode()) % 256] += 1.0
+        vectors.append(vector)
+    return vectors
+
+
+@pytest.mark.parametrize("mode", ["keyword", "hybrid"])
+@pytest.mark.parametrize("alike", [2, 8, 12])
+def test_newer_facts_about_similar_things_do_not_push_the_answer_down(tmp_path, monkeypatch, alike, mode):
+    def places():
+        found = []
+        for number, (text, _, question, _) in enumerate(LOOK_ALIKES):
+            memory = memories[number]
+            found.append(texts(memory.recall(question)).index(text) + 1)
+            assert memory.last_recall_mode == mode
+        return found
+
+    memories = []
+    for number, (text, topic, _, similar) in enumerate(LOOK_ALIKES):
+        memories.append(Memory(tmp_path / f"{number}.sqlite"))
+        add(memories[-1], "old", (text, topic, "2026-01-10"))
+        add(memories[-1], "new", *((similar.format(n=n), f"{topic}-{n}", f"2026-05-{n:02}") for n in range(1, alike + 1)))
+        if mode == "hybrid":
+            monkeypatch.setattr(by_words, "model", "by-words", raising=False)
+            memories[-1].attach_embedder(by_words)
+            embed_pending(memories[-1], by_words)
+    with_step = places()
+    monkeypatch.setattr(memory_module, "prefer_newer", lambda query, facts: facts)
+    without = places()
+    assert all(place <= before for place, before in zip(with_step, without)), (with_step, without)
+    assert sum(place == 1 for place in with_step) >= 4  # the others are lost to word matching, with or without this step
+
+
+def test_one_newer_look_alike_leaves_the_older_fact_directly_behind_it(memory):
+    text, topic, question, similar = LOOK_ALIKES[0]
+    add(memory, "old", (text, topic, "2026-01-10"))
+    add(memory, "new", (similar.format(n=1), f"{topic}-1", "2026-05-01"))
+    assert texts(memory.recall(question)) == [similar.format(n=1), text]

@@ -5,6 +5,7 @@ import pytest
 
 from archivum_v2 import memory as memory_module
 from archivum_v2 import replacing
+from archivum_v2.search import COMMON, newer_look_alikes, words
 from test_eval_memory import CASES, eval_memory, template  # noqa: F401
 
 later, times = replacing.is_later, memory_module.session_times
@@ -49,6 +50,15 @@ def owner_sessions(database, *args):
     return said_later(NoOwner(), *args)
 
 
+def moves_every_newer_fact_up(query, facts):
+    asked, said = words(query) - COMMON, {fact["id"]: words(fact["text"]) - COMMON for fact in facts}
+    newer, ordered = newer_look_alikes(facts, said), []
+    for fact in facts:
+        ordered.insert(next((index for index, other in enumerate(ordered)
+                             if fact["id"] in newer[other["id"]] and asked & said[other["id"]] <= said[fact["id"]]), len(ordered)), fact)
+    return ordered
+
+
 MISTAKES = {
     "believes every proposal": [(eval_memory, "Scripted", Believes)],
     "asks only within a topic": [(eval_memory, "Scripted", only_within(True))],
@@ -60,6 +70,7 @@ MISTAKES = {
     "takes an equal time as newer": [(memory_module, "session_times", lambda *args: (lambda found: found and (found[0].replace(second=59) if len(args) > 1 else found[0], found[1]))(times(*args)))],
     "compares only days": [(Memory, "_said_later", swap_said(lambda said: None)), (memory_module, "is_later", lambda happened, said, same: happened in (0, 1))],
     "forgets when a correction was made": [(Memory, "_said_later", staticmethod(owner_sessions))],
+    "moves every newer look-alike up": [(memory_module, "prefer_newer", moves_every_newer_fact_up)],
     "replaces saved problems": [(Memory, "apply", reads_problems_as_facts)],
 }
 

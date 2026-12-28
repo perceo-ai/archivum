@@ -5,6 +5,7 @@ import re
 import time
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from itertools import permutations
 
 import httpx
 import numpy as np
@@ -119,20 +120,26 @@ COMMON = frozenset("the and for with from that this which what when where who ho
 SAME_THING = 0.6  # share of the shorter fact's words that the other one repeats
 
 
+def newer_look_alikes(facts, said):
+    """fact id -> ids of the newer facts among `facts` that say much the same."""
+    found = {fact["id"]: [] for fact in facts}
+    for old, new in permutations(facts, 2):
+        mine, theirs = said[new["id"]], said[old["id"]]
+        if (new["occurred_at"] or "")[:10] > (old["occurred_at"] or "")[:10] and len(mine & theirs) >= SAME_THING * min(len(mine), len(theirs)):
+            found[old["id"]].append(new["id"])
+    return found
+
+
 def prefer_newer(query, facts):
     """Move a newer fact ahead of an older one about the same thing, if it matches the question at least as well.
 
-    Both stay, so a wrong guess here only changes the order."""
+    Only when it is the older one's single newer look-alike: several are a series of different things,
+    not newer versions. Both stay, so a wrong guess here only changes the order."""
     asked, said = words(query) - COMMON, {fact["id"]: words(fact["text"]) - COMMON for fact in facts}
-    ordered = []
+    newer, ordered = newer_look_alikes(facts, said), []
     for fact in facts:
-        mine, place = said[fact["id"]], len(ordered)
-        for index, other in enumerate(ordered):
-            theirs = said[other["id"]]
-            if (fact["occurred_at"] or "")[:10] > (other["occurred_at"] or "")[:10] and asked & theirs <= mine \
-                    and len(mine & theirs) >= SAME_THING * min(len(mine), len(theirs)):
-                place = index
-                break
+        place = next((index for index, other in enumerate(ordered)
+                      if newer[other["id"]] == [fact["id"]] and asked & said[other["id"]] <= said[fact["id"]]), len(ordered))
         ordered.insert(place, fact)
     return ordered
 
