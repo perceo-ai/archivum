@@ -110,7 +110,9 @@ def test_the_pair_check_asks_failed_requests_again(capsys):
 
 def test_the_pair_check_asks_again_only_about_pairs_without_an_answer(capsys):
     first = Answers(lambda pair: None if len(first.checks) == 1 else pair["replaces"])
-    assert eval_memory.judge_pairs(first, 4) is True and len(first.checks) == 15
+    assert eval_memory.judge_pairs(first, 4) is True
+    asked = sum(not eval_memory.may_be_past(pair["new"], pair["new_date"]) for pair in PAIRS)
+    assert len(first.checks) == -(-asked // 4) + 1  # one request for the four pairs that had no answer
     assert "approved: Paper Kite version 3.4.0" in capsys.readouterr().out  # every approval is shown with its reason
 
 
