@@ -103,6 +103,10 @@ clear yes stores the older fact as already replaced; it can be undone like any o
 has replaced others which were also certainly said later, the model is asked about the earliest of these instead, and
 the older fact takes its place below it. A fact that the owner corrected is never used for this.
 
+The model also sees known facts, and sometimes fills a new one up with details of another. A private fact with a number,
+or two rare words, that its text does not have but one known fact does, is stored and marked in the table `put_together`.
+It replaces nothing, and nothing is stored as replaced by it, until a text states the same itself.
+
 Extraction requests use a temperature of 0.2 unless `ARCHIVUM_LLM_EXTRA_BODY` sets another.
 
 `ARCHIVUM_MANAGERS` is optional: names, separated by commas, of managing agents that open their messages

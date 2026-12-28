@@ -16,6 +16,7 @@ from .entities import entity_key, entity_matches, named_in, normalize_name
 from .migrations import add_vault, run as run_migrations
 from .redaction import redact
 from .replacing import happened_order, is_later, may_be_past, moment, session_times
+from .put_together import RARE, RARE_SHARE, from_known
 from .repos import canonical_repo
 from .search import VectorIndex, normalized, passages, related, rrf
 from .session_schema import migrate as migrate_session_search
@@ -188,6 +189,7 @@ class Memory:
             # replacements: why a fact replaced another; undoing deletes the row. replacement_sources: the session that
             # led to it; a table of its own, because earlier versions write rows of four values to `replacements`.
             # restored_facts: what the owner made current again. replacement_checks: how long the model took to answer, without any content.
+            # put_together: facts that the model filled up from known ones; they hide no other fact.
             # `IF NOT EXISTS` and no new schema version: the previous release ignores these tables, so it can still open the file.
             database.executescript("""
                 CREATE TABLE IF NOT EXISTS replacements (
@@ -200,6 +202,9 @@ class Memory:
                 );
                 CREATE TABLE IF NOT EXISTS restored_facts (
                     fact_id TEXT PRIMARY KEY REFERENCES facts(id) ON DELETE CASCADE, restored_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS put_together (
+                    fact_id TEXT PRIMARY KEY REFERENCES facts(id) ON DELETE CASCADE, found_at TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS replacement_checks (
                     checked_at TEXT NOT NULL, pairs INTEGER NOT NULL, approved INTEGER NOT NULL, seconds REAL NOT NULL, error TEXT
@@ -793,6 +798,8 @@ class Memory:
             return  # known to be old
         for row in rows:
             while row:
+                if database.execute("SELECT 1 FROM put_together WHERE fact_id = ?", (row["id"],)).fetchone():
+                    break  # it may be wrong, so it hides nothing
                 stated = None if may_be_past(row["text"], row["occurred_at"]) else self._stated_after(database, row["id"], source_id, said[1])
                 if not stated or happened_order(row["occurred_at"], fact.get("occurred_at")) == -1:
                     break  # not certainly later, so the place is unclear: keep both
@@ -807,6 +814,23 @@ class Memory:
                 if database.execute("SELECT 1 FROM facts f JOIN sources s ON s.id = f.source_id WHERE f.id = ? AND s.agent = 'owner'", (first,)).fetchone():
                     break  # the owner corrected what comes next: it was wrong, so it says nothing about other facts
                 row = database.execute("SELECT * FROM facts WHERE id = ? AND kind NOT IN ('problem', 'fix')", (replaced,)).fetchone()
+
+    def mark_put_together(self, facts, said, known):
+        """Mark the private facts that hold details of a `known` fact which the text `said` does not have, and let them replace nothing."""
+        with self.connect() as database:
+            limit = max(RARE, RARE_SHARE * database.execute("SELECT COUNT(*) FROM facts_fts").fetchone()[0])
+
+            def is_rare(word):
+                return database.execute("SELECT COUNT(*) FROM facts_fts WHERE facts_fts MATCH ? AND scope_id = ?", (f'text:"{word}"', DEFAULT_SCOPE)).fetchone()[0] <= limit
+
+            for fact in facts if isinstance(facts, list) else []:
+                if not isinstance(fact, dict) or not isinstance(fact.get("text"), str):
+                    continue
+                if any(fact["text"].strip().lower() == other["text"].lower() for other in known):
+                    continue  # repeated, not put together
+                # An update keeps the words of the fact it is about; that is no sign of a mistake.
+                if from_known(fact["text"], said, [other["text"] for other in known if other["id"] != fact.get("supersedes")], is_rare):
+                    fact.update(supersedes=None, put_together=True)
 
     def outdated(self, source_id, facts, end=None, limit=3):
         """(index, newer fact) for up to `limit` newer facts that may have replaced each fact of a private text read late."""
@@ -1045,6 +1069,8 @@ class Memory:
                     if past:
                         database.execute("INSERT OR IGNORE INTO fact_sources(scope_id, fact_id, source_id) VALUES (?, ?, ?)", (source_scope, past, source_id))
                         continue
+                if existing and not company and not fact.get("put_together"):  # now a text says it itself
+                    database.execute("DELETE FROM put_together WHERE fact_id = ?", (existing["id"],))
                 if existing:
                     existing_time = event_time(existing["occurred_at"])
                     if not new_time or (existing_time and new_time <= existing_time):
@@ -1079,6 +1105,8 @@ class Memory:
                 database.execute("INSERT INTO fact_sources(scope_id, fact_id, source_id) VALUES (?, ?, ?)", (source_scope, fact_id, source_id))
                 if replacing_id:
                     self._note_replacement(database, fact_id, replacing_id, reason, source_id)
+                if fact.get("put_together") and not company:
+                    database.execute("INSERT INTO put_together VALUES (?, ?)", (fact_id, timestamp()))
                 if index in newer:
                     replacing, stated, why = newer[index]
                     linked = self._link_late(database, replacing, fact_id)
