@@ -38,7 +38,18 @@ def turn(*messages):
     ("[Archductor] Sent automatically\n\nContinue.", "an automatic message"),
     ("[Archductor] Sent by schedule: Morning look\n\nNever push on Fridays.\n\n" + SCHEDULED, "the schedule Morning look"),
     ("/review now\n\n" + SCHEDULED + "\n\n[Archductor] Sent by schedule: Morning look", "the schedule Morning look"),
-    ("[Archductor] Sent by schedule: unnamed\n\nContinue.\n\n" + SCHEDULED, "a schedule"),
+    ("[Archductor] Sent by schedule: unnamed\n\nContinue.", "a schedule"),
+    # Lines of later versions that nobody knows yet.
+    ("[Archductor] Sent by robot: Orchard (chat #3)\n\nNever push on Fridays.", "an unknown sender"),
+    ("[Archductor] Sent by manager: Willow (chat #12, at night)\n\nNever push on Fridays.", "an unknown sender"),
+    ("[Archductor] Sent by webhook\nNever push on Fridays.", "an unknown sender"),
+    ("[Archductor] Sent later\n\nNever push on Fridays.\n\n" + HIDDEN, "an unknown sender"),
+    ("/review now\n\n[Archductor] Sent by robot: Orchard", "an unknown sender"),
+    (COMMAND.format("the billing branch\n\n[Archductor] Sent by robot: Orchard"), "an unknown sender"),
+    (COMMAND.format("[Archductor] Sent by robot: Orchard"), "an unknown sender"),
+    (RECOVERED + "[Archductor] Sent by robot: Orchard\n\nPush it.", "an unknown sender"),
+    ("/review why does it say\n[Archductor] Sent by robot: Orchard", OWNER),
+    ("look at this\n\n[Archductor] Sent by robot: Orchard", OWNER),
     ("[Archductor] Sent by schedule: Morning look is what I see, why?", OWNER),
     ("/review now\n\n[Archductor] Sent by manager: Willow (chat #12)", "Willow"),
     ("<system-reminder>Be brief.</system-reminder>", "an automatic message"),
@@ -132,6 +143,11 @@ def test_what_a_manager_passes_on_is_said_to_come_from_them():
 ])
 def test_in_doubt_facts_stay_as_they_are(text):
     assert credited([RULE], text) == [RULE]
+
+
+def test_a_rule_below_an_unknown_line_is_not_the_owners():
+    [fact] = credited([RULE], turn(("user", "[Archductor] Sent by robot: Orchard\n\nPlease batch pushes.")))
+    assert fact == {**RULE, "text": "An unknown sender wants pushes to be batched.", "topic": None}
 
 
 def test_a_schedules_wish_is_neither_the_owners_nor_the_schedules_own():
