@@ -21,7 +21,9 @@ with tempfile.TemporaryDirectory(prefix="archivum-live-") as directory:
     home = root / "codex-home"
     home.mkdir()
     (home / "auth.json").symlink_to(Path.home() / ".codex/auth.json")
-    schema = {"type": "object", "properties": {"facts": {"type": "array", "items": {"type": "object", "properties": {"text": {"type": "string"}, "topic": {"type": ["string", "null"]}, "occurred_at": {"type": ["string", "null"]}, "supersedes": {"type": ["string", "null"]}}, "required": ["text", "topic", "occurred_at", "supersedes"], "additionalProperties": False}}}, "required": ["facts"], "additionalProperties": False}
+    fields = {"f": {"type": "string"}, "t": {"type": ["string", "null"]}, "d": {"type": ["string", "null"]}, "s": {"type": ["string", "null"]}}
+    item = {"type": "object", "properties": fields, "required": list(fields), "additionalProperties": False}
+    schema = {"type": "object", "properties": {"facts": {"type": "array", "items": item}}, "required": ["facts"], "additionalProperties": False}
     (root / "schema.json").write_text(json.dumps(schema))
 
     class Bridge(BaseHTTPRequestHandler):

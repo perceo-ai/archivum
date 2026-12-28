@@ -62,6 +62,7 @@ def test_a_check_for_a_replaced_fact_needs_the_fact_to_have_existed(tmp_path):
 
 
 PAIRS = json.loads(eval_memory.PAIRS.read_text())
+CHANGES = sum(pair["replaces"] for pair in PAIRS)
 
 
 class Answers:
@@ -93,9 +94,9 @@ def misses(count):
     (lambda pair: True, False),
     (lambda pair: pair["replaces"] or pair["old"].startswith("The owner drinks tea"), False),  # one true fact lost
     (lambda pair: None if pair["old"].startswith("The owner drinks tea") else pair["replaces"], False),  # one true fact never judged
-    (lambda pair: pair["replaces"] and len(pair["new"]) < 120, False),  # refuses every long new fact
-    (misses(5), True),
-    (misses(6), False),
+    (lambda pair: pair["replaces"] and len(pair["new"]) < 100, False),  # refuses every long new fact
+    (misses(CHANGES // 4), True),
+    (misses(CHANGES // 4 + 1), False),
 ])
 @pytest.mark.parametrize("size", [2, 4, 10])
 def test_the_pair_check_needs_every_true_fact_judged_and_kept_and_most_real_changes(answer, passed, size):

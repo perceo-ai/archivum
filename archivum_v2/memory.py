@@ -106,6 +106,7 @@ class Memory:
         self.path = Path(path)
         self.embedder, self.vectors = None, VectorIndex()
         self.company_provider_approved = False
+        self.piece_limits = {}  # source id -> piece size, for texts that are partly read: a success clears the error that says it
         self._versions = itertools.count(1)  # next() is atomic, unlike += from several threads
         self._vector_version = 0
         self._local = threading.local()
