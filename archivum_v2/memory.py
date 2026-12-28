@@ -182,14 +182,18 @@ class Memory:
                 );
                 CREATE TABLE IF NOT EXISTS entity_redirects (from_key TEXT PRIMARY KEY, to_key TEXT NOT NULL, created_at TEXT NOT NULL);
             """)
-            # replacements: why a fact replaced another; undoing deletes the row. restored_facts: what the owner
-            # made current again. replacement_checks: how long the model took to answer, without any content.
+            # replacements: why a fact replaced another; undoing deletes the row. replacement_sources: the session that
+            # led to it; a table of its own, because earlier versions write rows of four values to `replacements`.
+            # restored_facts: what the owner made current again. replacement_checks: how long the model took to answer, without any content.
             # `IF NOT EXISTS` and no new schema version: the previous release ignores these tables, so it can still open the file.
             database.executescript("""
                 CREATE TABLE IF NOT EXISTS replacements (
                     fact_id TEXT PRIMARY KEY REFERENCES facts(id) ON DELETE CASCADE,
                     old_id TEXT NOT NULL REFERENCES facts(id) ON DELETE CASCADE,
                     reason TEXT, replaced_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS replacement_sources (
+                    fact_id TEXT PRIMARY KEY REFERENCES facts(id) ON DELETE CASCADE, old_id TEXT NOT NULL, source_id TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS restored_facts (
                     fact_id TEXT PRIMARY KEY REFERENCES facts(id) ON DELETE CASCADE, restored_at TEXT NOT NULL
@@ -745,6 +749,30 @@ class Memory:
         database.execute("UPDATE facts SET supersedes = ? WHERE id = ?", (old_id, first["id"]))
         return first["id"]
 
+    @staticmethod
+    def _note_replacement(database, fact_id, old_id, reason, source_id):
+        database.execute("INSERT INTO replacements VALUES (?, ?, ?, ?)", (fact_id, old_id, redact(reason) if reason else None, timestamp()))
+        database.execute("INSERT OR REPLACE INTO replacement_sources VALUES (?, ?, ?)", (fact_id, old_id, source_id))
+
+    @staticmethod
+    def _take_back_replacements(database, source_id):
+        """Forget the replacements that a source led to, before it is deleted.
+
+        The old fact becomes current again, unless something else has replaced the new fact since."""
+        for row in database.execute("SELECT r.fact_id FROM replacements r JOIN replacement_sources rs ON rs.fact_id = r.fact_id AND rs.old_id = r.old_id "
+                                    "WHERE rs.source_id = ? ORDER BY r.rowid DESC", (source_id,)).fetchall():
+            database.execute("DELETE FROM replacements WHERE fact_id = ?", (row["fact_id"],))
+            database.execute("DELETE FROM replacement_sources WHERE fact_id = ?", (row["fact_id"],))
+            last = row["fact_id"]
+            while last:  # forward through newer copies of the same statement
+                fact, last = last, None
+                following = database.execute("SELECT child.id, child.text = f.text COLLATE NOCASE AS same FROM facts child JOIN facts f ON f.id = child.supersedes "
+                                             "WHERE f.id = ?", (fact,)).fetchone()
+                if following and following["same"]:
+                    last = following["id"]
+            if not following:
+                database.execute("UPDATE facts SET supersedes = NULL WHERE id = ?", (row["fact_id"],))
+
     def _replaced_before(self, database, source_id, source, text, end):
         """The replaced fact with this very text, when this piece was said before what replaced it: old news, not a change back."""
         rows = database.execute(
@@ -772,8 +800,14 @@ class Memory:
             database.execute("UPDATE facts SET supersedes = NULL WHERE id = ?", (fact_id,))
             database.execute("DELETE FROM replacements WHERE fact_id = ?", (fact_id,))
             database.execute("INSERT OR IGNORE INTO restored_facts VALUES (?, ?)", (row["supersedes"], timestamp()))
+            # An unclear session may have brought the same statement back already: make them versions of one fact.
+            copy = database.execute(f"SELECT f.id FROM facts f JOIN facts old ON old.id = ? WHERE f.scope_id = old.scope_id AND f.project_id IS old.project_id "
+                                    f"AND f.id != old.id AND f.text = old.text COLLATE NOCASE AND f.kind NOT IN ('problem', 'fix') AND {CURRENT}", (row["supersedes"],)).fetchone()
+            restored = row["supersedes"]
+            if copy and not self._link_stored(database, restored, copy["id"]) and self._link_stored(database, copy["id"], restored):
+                restored = copy["id"]
             self._sync_index(database)
-            return row["supersedes"]
+            return restored
 
     def apply(self, source_id, facts, processed=None, scope_id=None, reasons=None):
         """Store facts for a source and finish it.
@@ -848,7 +882,7 @@ class Memory:
                     if replacing_id and replacing_id != existing["id"] and existing["kind"] not in ("problem", "fix"):
                         linked = self._link_stored(database, existing["id"], replacing_id)
                         if linked:
-                            database.execute("INSERT INTO replacements VALUES (?, ?, ?, ?)", (linked, replacing_id, redact(reason) if reason else None, timestamp()))
+                            self._note_replacement(database, linked, replacing_id, reason, source_id)
                     predecessor_id = replacing_id = None
                 if not existing and not company:
                     past = self._replaced_before(database, source_id, source, content, processed)
@@ -887,8 +921,7 @@ class Memory:
                 )
                 database.execute("INSERT INTO fact_sources(scope_id, fact_id, source_id) VALUES (?, ?, ?)", (source_scope, fact_id, source_id))
                 if replacing_id:
-                    database.execute("INSERT INTO replacements VALUES (?, ?, ?, ?)",
-                                     (fact_id, replacing_id, redact(reason) if reason else None, timestamp()))
+                    self._note_replacement(database, fact_id, replacing_id, reason, source_id)
             size = len(source["text"])  # not SQL length(), which stops at a NUL character
             self._sync_index(database)
             finished = processed is None or processed >= size
@@ -1390,6 +1423,7 @@ class Memory:
             ).fetchone():
                 return
             database.execute("DELETE FROM fact_sources WHERE source_id = ?", (source_id,))
+            self._take_back_replacements(database, source_id)
             for row in database.execute("SELECT id FROM facts WHERE source_id = ?", (source_id,)).fetchall():
                 alternative = database.execute("SELECT source_id FROM fact_sources WHERE fact_id = ? ORDER BY source_id LIMIT 1", (row["id"],)).fetchone()
                 if alternative:
@@ -1398,6 +1432,9 @@ class Memory:
                 # Read the live predecessor: an earlier iteration may have deleted the original one.
                 supersedes = database.execute("SELECT supersedes FROM facts WHERE id = ?", (row["id"],)).fetchone()["supersedes"]
                 database.execute("UPDATE facts SET supersedes = ? WHERE supersedes = ?", (supersedes, row["id"]))
+                # What the owner restored stays protected through any other copy of the same statement.
+                database.execute("INSERT OR IGNORE INTO restored_facts SELECT other.id, r.restored_at FROM restored_facts r JOIN facts f ON f.id = r.fact_id "
+                                 "JOIN facts other ON other.scope_id = f.scope_id AND other.id != f.id AND other.text = f.text COLLATE NOCASE WHERE f.id = ?", (row["id"],))
                 database.execute("DELETE FROM facts WHERE id = ?", (row["id"],))
             database.execute("DELETE FROM sources WHERE id = ?", (source_id,))
             self._sync_index(database)
