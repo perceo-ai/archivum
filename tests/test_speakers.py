@@ -76,6 +76,14 @@ def test_an_instruction_is_credited_to_who_gave_it():
     assert fact["text"] == "Tidepool-review-12 wants pushes to be batched."
 
 
+@pytest.mark.parametrize("reply", ["You chose in the dialog: batch them.", "Your answer is noted, I batch pushes.", "The owner picked batching."])
+def test_a_choice_made_in_a_question_dialog_may_be_the_owners(reply):
+    [fact] = credited([RULE], turn(("user", "From Willow (agent manager). Settle how pushes are done."), ("assistant", reply)))
+    assert fact["text"] == "According to a conversation with Willow, the owner wants pushes to be batched."
+    [fact] = credited([RULE], turn(("user", "From Willow (agent manager). Batch your pushes."), ("assistant", "I batch them, as you asked.")))
+    assert fact["text"] == "Willow wants pushes to be batched."
+
+
 def test_an_automatic_message_wants_nothing_itself():
     [fact] = credited([RULE], turn(("user", NOTICE), ("assistant", "Done. I batch pushes.")))
     assert fact["text"] == "According to an agent, the owner wants pushes to be batched." and fact["topic"] is None

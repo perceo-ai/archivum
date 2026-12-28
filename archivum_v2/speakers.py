@@ -30,6 +30,10 @@ DONE = (r"(?: \w+ly| also| already| now)? (?:decided|chosen|prohibited|forbidden
 PLAIN = re.compile(SUBJECT + rf"(?: \w+)? (?:has(?!{DONE})|gave|set|made)\b" + r"(?!.{0,40}\b(?:rules?|preference|approval|permission|policy|limit|instructions?)\b)")
 WHOSE = re.compile(r"The owner's (?=(?:\w+ ){0,3}?(?:rules?|preferences?|wish(?:es)?|decisions?|instructions?|policy|approval|permission|consent) )")
 
+# The answer to a question dialog is not in the text. The agent's reply shows that there was one: "You chose DuckDB".
+CHOICE = re.compile(r"\byou(?:'ve| have)? (?:chose|chosen|picked|selected|answered|decided)\b|\byour (?:answer|choice|pick|decision)\b|"
+                    r"\b(?:owner|user)(?:'s)? (?:chose|chosen|picked|selected|answered|answer|choice)\b", re.IGNORECASE)
+
 
 def is_will(text):
     """Whether a fact states a rule, wish, approval or decision of the owner."""
@@ -78,6 +82,13 @@ def speakers(text, end=None, managers=()):
     return who if said[0][0][0].endswith("user: ") else []
 
 
+def replies(text, end=None):
+    """The agent's messages in text[:end]."""
+    found = list(STAMP.finditer(text, 0, len(text) if end is None else end))
+    borders = [message.start() for message in found[1:]] + [end]
+    return [text[message.end():border] for message, border in zip(found, borders) if message[0].endswith("assistant: ")]
+
+
 def credited(facts, text, end=None, managers=(), known=lambda text: False):
     """The facts of a piece of text that ends at `end`, with the rules and wishes the owner cannot have stated there credited to who did.
 
@@ -88,6 +99,8 @@ def credited(facts, text, end=None, managers=(), known=lambda text: False):
     name = next((one for one in reversed(who) if one != AUTOMATED), AUTOMATED)
     # Only when the text speaks of the owner can it have passed on what the owner wants.
     passed_on = re.search(r"\b(?:owner|your user)\b", AROUND.sub("", text[:end]), re.IGNORECASE)
+    if name != AUTOMATED and any(CHOICE.search(words) for words in replies(text, end)):
+        name, passed_on = f"a conversation with {name}", True  # it may be the owner's own decision
     return [credit(fact, name, passed_on) if isinstance(fact, dict) and isinstance(fact.get("text"), str) and not known(fact["text"].strip()) else fact
             for fact in facts]
 
