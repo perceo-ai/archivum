@@ -20,6 +20,7 @@ from .repos import canonical_repo
 from .search import VectorIndex, normalized, passages, related, rrf
 from .session_schema import migrate as migrate_session_search
 from .sign_out import sign_out
+from .speakers import OWNER, may_replace_by_speaker, speakers
 from .topics import normalize_topic
 
 
@@ -106,6 +107,7 @@ class Memory:
         self.path = Path(path)
         self.embedder, self.vectors = None, VectorIndex()
         self.company_provider_approved = False
+        self.managers = ()  # names that open a message with "From <name>": such a message is not the owner's
         self.piece_limits = {}  # source id -> piece size, for texts that are partly read: a success clears the error that says it
         self._versions = itertools.count(1)  # next() is atomic, unlike += from several threads
         self._vector_version = 0
@@ -707,6 +709,20 @@ class Memory:
         times = corrected + [(session_times(row["text"]) or (None, None))[1] for row in others if row["agent"] != "owner"]
         return said[0] > max(times) if said and all(times) else None
 
+    def _who(self, database, fact_id):
+        """Who spoke in each text that stated a fact, also in the same words with another date: that is a row of its own."""
+        rows = database.execute(
+            "SELECT DISTINCT s.id, s.text FROM facts f JOIN facts same ON same.scope_id = f.scope_id AND same.project_id IS f.project_id "
+            "AND same.text = f.text COLLATE NOCASE JOIN fact_sources fs ON fs.fact_id = same.id JOIN sources s ON s.id = fs.source_id WHERE f.id = ?", (fact_id,))
+        return [speakers(row["text"], managers=self.managers) for row in rows]
+
+    def owner_may_have_said(self, fact_id):
+        """Whether a stored fact comes from a text with a message that may be the owner's."""
+        if not fact_id:
+            return False
+        with self.connect() as database:
+            return any(not who or OWNER in who for who in self._who(database, fact_id))
+
     def _may_replace(self, database, source_id, source, fact, topic, old, end):
         """Whether a private fact from this piece is certainly later than `old`, a current fact it wants to replace.
 
@@ -716,6 +732,8 @@ class Memory:
                             (old["scope_id"], old["text"])).fetchone():
             return False
         if may_be_past(fact["text"], fact.get("occurred_at")):
+            return False
+        if not may_replace_by_speaker(old["text"], self._who(database, old["id"]), fact["text"].strip(), [speakers(source["text"], end, self.managers)]):
             return False
         same_topic = bool(topic) and topic == normalize_topic(old["topic"])
         happened = happened_order(fact.get("occurred_at"), old["occurred_at"])
@@ -778,8 +796,12 @@ class Memory:
                 stated = None if may_be_past(row["text"], row["occurred_at"]) else self._stated_after(database, row["id"], source_id, said[1])
                 if not stated or happened_order(row["occurred_at"], fact.get("occurred_at")) == -1:
                     break  # not certainly later, so the place is unclear: keep both
+                # The owner's rule stays, whatever an agent said later. The owner may have ended it themself before that.
+                allowed = may_replace_by_speaker(text, [speakers(source["text"], end, self.managers)], row["text"], self._who(database, row["id"]))
                 first, replaced = self._first_copy(database, row["id"])
-                if not replaced or self._said_later(database, {"id": replaced}, source_id, source["text"], source["processed"], end) is True:
+                if not allowed and not replaced:
+                    break
+                if allowed and (not replaced or self._said_later(database, {"id": replaced}, source_id, source["text"], source["processed"], end) is True):
                     yield row, stated
                     break
                 if database.execute("SELECT 1 FROM facts f JOIN sources s ON s.id = f.source_id WHERE f.id = ? AND s.agent = 'owner'", (first,)).fetchone():

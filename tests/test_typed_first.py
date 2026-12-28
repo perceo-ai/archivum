@@ -51,6 +51,17 @@ def test_in_doubt_a_text_counts_as_typed(text):
     assert not is_from_agents(text)
 
 
+SENT = "[Archductor] Sent by agent: tidepool-review (chat #7)\n\n"
+
+
+def test_a_sender_line_above_an_agents_message_changes_nothing():
+    assert is_from_agents(session(SENT + TASK))
+    assert is_from_agents(session("[Archductor] Sent automatically\n" + TASK))
+    assert not is_from_agents(session(SENT + TASK + "\nplease look at it"))
+    assert not is_from_agents(session("look:\n" + SENT + TASK))
+    assert not is_from_agents(session(SENT + "Please look at it."))
+
+
 def source(name, kind="typed", hours=0.0, now=datetime(2026, 3, 4, 12, tzinfo=timezone.utc), processed=0, **options):
     text = {"typed": session("Hello"), "agent": session(TASK), "automatic": automatic()}[kind]
     return {"id": name, "scope_id": "private:owner", "kind": "session", "text": text, "attempts": 0, "session_id": None, "processed": processed,

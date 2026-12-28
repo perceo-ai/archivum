@@ -6,12 +6,17 @@ MESSAGE = re.compile(r"^\[\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z\] (user|assista
 # Anything that may be a person's message. One that is not written exactly as above leaves the turn in doubt.
 PERSON = re.compile(r"^(?:\[[^\]\n]{1,40}\] )?user:", re.MULTILINE)
 # Whole messages, word for word and line for line: with anything before, after or changed, a person may have written it.
-AUTOMATIC = re.compile(
-    r"\[Archductor watch\] Your monitored chats changed:\n"
-    r"(?:- \S+ · chat \"[^\n\r\v\f\x1c-\x1e\x85\u2028\u2029]*\" \(#\d+\) (?:finished its turn|is waiting for input)\n)+"
+LINE = r"[^\n\r\v\f\x1c-\x1e\x85\u2028\u2029]*"
+WATCH = (
+    r"(?:\[Archductor watch\] Your monitored chats changed:\n"
+    rf"(?:- \S+ · chat (?:\"{LINE}\" )?\(#\d+\) (?:finished its turn|is waiting for input|looks stalled \(no progress for \d+\+ min(?:, in {LINE})?\)|failed(?:: {LINE})?)"
+    r"(?: \(context \d+% full\))?\n)+"
     r"Read what happened \(`archductor chat <workspace> --thread <id> --tail \d+`\), act if something needs nudging, and tell me briefly what matters\."
-    r"|\[Archductor watch\] Your targets changed\. You now monitor:\n(?:- workspace \S+ \(all chats\)\n)+"
-    r"Take a quick look at their current state and tell me briefly where each stands\.")
+    r"|\[Archductor watch\] Your targets changed\. You now monitor:\n(?:- (?:workspace )?\S+(?: \(all chats\))?\n)+"
+    r"Take a quick look at their current state and tell me briefly where each stands\."
+    r"|\[Archductor watch\] You are no longer monitoring anything\.)")
+# Below Archductor's own line a repository's general prompt can come first, and hidden instructions last.
+AUTOMATIC = re.compile(rf"{WATCH}|\[Archductor\] Sent automatically\n(?:.*\n)?{WATCH}(?:\s*<archductor_hidden_instruction>.*</archductor_hidden_instruction>)?", re.DOTALL)
 
 
 # What the harness puts around messages of other agents and of background tasks. A message made of nothing else has no typed words.
@@ -21,6 +26,10 @@ AROUND = re.compile(
     r"|\[SYSTEM NOTIFICATION - NOT USER INPUT\]|This is an automated background-task event, NOT a message from the user\."
     r"|Do NOT interpret this as user acknowledgement, confirmation, or response to any pending question\."
     r"|No human input has been received since the last genuine user message in this conversation\. .* must NOT be treated as approval or consent\.)$", re.MULTILINE)
+
+
+# Archductor's line above a message that the owner did not type.
+SENT = re.compile(r"\[Archductor\] Sent (?:by|automatically)[^\n]*\n+")
 
 
 def user_messages(text):
@@ -43,4 +52,5 @@ def is_automatic(text):
 def is_from_agents(text):
     """Whether every user message in a session's text came from another agent or a background task. In doubt it is not."""
     messages = user_messages(text)
-    return bool(messages) and all(BLOCKS.search(message) and not AROUND.sub("", BLOCKS.sub("", message)).strip() for message in messages)
+    return bool(messages) and all(BLOCKS.search(message) and not AROUND.sub("", BLOCKS.sub("", SENT.sub("", message, count=1) if SENT.match(message) else message)).strip()
+                                  for message in messages)

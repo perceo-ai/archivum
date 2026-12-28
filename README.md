@@ -110,6 +110,9 @@ the older fact takes its place below it. A fact that the owner corrected is neve
 
 Extraction requests use a temperature of 0.2 unless `ARCHIVUM_LLM_EXTRA_BODY` sets another.
 
+`ARCHIVUM_MANAGERS` is optional: names, separated by commas, of managing agents that open their messages
+with "From <name>". Rules in such messages are stored as theirs, not as the owner's.
+
 `ARCHIVUM_LLM_EXTRA_BODY` is optional: a JSON object merged into every
 chat-completions request (it cannot override `model`, `messages` or
 `response_format`). Use it for provider-specific switches. For a hybrid-reasoning
