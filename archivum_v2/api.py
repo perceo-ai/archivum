@@ -18,6 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .entities import Summarizer
 from .extraction import Extractor, parse_extra_body
+from .known_facts import KnownFacts
 from .knowledge_map import KnowledgeMap, fact_versions, topic_facts
 from .memory import DEFAULT_SCOPE, DEFAULT_USER, Memory, NotYourClaim, SourceConflict, canonical_repo, is_record
 from .oauth import agent_name, consent_page, create_remote_mcp
@@ -183,7 +184,7 @@ def process_pending(memory, extractor, company_provider_approved=False):
         scopes = {DEFAULT_SCOPE, "company"} if company_provider_approved else {DEFAULT_SCOPE}
         return [source for source in memory.pending(due_only=True) if source["scope_id"] in scopes and source["error"] != GAVE_UP]
 
-    answered, failed, order = False, set(), ReadingOrder()
+    answered, failed, order, known = False, set(), ReadingOrder(), KnownFacts(memory)
     began, waiting = time.monotonic(), readable()
     if memory.piece_limits:  # forget the sizes kept for texts that were deleted
         left = {source["id"] for source in memory.pending()}
@@ -204,7 +205,7 @@ def process_pending(memory, extractor, company_provider_approved=False):
                 if scope_id != DEFAULT_SCOPE and hasattr(extractor, "with_context")
                 else extractor
             )
-            facts = active_extractor(piece, memory.candidates(piece, scope_id=scope_id))
+            facts = active_extractor(piece, known.for_piece(source, piece))
             answered = True
             reasons, replaced_by = confirm_replacements(memory, extractor, source["id"], facts, end) if scope_id == DEFAULT_SCOPE else (None, None)
             memory.apply(source["id"], facts, processed=end, scope_id=scope_id, reasons=reasons, replaced_by=replaced_by)

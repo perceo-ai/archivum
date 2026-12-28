@@ -1521,6 +1521,13 @@ class Memory:
         facts = [fact for fact in map(self.fact_dict, rows) if not is_record(fact)]
         return [facts[index] for index in related(passages(text), [f"{fact['text']} {fact['topic'] or ''}" for fact in facts], limit)]
 
+    def still_known(self, fact_ids, scope_id=DEFAULT_SCOPE):
+        """Those of the facts that `candidates` could still return, as they are now, by ID."""
+        with self.connect() as database:
+            rows = database.execute(f"{FACT_SELECT} WHERE f.scope_id = ? AND {CURRENT} AND f.id IN ({','.join('?' * len(fact_ids))})",
+                                    (require_scope(scope_id), *fact_ids)).fetchall()
+        return {fact["id"]: fact for fact in map(self.fact_dict, rows) if not is_record(fact)}
+
     def correct(self, fact_id, text, scope_id=DEFAULT_SCOPE, author_id=DEFAULT_USER, client_id=None):
         if not isinstance(text, str) or not text.strip():
             raise ValueError("text is required")

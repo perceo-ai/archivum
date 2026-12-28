@@ -19,6 +19,9 @@ AGENT_TURNS = 5
 # How many turns other waiting texts of its group get before a long text that was begun goes on with its next piece.
 # All long texts of a group share one such turn, so that many of them do not shut out short ones.
 TEXTS_BETWEEN_PIECES = 5
+# How many waiting texts of one chat are read in a row, ahead of older ones of other chats in its group. The model is
+# faster at them (see known_facts.py), and the limit keeps a chat with many texts from holding up the others.
+CHAT_TURNS = 5
 # A text that still times out in the shortest pieces is left after this many failures in a row, about 13 hours,
 # but only once the model has just answered another text: in an outage nothing is given up.
 MAX_FAILURES = 20
@@ -46,6 +49,7 @@ class ReadingOrder:
     def __init__(self):
         self.groups, self.since_piece = {}, dict.fromkeys((TYPED, AGENT, AUTOMATIC), 0)
         self.typed_turns = self.agent_turns = 0
+        self.chats = {}  # for each group the chat of its last new text and how many of that chat were read in a row
 
     def next(self, waiting, now):
         """The text to read a piece of now, from those `waiting`, oldest first."""
@@ -63,7 +67,19 @@ class ReadingOrder:
         source = texts[chosen][0]
         if source["processed"] and self.since_piece[chosen] < TEXTS_BETWEEN_PIECES:
             source = next((other for other in texts[chosen] if not other["processed"]), source)
+        if not source["processed"]:
+            source = self._same_chat(chosen, texts[chosen], source)
         self.since_piece[chosen] = 0 if source["processed"] else self.since_piece[chosen] + 1
+        return source
+
+    def _same_chat(self, which, texts, oldest):
+        """The next new text of the chat read last, up to the limit; else the oldest one."""
+        chat, turns = self.chats.get(which, (None, 0))
+        source = oldest
+        if chat and turns < CHAT_TURNS:
+            source = next((text for text in texts if text["session_id"] == chat and not text["processed"]), oldest)
+        # Counted on while the oldest text is of the same chat, so that it does not go ahead of the others again at once.
+        self.chats[which] = (source["session_id"], turns + 1 if source["session_id"] == chat else 1)
         return source
 
     def _group(self, texts, now):

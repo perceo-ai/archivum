@@ -53,7 +53,7 @@ def test_in_doubt_a_text_counts_as_typed(text):
 
 def source(name, kind="typed", hours=0.0, now=datetime(2026, 3, 4, 12, tzinfo=timezone.utc), processed=0, **options):
     text = {"typed": session("Hello"), "agent": session(TASK), "automatic": automatic()}[kind]
-    return {"id": name, "scope_id": "private:owner", "kind": "session", "text": text, "attempts": 0, "processed": processed,
+    return {"id": name, "scope_id": "private:owner", "kind": "session", "text": text, "attempts": 0, "session_id": None, "processed": processed,
             "recorded_at": (now - hours * HOUR).isoformat(), **options}
 
 

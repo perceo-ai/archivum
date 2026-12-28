@@ -78,7 +78,8 @@ is retried every cycle. A text that times out goes on in pieces half as long, do
 service stops trying, unless the model answers no other text either: the text stays stored
 and is shown as failed with "extraction stopped". A `202` response means queued, not extracted.
 
-Private sessions with typed messages are read first, each in the order it arrived. Turns that another agent or a
+Private sessions with typed messages are read first, in the order they arrived, except that up to five waiting
+texts of one chat are read in a row. Turns that another agent or a
 background task started come after them, and turns that an automatic Archductor watch notice started last. Once
 one of those others has waited two hours, every third turn goes to them although typed ones are waiting, and
 of these turns every sixth to an automatic one that has waited that long. That is a share of the turns, not a
@@ -88,6 +89,10 @@ anything else, notes and company sources count as typed. A message typed while s
 when the hooks did not record it.
 `GET /v1/sources/waiting` tells the owner how many texts of each kind wait and when the oldest arrived, so a growing
 backlog of automatic turns is noticed.
+
+Texts of one chat that are read in the same round share a list of known facts: it stays as it was for the text before,
+without facts that were replaced or deleted since, and facts that are new to it are added at the end. The model server
+then has less to work out again. Above 60 facts the list starts afresh with the 40 closest to the text.
 
 A long source does not hold up others of its kind: before each further piece up to five turns go to other
 waiting sources, also to ones that have arrived since. All long sources of a kind share these turns, and each is
