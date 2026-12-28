@@ -66,7 +66,6 @@ def test_a_later_fact_replaces_one_with_another_topic_on_the_same_day(memory):
 
 
 @pytest.mark.parametrize("old_at, new_at", [
-    ("2026-03-04T18:00:00Z", "2026-03-04T09:00:00Z"),  # an older session that arrived later
     ("2026-03-04T09:00:00Z", "2026-03-04T09:00:00Z"),  # the same time
     (None, "2026-03-04T18:00:00Z"),
     ("2026-03-04T09:00:00Z", None),
@@ -75,6 +74,12 @@ def test_without_a_clearly_later_session_time_both_facts_stay_and_no_request_is_
     model = replace(memory, old_at, new_at)
     assert current(memory) == {OLD["text"], NEW["text"]}
     assert model.asked == []
+
+
+def test_an_older_session_that_arrived_later_is_asked_about_the_other_way_round(memory):
+    model = replace(memory, "2026-03-04T18:00:00Z", "2026-03-04T09:00:00Z")
+    assert [(pair["old"], pair["new"]) for pair in model.asked[0]] == [(NEW["text"], OLD["text"])] and len(model.asked) == 1
+    assert current(memory) == {OLD["text"]}  # said in the evening, so what the morning said is out of date
 
 
 @pytest.mark.parametrize("approve", [False, httpx.ReadTimeout("slow")])
@@ -91,8 +96,9 @@ def test_a_later_session_about_an_earlier_event_keeps_both(memory):
 def test_another_session_that_repeated_the_old_fact_counts_as_its_latest_time(memory):
     add(memory, "old", "2026-03-04T09:00:00Z", Model(OLD))
     add(memory, "again", "2026-03-04T20:00:00Z", Model(OLD))
-    add(memory, "new", "2026-03-04T18:00:00Z", Model(NEW))
-    assert current(memory) == {OLD["text"], NEW["text"]}
+    model = add(memory, "new", "2026-03-04T18:00:00Z", Model(NEW))
+    assert [[(pair["old"], pair["new"]) for pair in pairs] for pairs in model.asked] == [[(NEW["text"], OLD["text"])]]
+    assert current(memory) == {OLD["text"]}
 
 
 def test_an_owner_correction_is_not_replaced_by_a_session_from_before_it(memory):

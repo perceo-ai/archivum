@@ -99,12 +99,91 @@ def test_only_an_ordinary_fact_of_the_same_topic_that_is_not_about_a_later_day_i
     assert model.asked == [] and current(memory) == {OLD["text"], NEW["text"]}
 
 
-def test_a_newer_fact_that_replaced_something_else_keeps_both(memory):
-    first = {**OLD, "text": "The tide app runs on slate"}
-    read(memory, "dawn", "2026-03-04T06:00:00.000Z", first)
-    read(memory, "evening", EVENING, {**NEW, "supersedes": first["text"]})
-    _, model = read(memory, "morning", MORNING, OLD)
+DAWN = "2026-03-04T06:00:00.000Z"
+FIRST = {**OLD, "text": "The tide app runs on slate"}
+
+
+@pytest.mark.parametrize("topic", ["project:tide:server", "machine:basalt:apps", None])
+def test_a_newer_fact_that_the_model_wanted_to_replace_is_asked_about_under_any_topic(memory, topic):
+    read(memory, "evening", EVENING, NEW)
+    old = {**OLD, "topic": topic, "supersedes": NEW["text"]}  # the model does not know that this text is the older one
+    _, model = read(memory, "morning", MORNING, old)
+    assert model.asked == [[(OLD["text"], NEW["text"])]]
+    assert current(memory) == {NEW["text"]} and link(memory) == [(NEW["text"], OLD["text"], "It moved.")]
+
+
+@pytest.mark.parametrize("approve", [False, httpx.ReadTimeout("slow")])
+def test_a_wanted_replacement_turned_around_also_needs_a_clear_yes(memory, approve):
+    read(memory, "evening", EVENING, NEW)
+    read(memory, "morning", MORNING, {**OLD, "topic": "project:tide:server", "supersedes": NEW["text"]}, approve=approve)
+    assert current(memory) == {OLD["text"], NEW["text"]} and link(memory) == []
+
+
+def test_a_wanted_replacement_is_not_turned_around_when_the_order_is_unclear(memory):
+    read(memory, "first", EVENING, NEW)
+    _, model = read(memory, "second", None, {**OLD, "topic": "project:tide:server", "supersedes": NEW["text"]})
     assert model.asked == [] and current(memory) == {OLD["text"], NEW["text"]}
+
+
+def test_the_fact_the_model_named_is_asked_about_before_others_of_the_same_topic(memory):
+    read(memory, "noon", NOON, NEW)
+    for hour in range(3):
+        read(memory, f"evening {hour}", f"2026-03-04T{18 + hour}:00:00.000Z", {**NEW, "text": f"The tide app has {hour + 5} hosts"})
+    _, model = read(memory, "morning", MORNING, {**OLD, "supersedes": NEW["text"]}, approve={(OLD["text"], NEW["text"])})
+    assert model.asked[0][0] == (OLD["text"], NEW["text"]) and sum(map(len, model.asked)) == 3
+    assert OLD["text"] not in current(memory)
+
+
+def three_versions(memory, middle=OLD, middle_at=MORNING, **options):
+    """Slate at dawn, juniper in the evening, and basalt from between them, read last."""
+    dawn, _ = read(memory, "dawn", DAWN, FIRST)
+    evening, _ = read(memory, "evening", EVENING, {**NEW, "supersedes": FIRST["text"]})
+    late, model = read(memory, "morning", middle_at, middle, **options)
+    return dawn, evening, late, model
+
+
+def test_a_late_fact_takes_its_place_between_two_versions(memory):
+    *_, model = three_versions(memory)
+    assert model.asked == [[(OLD["text"], NEW["text"])]]
+    assert current(memory) == {NEW["text"]}
+    assert sorted(link(memory)) == [(OLD["text"], FIRST["text"], "It moved."), (NEW["text"], OLD["text"], "It moved.")]
+
+
+def test_without_a_clear_yes_the_versions_stay_linked_as_they_were(memory):
+    three_versions(memory, approve=False)
+    assert current(memory) == {OLD["text"], NEW["text"]} and link(memory) == [(NEW["text"], FIRST["text"], "It moved.")]
+
+
+def test_a_fact_from_before_both_versions_is_not_put_between_them(memory):
+    *_, model = three_versions(memory, middle_at="2026-03-04T05:00:00.000Z")
+    assert model.asked == [] and current(memory) == {OLD["text"], NEW["text"]}
+    assert link(memory) == [(NEW["text"], FIRST["text"], "It moved.")]
+
+
+def test_a_late_fact_that_replaces_another_one_is_not_put_between(memory):
+    other = {**OLD, "text": "The tide app is hosted on flint", "topic": "project:tide:server"}
+    read(memory, "night", "2026-03-04T05:00:00.000Z", other)
+    three_versions(memory, {**OLD, "supersedes": other["text"]})
+    assert current(memory) == {OLD["text"], NEW["text"]}
+    assert sorted(link(memory)) == [(OLD["text"], other["text"], "It moved."), (NEW["text"], FIRST["text"], "It moved.")]
+
+
+def test_undoing_the_newest_step_brings_back_the_fact_in_between(memory):
+    three_versions(memory)
+    memory.undo_replacement(fact_id(memory, NEW))
+    assert current(memory) == {OLD["text"], NEW["text"]} and link(memory) == [(OLD["text"], FIRST["text"], "It moved.")]
+
+
+def test_deleting_any_of_three_sessions_hides_nothing_that_is_still_true(memory):
+    for number, (left, links) in enumerate([
+            ({NEW["text"]}, [(NEW["text"], OLD["text"])]),       # dawn
+            ({FIRST["text"], OLD["text"]}, []),                  # evening: nothing says any more that they are out of date
+            ({NEW["text"]}, None)]):                             # morning
+        copy = Memory(memory.path.with_name(f"copy{number}.sqlite"))
+        sources = three_versions(copy)[:3]
+        copy.delete_source(sources[number])
+        assert current(copy) == left
+        assert links is None or [pair[:2] for pair in link(copy)] == links
 
 
 def test_a_fact_the_owner_restored_is_not_replaced_again(memory):
