@@ -18,6 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .entities import Summarizer
 from .extraction import Extractor, parse_extra_body
+from .fact_labels import ordered
 from .knowledge_map import KnowledgeMap, fact_versions, topic_facts
 from .memory import DEFAULT_SCOPE, DEFAULT_USER, Memory, NotYourClaim, SourceConflict, canonical_repo, is_record
 from .oauth import agent_name, consent_page, create_remote_mcp
@@ -46,6 +47,7 @@ TIMED_OUT = re.compile(r"extraction failed: ReadTimeout(?: in pieces of (\d+))?"
 BRIEF_CHARS = 4000
 OWNER_PROFILE_CHARS = 600
 BRIEF_FACTS = 10
+BRIEF_CANDIDATES = 100  # of the owner's newest facts; older rules among them are shown where there is room
 SUMMARIES_PER_CYCLE = 5
 # Embedding a batch of new facts is background work, so it may wait far longer than a query.
 EMBED_BATCH_TIMEOUT = 60.0
@@ -377,12 +379,10 @@ def brief_text(memory, q="", repo=None, scope_id=DEFAULT_SCOPE, recent="", recor
     if recent:
         parts.append(recent)
     scope = {"entity": entity["key"]} if entity else {}
-    candidates = (memory.recall(q, 20, **scope, scope_id=scope_id, records=records) if q else []) + memory.recall(limit=40, **scope, scope_id=scope_id, records=records)
-    facts, seen = [], set()
-    for fact in candidates:
-        if fact["id"] not in covered and fact["id"] not in seen and len(facts) < BRIEF_FACTS:
-            seen.add(fact["id"])
-            facts.append(_format_fact(fact, memory))
+    candidates = (memory.recall(q, 20, **scope, scope_id=scope_id, records=records) if q else []) + memory.recall(
+        limit=BRIEF_CANDIDATES if scope_id == DEFAULT_SCOPE else 40, **scope, scope_id=scope_id, records=records)
+    uncovered = list({fact["id"]: fact for fact in candidates if fact["id"] not in covered}.values())
+    facts = [_format_fact(fact, memory) for fact in uncovered[:BRIEF_FACTS]]
     # The entity summary gets the room the owner profile leaves; facts fill the rest.
     fixed = sum(len(part) + 2 for part in parts) + sum(len(line) + 1 for line in facts) + len("## Facts\n")
     if entity and entity["summary"]:
@@ -402,6 +402,11 @@ def brief_text(memory, q="", repo=None, scope_id=DEFAULT_SCOPE, recent="", recor
     while len(text) > BRIEF_CHARS and facts:  # a single huge fact
         facts.pop()
         text = "\n\n".join(parts[:-1] + (["## Facts\n" + "\n".join(facts)] if facts else []))
+    if facts and scope_id == DEFAULT_SCOPE:
+        labels = memory.labels(fact["id"] for fact in uncovered)
+        if labels:
+            chosen = ordered(uncovered[:len(facts)], uncovered[len(facts):], labels, BRIEF_CHARS - len(text), lambda fact: len(_format_fact(fact, memory)) + 1)
+            text = "\n\n".join(parts[:-1] + ["## Facts\n" + "\n".join(_format_fact(fact, memory) for fact in chosen)])
     return clip(text, BRIEF_CHARS)
 
 
@@ -1010,6 +1015,7 @@ def create_default_app():
         os.environ.get("ARCHIVUM_LLM_API_KEY", ""),
         os.environ.get("ARCHIVUM_LLM_MODEL", ""),
         parse_extra_body(os.environ.get("ARCHIVUM_LLM_EXTRA_BODY", "")),
+        labels=os.environ.get("ARCHIVUM_FACT_LABELS") == "1",
     )
     memory = Memory(database)
     if os.environ.get("ARCHIVUM_EMBED_MODEL"):

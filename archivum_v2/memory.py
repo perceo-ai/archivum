@@ -13,6 +13,7 @@ from pathlib import Path
 
 from .claims import claim_subject, claim_topic, may_replace, member_key
 from .entities import entity_key, entity_matches, named_in, normalize_name
+from .fact_labels import LABELS
 from .migrations import add_vault, run as run_migrations
 from .redaction import redact
 from .replacing import happened_order, is_later, may_be_past, moment, session_times
@@ -191,6 +192,7 @@ class Memory:
             # replacements: why a fact replaced another; undoing deletes the row. replacement_sources: the session that
             # led to it; a table of its own, because earlier versions write rows of four values to `replacements`.
             # restored_facts: what the owner made current again. replacement_checks: how long the model took to answer, without any content.
+            # fact_labels: what kind of statement the model takes a fact for; only the order in a brief depends on it.
             # put_together: facts that the model filled up from known ones; they hide no other fact.
             # `IF NOT EXISTS` and no new schema version: the previous release ignores these tables, so it can still open the file.
             database.executescript("""
@@ -204,6 +206,9 @@ class Memory:
                 );
                 CREATE TABLE IF NOT EXISTS restored_facts (
                     fact_id TEXT PRIMARY KEY REFERENCES facts(id) ON DELETE CASCADE, restored_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS fact_labels (
+                    fact_id TEXT PRIMARY KEY REFERENCES facts(id) ON DELETE CASCADE, label TEXT NOT NULL, labelled_at TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS put_together (
                     fact_id TEXT NOT NULL REFERENCES facts(id) ON DELETE CASCADE,
@@ -730,6 +735,13 @@ class Memory:
             "AND same.text = f.text COLLATE NOCASE JOIN fact_sources fs ON fs.fact_id = same.id JOIN sources s ON s.id = fs.source_id WHERE f.id = ?", (fact_id,))
         return [speakers(row["text"], managers=self.managers) for row in rows if after is None or counts(row)]
 
+    def labels(self, fact_ids):
+        """fact id -> label, for those that have one."""
+        fact_ids = list(fact_ids)
+        with self.connect() as database:
+            return {row[0]: row[1] for row in database.execute(
+                f"SELECT fact_id, label FROM fact_labels WHERE fact_id IN ({','.join('?' * len(fact_ids))})", fact_ids)}
+
     def owner_may_have_said(self, fact_id):
         """Whether a stored fact comes from a text with a message that may be the owner's."""
         if not fact_id:
@@ -1134,6 +1146,9 @@ class Memory:
                         database.execute("INSERT OR IGNORE INTO put_together VALUES (?, ?, ?)", (row["id"], source_id, timestamp()))
                     else:
                         database.execute("DELETE FROM put_together WHERE fact_id = ? AND source_id = ?", (row["id"], source_id))
+                    if fact.get("label") in LABELS:  # when texts disagree, progress is the word that counts least
+                        database.execute("INSERT INTO fact_labels VALUES (?, ?, ?) ON CONFLICT(fact_id) DO UPDATE SET label = excluded.label, "
+                                         "labelled_at = excluded.labelled_at WHERE excluded.label != 'progress'", (row["id"], fact["label"], timestamp()))
             size = len(source["text"])  # not SQL length(), which stops at a NUL character
             self._sync_index(database)
             finished = processed is None or processed >= size
