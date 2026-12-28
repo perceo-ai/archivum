@@ -13,8 +13,8 @@ SENDER = re.compile(r'<cross-session-message[^>\n]*? from-name="([^"\n]{1,60})"'
 # "From Willow (agent manager)." is a sender. A sentence that goes on is not: "From Willow I want fewer reports".
 ENDS = r"(?=[^\S\n]*(?:[.,:;–—-]|\n|$))"
 MANAGER = re.compile(r"From ([^\n.,:;()]{1,40}?) \((?:the )?(?:agent )?manager\)" + ENDS)
-# The line Archductor puts above what the owner did not type; below a slash command, which has to come first.
-MARK = re.compile(r"\[Archductor\] Sent (?:by (manager|agent): ([^\n()\[\]<>]{1,60})(?: \(chat #\d+\))?|by: (unknown)|(automatically))")
+# The line Archductor, or our own hook, puts above what the owner did not type; below a slash command, which has to come first.
+MARK = re.compile(r"\[(?:Archductor|Archivum)\] Sent (?:by (manager|agent): ([^\n()\[\]<>]{1,60})(?: \(chat #\d+\))?|by: (unknown)|(automatically))")
 NAME = re.compile(r"[^\w .'-]")
 
 # What the owner wants, as the model words it. It sometimes adds a name: "The owner Willow approved".

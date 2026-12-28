@@ -79,6 +79,26 @@ def typed_during_turn(line):
     return json.dumps({"type": "user", "timestamp": record.get("timestamp"), "message": {"role": "user", "content": sent.get("prompt")}}).encode()
 
 
+# Put above a user message that Claude Code marks as its own, so that the server does not take it for the owner's.
+NOT_TYPED = "[Archivum] Sent automatically"
+
+
+def marked(line, text):
+    """The record's text, with a line above it when nobody typed it: a timer's prompt, a summary of the session so far, a skill's text.
+
+    Messages of other agents and notices of background tasks are left out: they say themselves what they are."""
+    if not text or not any(sign in line for sign in (b'"isMeta"', b'"isCompactSummary"', b'"wakeupSource"')):
+        return text
+    record = json.loads(line)
+    origin = record.get("origin")
+    if record.get("type") != "user" or isinstance(origin, dict) and origin.get("kind") in ("human", "peer", "task-notification"):
+        return text
+    if record.get("isMeta") is not True and record.get("isCompactSummary") is not True and not record.get("wakeupSource"):
+        return text
+    before, role, said = text.partition("user: ")
+    return f"{before}{role}{NOT_TYPED}\n\n{said}"
+
+
 def read_record(transcript):
     """(record, whether it is oversized). An empty record that is oversized was too large to hold;
     one without its line end is still being written."""
@@ -340,7 +360,7 @@ class Spool:
                     line = readable(line)
                     try:
                         line = typed_during_turn(without_data(line) if oversized else line)
-                        text = extract_line(line, redact_content=False)
+                        text = marked(line, extract_line(line, redact_content=False))
                     except Exception:  # its line is complete, so it stays unreadable: it must not hold up the rest
                         unreadable += 1
                         private_key_open = key_open_after(line, private_key_open)
