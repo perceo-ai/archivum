@@ -61,19 +61,74 @@ def test_a_check_for_a_replaced_fact_needs_the_fact_to_have_existed(tmp_path):
     assert not eval_memory.run_check(memory, {"current": "tea"})[0]
 
 
+PAIRS = json.loads(eval_memory.PAIRS.read_text())
+CHANGES = sum(pair["replaces"] for pair in PAIRS)
+
+
+class Answers:
+    """Answers each pair with `answer(pair)`; requests for which `fails(number)` is true raise."""
+
+    def __init__(self, answer, fails=lambda number: False):
+        self.answer, self.fails, self.checks = answer, fails, []
+
+    def confirm(self, pairs):
+        self.checks.append(1.0)
+        if self.fails(len(self.checks)):
+            raise TimeoutError
+        known = {(pair["old"], pair["new"]): pair for pair in PAIRS}
+        return [{True: "Because.", False: "", None: None}[self.answer(known[pair["old"], pair["new"]])] for pair in pairs]
+
+
+def right(pair):
+    return pair["replaces"]
+
+
+def misses(count):
+    missed = [pair["old"] for pair in PAIRS if pair["replaces"]][:count]
+    return lambda pair: pair["replaces"] and pair["old"] not in missed
+
+
 @pytest.mark.parametrize("answer, passed", [
-    (lambda pair: pair["replaces"], True),
+    (right, True),
     (lambda pair: False, False),  # never replaces anything: safe, but useless
     (lambda pair: True, False),
     (lambda pair: pair["replaces"] or pair["old"].startswith("The owner drinks tea"), False),  # one true fact lost
-    (lambda pair: 1 / 0, False),
+    (lambda pair: None if pair["old"].startswith("The owner drinks tea") else pair["replaces"], False),  # one true fact never judged
+    (lambda pair: pair["replaces"] and len(pair["new"]) < 100, False),  # refuses every long new fact
+    (misses(CHANGES // 4), True),
+    (misses(CHANGES // 4 + 1), False),
 ])
-def test_the_pair_check_needs_no_lost_fact_and_most_real_changes(answer, passed):
-    known = {(pair["old"], pair["new"]): pair for pair in json.loads(eval_memory.PAIRS.read_text())}
+@pytest.mark.parametrize("size", [2, 4, 10])
+def test_the_pair_check_needs_every_true_fact_judged_and_kept_and_most_real_changes(answer, passed, size):
+    assert eval_memory.judge_pairs(Answers(answer), size) is passed
 
-    class Live:
-        checks = []
 
-        def confirm(self, pairs):
-            return ["Because." if answer(known[pair["old"], pair["new"]]) else None for pair in pairs]
-    assert eval_memory.judge_pairs(Live(), 4) is passed
+def test_the_pair_check_asks_failed_requests_again(capsys):
+    assert eval_memory.judge_pairs(Answers(right, lambda number: number <= 6), 4) is True
+    assert "6 failed" in capsys.readouterr().out
+    assert eval_memory.judge_pairs(Answers(right, lambda number: True), 4) is False
+
+
+def test_the_pair_check_asks_again_only_about_pairs_without_an_answer(capsys):
+    first = Answers(lambda pair: None if len(first.checks) == 1 else pair["replaces"])
+    assert eval_memory.judge_pairs(first, 4) is True
+    asked = sum(not eval_memory.may_be_past(pair["new"], pair["new_date"]) for pair in PAIRS)
+    assert len(first.checks) == -(-asked // 4) + 1  # one request for the four pairs that had no answer
+    assert "approved: Paper Kite version 3.4.0" in capsys.readouterr().out  # every approval is shown with its reason
+
+
+def test_held_back_pairs_are_not_asked_about_while_tuning():
+    asked = []
+    judge = Answers(lambda pair: asked.append(pair) or pair["replaces"])
+    assert eval_memory.judge_pairs(judge, 4, tuning=True) is True
+    assert asked and not any(pair.get("held_back") for pair in asked)
+    eval_memory.judge_pairs(judge, 4)
+    assert any(pair.get("held_back") for pair in asked)
+
+
+def test_the_pair_check_does_not_ask_what_the_server_refuses(capsys):
+    asked = []
+    assert eval_memory.judge_pairs(Answers(lambda pair: asked.append(pair) or pair["replaces"]), 4) is True
+    undated = [pair["new"] for pair in asked if not pair["new_date"]]
+    assert undated and all("now" in text for text in undated)
+    assert "6 refused without asking, 0 of them real changes" in capsys.readouterr().out

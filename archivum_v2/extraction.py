@@ -1,12 +1,16 @@
 import json
+import logging
+import time
 from datetime import datetime
 
 import httpx
 
 from .automatic import is_automatic
-from .replacing import CHECK_PROMPT, check_message, moment, read_answers, session_times
+from .replacing import CHECK_PROMPT, answer_format, answer_limit, check_message, moment, once, read_answers, session_times
 from .search import words
 from .topics import normalize_topic
+
+log = logging.getLogger("archivum")
 
 
 PROMPT = (
@@ -177,10 +181,19 @@ class Extractor:
         return facts
 
     def confirm(self, pairs):
-        """For pairs of `old` and `new` texts with their dates: why the new fact replaces the old, or None to keep both."""
-        return read_answers(self._ask(CHECK_PROMPT, check_message(pairs), timeout=60), len(pairs))
+        """For pairs of `old` and `new` texts with their dates: why the new fact replaces the old, "" when the
+        model keeps both, None when it gave no readable answer. Only a reason lets a fact be replaced."""
+        started, seen = time.monotonic(), {}
+        try:
+            answers = self._ask(CHECK_PROMPT, check_message(pairs), timeout=60, pairs_hook=once, seen=seen,
+                                response_format=answer_format(len(pairs)), max_tokens=answer_limit(len(pairs)))
+        finally:  # sizes only, never what was asked or answered
+            log.info("replacement check: %.1f s, %s tokens, cut off: %s", time.monotonic() - started,
+                     seen.get("tokens", "unknown"), {True: "yes", False: "no"}.get(seen.get("cut_off"), "unknown"))
+        return read_answers(answers, len(pairs))
 
-    def _ask(self, prompt, message, timeout):
+    def _ask(self, prompt, message, timeout, pairs_hook=None, seen=None, **options):
+        """The JSON object the model answers. `seen` receives how long the answer was and whether the limit cut it off."""
         body = {
             "temperature": 0.2,
             **self.extra_body,
@@ -192,10 +205,17 @@ class Extractor:
                 {"role": "system", "content": prompt},
                 {"role": "user", "content": message},
             ],
+            **options,
         }
         response = httpx.post(self.url, headers={"Authorization": f"Bearer {self.api_key}"}, json=body, timeout=timeout)
         response.raise_for_status()
-        return parse_json_object(response.json()["choices"][0]["message"]["content"])
+        reply = response.json()
+        choice, cut_off = reply["choices"][0], reply["choices"][0].get("finish_reason") == "length"
+        if seen is not None:
+            seen.update(tokens=(reply.get("usage") or {}).get("completion_tokens", "unknown"), cut_off=cut_off)
+        if cut_off and "max_tokens" in options:  # what is there may look complete, so none of it counts
+            raise ValueError("the answer was cut off")
+        return parse_json_object(choice["message"]["content"], pairs_hook)
 
 
 def shares_a_telling_word(new, old):
@@ -256,7 +276,7 @@ def parse_extra_body(value):
     return parsed
 
 
-def parse_json_object(content):
+def parse_json_object(content, pairs_hook=None):
     """Parse a JSON object reply, tolerating a Markdown code fence or surrounding prose.
 
     Some OpenAI-compatible servers (for example llama.cpp with certain chat
@@ -266,17 +286,17 @@ def parse_json_object(content):
         raise ValueError("provider returned no text content")
     text = content.strip()
     try:
-        return json.loads(text)
+        return json.loads(text, object_pairs_hook=pairs_hook)
     except json.JSONDecodeError:
         pass
     if text.startswith("```"):
         body = text.split("\n", 1)[1] if "\n" in text else ""
         body = body.rsplit("```", 1)[0]
         try:
-            return json.loads(body)
+            return json.loads(body, object_pairs_hook=pairs_hook)
         except json.JSONDecodeError:
             pass
     start, end = text.find("{"), text.rfind("}")
     if start != -1 and end > start:
-        return json.loads(text[start : end + 1])
+        return json.loads(text[start : end + 1], object_pairs_hook=pairs_hook)
     raise ValueError("provider did not return a JSON object")

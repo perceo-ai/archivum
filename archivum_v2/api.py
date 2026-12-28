@@ -23,7 +23,7 @@ from .knowledge_map import KnowledgeMap, fact_versions, topic_facts
 from .memory import DEFAULT_SCOPE, DEFAULT_USER, Memory, NotYourClaim, SourceConflict, canonical_repo, is_record
 from .oauth import agent_name, consent_page, create_remote_mcp
 from .records import Records
-from .replacing import CHECKS_PER_PIECE, moment
+from .replacing import CHECKS_PER_PIECE, CHECKS_PER_REQUEST, moment
 from .search import Embedder
 from .transcripts import Transcripts, parse_audiences
 from .turns import TurnTickets
@@ -272,18 +272,19 @@ def confirm_replacements(memory, extractor, source_id, facts, end):
         return None
     proposed = memory.replaceable(source_id, facts, end)  # only these cost a request
     asked, reasons = proposed[:CHECKS_PER_PIECE], [None] * len(facts)
-    if asked:
+    for start in range(0, len(asked), CHECKS_PER_REQUEST):
+        group = asked[start:start + CHECKS_PER_REQUEST]
         pairs = [{"old": old["text"], "old_date": old["occurred_at"], "new": facts[index]["text"], "new_date": facts[index].get("occurred_at")}
-                 for index, old in asked]
+                 for index, old in group]
         started, failure = time.monotonic(), None
         try:
-            for (index, _), reason in zip(asked, confirm(pairs)):
+            for (index, _), reason in zip(group, confirm(pairs)):
                 reasons[index] = reason
         except Exception as error:  # the new facts matter more than what they replace: store them, keep the old
             failure = type(error).__name__
             log.warning("replacement check failed: %s", failure)
         try:
-            memory.count_check(len(pairs), sum(map(bool, reasons)), time.monotonic() - started, failure)
+            memory.count_check(len(pairs), sum(bool(reasons[index]) for index, _ in group), time.monotonic() - started, failure)
         except Exception as error:  # only a measurement: never repeat an extraction for it
             log.warning("replacement check not recorded: %s", type(error).__name__)
     for fact, reason in zip(facts, reasons):

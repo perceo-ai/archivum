@@ -9,7 +9,7 @@ from browser import Device, chromium, serve
 from archivum_v2.api import create_app, process_pending
 from archivum_v2.extraction import Extractor
 from archivum_v2.memory import Memory
-from archivum_v2.replacing import CHECK_PROMPT, happened_order, is_later, read_answers, session_times
+from archivum_v2.replacing import CHECK_PROMPT, happened_order, is_later, may_be_past, read_answers, session_times
 
 OLD = {"text": "The tide app runs on basalt", "topic": "machine:basalt:tide-app", "occurred_at": "2026-03-04"}
 NEW = {"text": "The tide app runs on juniper", "topic": "project:tide:host", "occurred_at": "2026-03-04"}
@@ -143,12 +143,55 @@ def test_deleting_a_source_deletes_the_reason_and_restores_the_older_fact(memory
 
 
 def test_an_answer_must_name_both_facts_and_give_a_reason():
-    good = {"n": 1, "old": "tide app on basalt", "new": "tide app on juniper", "why": "It moved.", "replaces": True}
+    good = {"n": 1, "old": "tide app on basalt", "new": "tide app on juniper", "lost": [], "why": "It moved.", "replaces": True}
     assert read_answers({"answers": [good]}, 1) == ["Old: tide app on basalt. New: tide app on juniper. It moved."]
-    for change in ({"old": ""}, {"new": None}, {"why": " "}, {"replaces": False}, {"replaces": "true"}, {"n": 2}, {"n": "1"}):
-        assert read_answers({"answers": [{**good, **change}]}, 1) == [None]
+    for change in ({"old": ""}, {"new": None}, {"why": " "}, {"lost": None}, {"lost": ""}, {"replaces": "true"}, {"n": 2}, {"n": "1"}):
+        assert read_answers({"answers": [{**good, **change}]}, 1) == [None]  # no readable answer
+    for change in ({"lost": ["at most 2 GB each"]}, {"lost": [""]}, {"replaces": False}, {"replaces": False, "lost": None, "old": 5}):
+        assert read_answers({"answers": [{**good, **change}]}, 1) == [""]  # both facts stay
     assert read_answers({"answers": [good, {**good, "replaces": False}]}, 1) == [None]
+    assert read_answers({"answers": [{name: value for name, value in good.items() if name != "lost"}]}, 1) == [None]
     assert read_answers({"answers": [good]}, 2) == ["Old: tide app on basalt. New: tide app on juniper. It moved.", None]
+
+
+def test_a_name_in_parts_is_read_as_text():
+    parts = {"n": 1, "old": {"subject": "Tide app", "property": "runs on basalt"}, "new": "tide app on juniper", "lost": [], "why": "It moved.", "replaces": True}
+    assert read_answers({"answers": [parts]}, 1) == ["Old: Tide app: runs on basalt. New: tide app on juniper. It moved."]
+    for unclear in ({}, {"subject": ""}, {"subject": "Tide app", "port": 8600}, ["Tide app"]):
+        assert read_answers({"answers": [{**parts, "old": unclear}]}, 1) == [None]
+
+
+@pytest.mark.parametrize("fence", ["{}", "```json\n{}\n```", "Here it is: {}"])
+def test_an_answer_that_gives_a_name_twice_is_not_read(monkeypatch, fence):
+    first = '{"n": 1, "old": "a", "new": "b", "lost": ["at most 2 GB each"], "lost": [], "why": "It moved.", "replaces": true}'
+    second = '{"n": 2, "old": "c", "new": "d", "lost": [], "why": "It moved.", "replaces": true}'
+    content = fence.replace("{}", '{"answers": [' + first + ", " + second + "]}")
+    monkeypatch.setattr(httpx, "post", lambda url, **kwargs: httpx.Response(200, json={"choices": [{"message": {"content": content}}]}, request=httpx.Request("POST", url)))
+    pair = {"old": "a", "old_date": None, "new": "b", "new_date": None}
+    assert Extractor("https://provider.example/v1", "test", "model").confirm([pair, pair]) == [None, "Old: c. New: d. It moved."]
+
+
+def test_many_replacements_are_asked_in_small_requests_and_a_failure_keeps_only_its_own(memory):
+    olds = [{**OLD, "text": f"Boat {n} lies at pier {n}", "topic": f"project:boat-{n}:pier"} for n in range(11)]
+    news = [{**NEW, "text": f"Boat {n} lies at the new quay", "topic": f"project:boat-{n}:quay"} for n in range(11)]
+
+    class Many(Model):
+        def __call__(self, text, candidates):
+            known = {fact["text"]: fact["id"] for fact in candidates}
+            return [{**new, "supersedes": known[old["text"]]} for old, new in zip(olds, news)]
+
+        def confirm(self, pairs):
+            self.asked.append(len(pairs))
+            if len(self.asked) == 2:
+                raise httpx.ReadTimeout("slow")
+            return ["It moved."] * len(pairs)
+    memory.apply(memory.capture("claude", "old", session("2026-03-04T09:00:00Z")), olds)
+    model = add(memory, "new", "2026-03-04T18:00:00Z", Many(NEW))
+    assert model.asked == [4, 4, 2]  # ten at most; the eleventh keeps both facts
+    left = {fact["text"] for fact in memory.recall(limit=50)} & {old["text"] for old in olds}
+    assert left == {olds[n]["text"] for n in (4, 5, 6, 7, 10)}
+    with memory.connect() as database:
+        assert [tuple(row) for row in database.execute("SELECT pairs, approved, error FROM replacement_checks")] == [(4, 4, None), (4, 0, "ReadTimeout"), (2, 2, None)]
 
 
 def test_the_check_sends_only_the_two_facts(monkeypatch):
@@ -284,8 +327,29 @@ def test_restating_a_fact_needs_no_question(memory):
 
 def test_the_question_covers_facts_that_say_two_things_and_gives_the_dates(memory):
     assert "says something else" in CHECK_PROMPT and "plan" in CHECK_PROMPT
-    model = replace(memory, new={**NEW, "occurred_at": None})
-    assert model.asked == [[{"old": OLD["text"], "old_date": "2026-03-04", "new": NEW["text"], "new_date": None}]]
+    now = {"text": "The tide app now runs on juniper", "topic": NEW["topic"], "occurred_at": None}
+    model = replace(memory, new=now)
+    assert model.asked == [[{"old": OLD["text"], "old_date": "2026-03-04", "new": now["text"], "new_date": None}]]
+    assert current(memory) == {now["text"]}
+
+
+@pytest.mark.parametrize("topic", [NEW["topic"], OLD["topic"]])
+def test_a_fact_without_a_date_that_may_be_about_the_past_never_replaces_and_is_not_asked_about(memory, topic):
+    assert replace(memory, new={**NEW, "topic": topic, "occurred_at": None}).asked == []
+    assert current(memory) == {OLD["text"], NEW["text"]}
+
+
+@pytest.mark.parametrize("text, date, past", [
+    ("The tide app runs on juniper", None, True),
+    ("The tide app runs on juniper", "2026-03-04", False),
+    ("The tide app no longer runs on basalt", None, False),
+    ("Now the tide app runs on juniper", None, False),
+    ("The tide app ran on juniper until now", None, True),
+    ("The tide app is known to run on juniper", None, True),
+    ("The tide app runs on juniper", "some day", True),
+])
+def test_which_facts_may_be_about_the_past(text, date, past):
+    assert may_be_past(text, date) is past
 
 
 def test_each_question_is_counted_without_its_content(memory):
@@ -305,6 +369,13 @@ def test_a_failed_duration_record_does_not_lose_the_extraction(memory, monkeypat
     replace(memory)
     assert current(memory) == {NEW["text"]}  # stored and replaced, from the first and only extraction
     assert "replacement check not recorded: OperationalError" in caplog.text
+
+
+def test_the_question_asks_for_a_verdict_in_every_answer_and_one_without_it_is_not_read():
+    assert "ends with replaces, also when it is false" in CHECK_PROMPT
+    answer = {"n": 1, "old": "The tide app on basalt", "new": "The tide app on juniper", "lost": [], "why": "It moved."}
+    assert read_answers({"answers": [answer]}, 1) == [None]
+    assert read_answers({"answers": [{**answer, "replaces": False}]}, 1) == [""]
 
 
 def test_a_restored_fact_stays_protected_when_only_its_newer_copy_is_left(memory):
@@ -383,3 +454,57 @@ def test_an_undo_shows_a_statement_once_when_its_copy_replaced_something_itself(
     assert shown(memory) == sorted([OLD["text"], NEW["text"]])
     memory.undo_replacement(next(fact["id"] for fact in memory.history() if fact["text"] == NEW["text"]))
     assert shown(memory) == sorted([OLD["text"], NEW["text"]])
+
+
+def answered(monkeypatch, content, finish="stop", tokens=42):
+    sent = []
+    def post(url, **kwargs):
+        sent.append(kwargs["json"])
+        reply = {"choices": [{"finish_reason": finish, "message": {"content": content}}], "usage": {"completion_tokens": tokens}}
+        return httpx.Response(200, json=reply, request=httpx.Request("POST", url))
+    monkeypatch.setattr(httpx, "post", post)
+    return sent
+
+
+PAIR = {"old": "The tide app runs on basalt", "old_date": "2026-03-04", "new": "The tide app runs on juniper", "new_date": "2026-03-05"}
+YES = {"n": 1, "old": "a", "new": "b", "lost": [], "why": "It moved.", "replaces": True}
+
+
+def test_the_model_server_gets_the_exact_format_and_a_length_limit(monkeypatch):
+    sent = answered(monkeypatch, json.dumps({"answers": [YES, {**YES, "n": 2}]}))
+    assert Extractor("https://provider.example/v1", "key", "model", {"max_tokens": 9}).confirm([PAIR, PAIR]) == ["Old: a. New: b. It moved."] * 2
+    schema = sent[0]["response_format"]["json_schema"]["schema"]["properties"]["answers"]
+    assert schema["minItems"] == schema["maxItems"] == 2 and schema["items"]["required"] == list(YES)
+    assert sent[0]["max_tokens"] == 1000
+
+
+def test_an_answer_that_was_cut_off_is_no_answer_even_if_it_can_be_read(monkeypatch):
+    answered(monkeypatch, json.dumps({"answers": [YES]}), finish="length")
+    with pytest.raises(ValueError, match="cut off"):
+        Extractor("https://provider.example/v1", "key", "model").confirm([PAIR])
+
+
+def test_a_cut_off_answer_keeps_both_facts_and_is_counted_as_failed(memory, monkeypatch):
+    answered(monkeypatch, json.dumps({"answers": [YES]}), finish="length")
+    model = Proposes(NEW, OLD["text"])
+    model.confirm = Extractor("https://provider.example/v1", "key", "model").confirm
+    add(memory, "old", "2026-03-04T09:00:00Z", Proposes(OLD, None))
+    add(memory, "new", "2026-03-04T10:00:00Z", model)
+    assert current(memory) == {OLD["text"], NEW["text"]}
+    with memory.connect() as database:
+        assert [tuple(row) for row in database.execute("SELECT approved, error FROM replacement_checks")] == [(0, "ValueError")]
+
+
+def test_each_request_logs_its_size_but_not_its_content(monkeypatch, caplog):
+    caplog.set_level("INFO", logger="archivum")
+    extractor = Extractor("https://provider.example/v1", "key", "model")
+    answered(monkeypatch, json.dumps({"answers": [YES]}))
+    extractor.confirm([PAIR])
+    answered(monkeypatch, "{", finish="length", tokens=550)
+    with pytest.raises(ValueError):
+        extractor.confirm([PAIR])
+    monkeypatch.setattr(httpx, "post", lambda url, **kwargs: (_ for _ in ()).throw(httpx.ReadTimeout("slow")))
+    with pytest.raises(httpx.ReadTimeout):
+        extractor.confirm([PAIR])
+    assert [line.split(" s, ")[1] for line in caplog.messages] == ["42 tokens, cut off: no", "550 tokens, cut off: yes", "unknown tokens, cut off: unknown"]
+    assert "tide" not in caplog.text and "moved" not in caplog.text
