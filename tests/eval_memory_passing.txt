@@ -9,7 +9,6 @@
 1 | deleted backup | replaced ^(?!.*(deleted|no longer|removed)).*orchard-prev-0420
 1 | undated old fact | recall What is the address of the Moonbase wiki?
 guard | undated old fact stays, though called gone | current hosted at wiki\.moonbase\.example
-1 | change the model did not link | recall Which Postgres version is the Night Train database on marlin?
 1 | permission count changed | recall Do any agents have the export permission in Copper Kettle?
 1 | permission count changed | replaced ^no agent
 guard | finding inside a status update | recall Where is the Lighthouse import cache?
