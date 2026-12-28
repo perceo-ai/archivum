@@ -22,6 +22,7 @@ from .fact_labels import ordered
 from .knowledge_map import KnowledgeMap, fact_versions, topic_facts
 from .memory import DEFAULT_SCOPE, DEFAULT_USER, Memory, NotYourClaim, SourceConflict, canonical_repo, is_record
 from .oauth import agent_name, consent_page, create_remote_mcp
+from .quotes import checked, is_mixed, named
 from .reading_order import MAX_FAILURES, ReadingOrder, waiting_counts
 from .records import Records
 from .replacing import CHECKS_PER_PIECE, CHECKS_PER_REQUEST, STAMP, moment
@@ -207,13 +208,16 @@ def process_pending(memory, extractor, company_provider_approved=False):
                 if scope_id != DEFAULT_SCOPE and hasattr(extractor, "with_context")
                 else extractor
             )
+            mixed = scope_id == DEFAULT_SCOPE and getattr(extractor, "quotes", False) and is_mixed(text, end, memory.managers)
+            if mixed:
+                active_extractor = extractor.with_writers(named(text, start, end, memory.managers))
             candidates = memory.candidates(piece, scope_id=scope_id)
             facts = active_extractor(piece, candidates)
             answered = True
             if scope_id == DEFAULT_SCOPE:
                 memory.mark_put_together(facts, text[:end], candidates)  # before a sender's name is added
                 known = {fact["text"].lower(): fact["id"] for fact in candidates}
-                facts = credited(facts, text, end, memory.managers, lambda stated: memory.owner_may_have_said(known.get(stated.lower())))
+                facts = (checked if mixed else credited)(facts, text, end, memory.managers, lambda stated: memory.owner_may_have_said(known.get(stated.lower())))
             reasons, replaced_by = confirm_replacements(memory, extractor, source["id"], facts, end) if scope_id == DEFAULT_SCOPE else (None, None)
             memory.apply(source["id"], facts, processed=end, scope_id=scope_id, reasons=reasons, replaced_by=replaced_by)
             if end >= len(text):
@@ -1016,6 +1020,7 @@ def create_default_app():
         os.environ.get("ARCHIVUM_LLM_MODEL", ""),
         parse_extra_body(os.environ.get("ARCHIVUM_LLM_EXTRA_BODY", "")),
         labels=os.environ.get("ARCHIVUM_FACT_LABELS") == "1",
+        quotes=os.environ.get("ARCHIVUM_OWNER_QUOTES") == "1",
     )
     memory = Memory(database)
     if os.environ.get("ARCHIVUM_EMBED_MODEL"):

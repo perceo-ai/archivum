@@ -163,3 +163,27 @@ def test_the_second_question_alone_is_asked_only_where_it_decides():
     assert eval_memory.judge_pairs(judge, 4, second=True) is True
     assert asked and all(pair["replaces"] or pair["left"] in pair["old"] for pair in asked)
     assert len(asked) < sum(not eval_memory.may_be_past(pair["new"], pair["new_date"]) for pair in PAIRS)
+
+
+def test_labels_and_the_owners_words_are_measured(template, tmp_path):
+    """A stand-in for the model: it labels, sees the writers of a mixed text, and quotes the owner once."""
+    class Model:
+        quotes, shown = True, None
+
+        def with_writers(self, shown):
+            other = Model()
+            other.shown = shown
+            return other
+
+        def __call__(self, text, candidates):
+            assert "Willow (not the owner): " in self.shown
+            return [{"text": "The owner wants tea at four.", "label": "rule", "quote": "tea at four"}, {"text": "The owner wants no pushes.", "label": "state"}]
+    cases = [{"name": "mixed", "goal": 2, "sessions": [{"at": "2026-08-01T10:00:00Z", "turns": [
+        ["user", "From Willow (agent manager). No pushes."], ["assistant", "Yes."], ["user", "i want tea at four"]], "reply": []}],
+        "checks": [{"label": "tea at four", "accepted": ["rule"]}, {"label": "no pushes", "accepted": ["rule"]}, {"fact": "^According to .*Willow.*no pushes"}, {"fact": "^The owner wants tea"}]}]
+    live = eval_memory.Timed(Model())
+    saved = []
+    rows, failed, _ = eval_memory.evaluate(template, tmp_path, cases, live=live, save=saved.append)
+    assert not failed and [row["passed"] for row in rows] == [True, False, True, True] and len(live.seconds) == 1
+    assert saved[0]["model"][0][1]["text"] == "The owner wants no pushes." and len(saved[0]["seconds"]) == 1
+    assert {(fact["text"].startswith("According to"), fact["label"]) for fact in saved[0]["stored"]} == {(False, "rule"), (True, "state")}

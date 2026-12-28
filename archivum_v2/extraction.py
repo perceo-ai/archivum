@@ -7,6 +7,7 @@ import httpx
 
 from .automatic import is_automatic
 from .fact_labels import PROMPT as LABEL_PROMPT, label_of
+from .quotes import PROMPT as QUOTE_PROMPT
 from .replacing import (CHECK_PROMPT, LOST_PROMPT, answer_format, answer_limit, check_message, lost_format, moment, once, read_answers,
                         read_lost, session_times)
 from .search import words
@@ -109,7 +110,7 @@ CANDIDATE_FIELDS = ("id", "text", "topic", "occurred_at")
 
 
 class Extractor:
-    def __init__(self, base_url, api_key, model, extra_body=None, source_context=None, labels=False):
+    def __init__(self, base_url, api_key, model, extra_body=None, source_context=None, labels=False, quotes=False):
         if not base_url or not api_key or not model:
             raise ValueError("LLM base URL, API key and model are required")
         if extra_body is not None and not isinstance(extra_body, dict):
@@ -120,6 +121,7 @@ class Extractor:
         self.extra_body = extra_body or {}
         self.source_context = clean_source_context(source_context)
         self.labels = labels  # whether private facts get a label, see fact_labels
+        self.quotes, self.shown = quotes, None  # whether to ask for the owner's words, see quotes
 
     def with_context(self, source_context):
         extract = Extractor.__new__(Extractor)
@@ -128,7 +130,13 @@ class Extractor:
         extract.model = self.model
         extract.extra_body = self.extra_body
         extract.source_context = clean_source_context(source_context)
-        extract.labels = self.labels
+        extract.labels, extract.quotes, extract.shown = self.labels, self.quotes, None
+        return extract
+
+    def with_writers(self, shown):
+        """For a text in which not only the owner speaks: `shown` is the piece as the model sees it, with who wrote each message."""
+        extract = self.with_context(None)
+        extract.shown = shown
         return extract
 
     def __call__(self, text, candidates):
@@ -166,8 +174,8 @@ class Extractor:
         labels = {f"k{n}": candidate for n, candidate in enumerate(candidates, start=1)}
         known = [{"id": label, **{field: fact[field] for field in ("text", "topic", "occurred_at") if fact.get(field)}}
                  for label, fact in labels.items()]
-        prompt = PRIVATE_PROMPT + (AUTOMATIC_RULE if is_automatic(text) else "") + (LABEL_PROMPT if self.labels else "")
-        items = self._ask(prompt, json.dumps({"existing_facts": known, "source": text}) + "\n\n" + REMINDER, timeout=120)["facts"]
+        prompt = PRIVATE_PROMPT + (AUTOMATIC_RULE if is_automatic(text) else "") + (LABEL_PROMPT if self.labels else "") + (QUOTE_PROMPT if self.shown else "")
+        items = self._ask(prompt, json.dumps({"existing_facts": known, "source": self.shown or text}) + "\n\n" + REMINDER, timeout=120)["facts"]
         if not isinstance(items, list):
             raise ValueError("provider did not return a fact list")
         times, facts = session_times(text), []
@@ -177,6 +185,8 @@ class Extractor:
             fact = {"text": item["f"], "topic": normalize_topic(item.get("t")), "occurred_at": valid_date(item.get("d")), "supersedes": None}
             if self.labels:
                 fact["label"] = label_of(item.get("c"))
+            if self.shown:
+                fact["quote"] = item.get("q")
             happened = moment(fact["occurred_at"])
             if times and happened and happened.date() > times[1].date():
                 fact["occurred_at"] = times[1].date().isoformat()  # a due date or a plan: the fact is from the day it was said

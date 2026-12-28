@@ -40,7 +40,7 @@ from archivum_v2.search import Embedder  # noqa: E402
 
 CASES = ROOT / "docs" / "v2" / "eval" / "memory_cases.json"
 PAIRS = CASES.with_name("replacement_pairs.json")
-KINDS = ("recall", "brief", "replaced", "history", "current", "fact", "no_fact")
+KINDS = ("recall", "brief", "replaced", "history", "current", "fact", "no_fact", "label")
 WORDING = ("fact", "no_fact")  # checks on what the model wrote
 
 
@@ -85,9 +85,19 @@ class Timed:
     def __init__(self, extract):
         self.extract, self.seconds, self.checks, self.characters = extract, [], [], 0
         self.first_yes, self.named = set(), {}
+        self.quotes, self.answers = getattr(extract, "quotes", False), []
         if hasattr(extract, "lost"):
             self.approve, self.find_lost = extract.approved, extract.lost
             extract.approved, extract.lost = self.approved, self.lost
+
+    def with_writers(self, shown):
+        """The same extractor for one text in which several people speak, counted here too."""
+        extract = self.extract.with_writers(shown)
+
+        def call(text, candidates):
+            self.characters += len(shown) + sum(len(c["text"]) for c in candidates)
+            return self.answered(extract, text, candidates)
+        return call
 
     def approved(self, pairs):
         """What the first question approves, to see how much the second one stops."""
@@ -109,7 +119,12 @@ class Timed:
 
     def __call__(self, text, candidates):
         self.characters += len(text) + sum(len(c["text"]) for c in candidates)
-        return self.timed(self.seconds, self.extract, text, candidates)
+        return self.answered(self.extract, text, candidates)
+
+    def answered(self, extract, text, candidates):
+        facts = self.timed(self.seconds, extract, text, candidates)
+        self.answers.append(json.loads(json.dumps(facts)))  # as the model gave them: later steps change these
+        return facts
 
     def confirm(self, pairs):
         return self.timed(self.checks, self.extract.confirm, pairs)
@@ -121,12 +136,12 @@ def store(memory, name, session, live=None):
         if found:
             memory.correct(found[0]["id"], session["text"])
         return
-    extractor = live if live and not session.get("scripted") else Scripted(session["reply"])
+    extractor = live if live and not session.get("scripted") else Scripted(session.get("reply", []))
     memory.capture("claude", name, session_text(session))
     process_pending(memory, extractor)
     if memory.pending():
         raise NotProcessed(memory.pending()[0]["error"])
-    wanted = sum("replaces" in fact for fact in session["reply"])
+    wanted = sum("replaces" in fact for fact in session.get("reply", []))
     if isinstance(extractor, Scripted) and not live and extractor.linked != wanted:
         raise ValueError(f"{name} never proposed its replacement, so its checks would prove nothing")
 
@@ -156,11 +171,15 @@ def run_check(memory, check):
         if left:
             return False, left[0]
         return any(fact["external_id"].startswith("case/") for fact in everything), "nothing stored from the session"
+    if "label" in check:  # every current fact that matches has one of the accepted labels
+        found = [fact for fact in everything if fact["id"] not in replaced and matches(check["label"], fact["text"])]
+        labels = memory.labels(fact["id"] for fact in found)
+        return bool(found) and all(labels.get(fact["id"]) in check["accepted"] for fact in found), ", ".join(f"{labels.get(fact['id'])}: {fact['text']}" for fact in found) or "no such fact"
     pattern = check.get("current") or check["fact"]
     return any(matches(pattern, text) for text in current), "no such fact"
 
 
-def evaluate(template, folder, cases, live=None, seconds=None):
+def evaluate(template, folder, cases, live=None, seconds=None, save=None):
     """Run each case on its own copy of `template`. Returns a row for each check and the cases that failed or were left out."""
     rows, failed, left_out, started = [], {}, [], time.monotonic()
     for number, case in enumerate(cases):
@@ -177,10 +196,18 @@ def evaluate(template, folder, cases, live=None, seconds=None):
                 store(memory, f"case/{step}", session, live)
         except NotProcessed as error:
             failed[case["name"]] = str(error)
+        if save and live:
+            facts = memory.history()
+            past, labels = {fact["supersedes"] for fact in facts}, memory.labels(fact["id"] for fact in facts)
+            save({"case": case["name"], "error": failed.get(case["name"]), "model": live.answers, "seconds": [round(taken, 1) for taken in live.seconds[-len(live.answers):]] if live.answers else [],
+                  "stored": [{"text": fact["text"], "label": labels.get(fact["id"]), "topic": fact["topic"], "occurred_at": fact["occurred_at"],
+                              "replaced": fact["id"] in past} for fact in facts if fact["external_id"].startswith("case/")]})
+            live.answers = []
+        if case["name"] in failed:
             continue
         if memory.embedder:
             embed_pending(memory, memory.embedder)
-        for check in case["checks"]:
+        for check in case.get("checks", []):
             kind = next(name for name in KINDS if name in check)
             passed, seen = run_check(memory, check)
             rows.append({"name": f"{case['goal']} | {case['name']} | {kind} {check[kind]}", "goal": case["goal"], "passed": passed, "seen": seen,
@@ -263,6 +290,10 @@ def main():
     parser.add_argument("--tuning", action="store_true", help="with --pairs: leave out the pairs that are held back")
     parser.add_argument("--second", action="store_true", help="with --pairs: ask only what would be lost, about the pairs where that decides")
     parser.add_argument("--pause", type=float, default=0, help="with --pairs: seconds between requests")
+    parser.add_argument("--labels", action="store_true", help="with --live: ask for the kind of each fact")
+    parser.add_argument("--quotes", action="store_true", help="with --live: ask for the owner's words behind each rule of theirs")
+    parser.add_argument("--file", type=Path, default=CASES, help="another file with cases")
+    parser.add_argument("--save", type=Path, help="with --live: add what the model answered and what was stored to this file, one line for each case")
     parser.add_argument("--goals", help="only these, such as 1,guard")
     parser.add_argument("--case", help="only cases whose name contains this")
     parser.add_argument("--seconds", type=float, help="start no further case after this long")
@@ -270,7 +301,7 @@ def main():
     parser.add_argument("--verbose", action="store_true", help="also show what each failed check saw")
     parser.add_argument("--passing", action="store_true", help="print only the names of passing checks, as tests/eval_memory_passing.txt lists them")
     args = parser.parse_args()
-    cases, live = json.loads(CASES.read_text()), None
+    cases, live = json.loads(args.file.read_text()), None
     if args.goals:
         cases = [case for case in cases if str(case["goal"]) in args.goals.split(",")]
     if args.case:
@@ -288,10 +319,14 @@ def main():
         template = new_template(folder, args.filler)
         if args.live:
             url, key = os.environ["ARCHIVUM_LLM_BASE_URL"], os.environ["ARCHIVUM_LLM_API_KEY"]
-            live = Timed(Extractor(url, key, os.environ["ARCHIVUM_LLM_MODEL"], parse_extra_body(os.environ.get("ARCHIVUM_LLM_EXTRA_BODY"))))
+            live = Timed(Extractor(url, key, os.environ["ARCHIVUM_LLM_MODEL"], parse_extra_body(os.environ.get("ARCHIVUM_LLM_EXTRA_BODY")),
+                                   labels=args.labels, quotes=args.quotes))
             template.attach_embedder(Embedder(url, key, os.environ["ARCHIVUM_EMBED_MODEL"], timeout=5.0))
             embed_pending(template, template.embedder)  # once; every case copies it
-        rows, failed, left_out = evaluate(template, folder, cases, live, args.seconds)
+        def save(result):
+            with args.save.open("a") as file:
+                file.write(json.dumps(result, ensure_ascii=False) + "\n")
+        rows, failed, left_out = evaluate(template, folder, cases, live, args.seconds, save if args.save else None)
     if args.passing:
         print("\n".join(row["name"] for row in rows if row["counted"] and row["passed"]))
         return
