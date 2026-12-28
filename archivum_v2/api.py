@@ -207,8 +207,10 @@ def process_pending(memory, extractor, company_provider_approved=False):
                 else extractor
             )
             candidates = memory.candidates(piece, scope_id=scope_id)
-            facts = active_extractor(piece, candidates)
-            answered = True
+            facts = []
+            if piece.strip():  # else it held only what the model does not get
+                facts = active_extractor(piece, candidates)
+                answered = True
             if scope_id == DEFAULT_SCOPE:
                 memory.mark_put_together(facts, text[:end], candidates)  # before a sender's name is added
                 known = {fact["text"].lower(): fact["id"] for fact in candidates}

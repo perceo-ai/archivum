@@ -32,7 +32,7 @@ AROUND = re.compile(
 SENT = re.compile(r"\[Archductor\] Sent (?:by|automatically)[^\n]*\n+")
 
 # What Archductor adds below the prompt of a schedule. Its "Do not merge anything" is nobody's rule.
-SCHEDULED = re.compile(r'\n---\nThis message was sent by the schedule "[^\n]*\(Archductor schedule run \d+\)$', re.MULTILINE)
+SCHEDULED = re.compile(r'(?:\n|(?<=<command-args>))---\nThis message was sent by the schedule "[^\n]*\(Archductor schedule run \d+\)$', re.MULTILINE)
 
 
 def to_read(text, start, end):
