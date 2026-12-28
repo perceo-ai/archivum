@@ -6,13 +6,17 @@ MESSAGE = re.compile(r"^\[\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z\] (user|assista
 # Anything that may be a person's message. One that is not written exactly as above leaves the turn in doubt.
 PERSON = re.compile(r"^(?:\[[^\]\n]{1,40}\] )?user:", re.MULTILINE)
 # Whole messages, word for word and line for line: with anything before, after or changed, a person may have written it.
+LINE = r"[^\n\r\v\f\x1c-\x1e\x85\u2028\u2029]*"
 AUTOMATIC = re.compile(
-    r"(?:\[Archductor\] Sent automatically\n{1,2})?(?:"  # newer versions of Archductor put this line above
     r"\[Archductor watch\] Your monitored chats changed:\n"
-    r"(?:- \S+ · chat \"[^\n\r\v\f\x1c-\x1e\x85\u2028\u2029]*\" \(#\d+\) (?:finished its turn|is waiting for input)\n)+"
+    rf"(?:- \S+ · chat (?:\"{LINE}\" )?\(#\d+\) (?:finished its turn|is waiting for input|looks stalled \(no progress for \d+\+ min(?:, in {LINE})?\)|failed(?:: {LINE})?)"
+    r"(?: \(context \d+% full\))?\n)+"
     r"Read what happened \(`archductor chat <workspace> --thread <id> --tail \d+`\), act if something needs nudging, and tell me briefly what matters\."
-    r"|\[Archductor watch\] Your targets changed\. You now monitor:\n(?:- workspace \S+ \(all chats\)\n)+"
-    r"Take a quick look at their current state and tell me briefly where each stands\.)")
+    r"|\[Archductor watch\] Your targets changed\. You now monitor:\n(?:- (?:workspace )?\S+(?: \(all chats\))?\n)+"
+    r"Take a quick look at their current state and tell me briefly where each stands\."
+    r"|\[Archductor watch\] You are no longer monitoring anything\."
+    # Below Archductor's own line it is certainly a watch update, also with a repository's general prompt in between.
+    r"|\[Archductor\] Sent automatically\n(?:.*\n)?\[Archductor watch\] .*", re.DOTALL)
 
 
 # What the harness puts around messages of other agents and of background tasks. A message made of nothing else has no typed words.
