@@ -8,7 +8,7 @@ from browser import Device, chromium, serve
 from archivum_v2.api import create_app, process_pending
 from archivum_v2.extraction import Extractor
 from archivum_v2.memory import Memory
-from archivum_v2.replacing import happened_order, is_later, read_answers, session_times
+from archivum_v2.replacing import CHECK_PROMPT, happened_order, is_later, read_answers, session_times
 
 OLD = {"text": "The tide app runs on basalt", "topic": "machine:basalt:tide-app", "occurred_at": "2026-03-04"}
 NEW = {"text": "The tide app runs on juniper", "topic": "project:tide:host", "occurred_at": "2026-03-04"}
@@ -58,7 +58,7 @@ def replace(memory, old_at="2026-03-04T09:00:00Z", new_at="2026-03-04T18:00:00Z"
 def test_a_later_fact_replaces_one_with_another_topic_on_the_same_day(memory):
     model = replace(memory)
     assert current(memory) == {NEW["text"]}
-    assert model.asked == [[(OLD["text"], NEW["text"])]]
+    assert [[(pair["old"], pair["new"]) for pair in pairs] for pairs in model.asked] == [[(OLD["text"], NEW["text"])]]
     kept = {fact["text"]: fact for fact in memory.history()}
     assert kept[NEW["text"]]["supersedes"] == kept[OLD["text"]]["id"]
     assert kept[NEW["text"]]["replaced_because"] == "It moved."
@@ -157,9 +157,9 @@ def test_the_check_sends_only_the_two_facts(monkeypatch):
         sent.append(kwargs)
         return httpx.Response(200, json={"choices": [{"message": {"content": '{"answers": []}'}}]}, request=httpx.Request("POST", url))
     monkeypatch.setattr(httpx, "post", post)
-    assert Extractor("https://provider.example/v1", "key", "model").confirm([("old text", "new text")]) == [None]
+    assert Extractor("https://provider.example/v1", "key", "model").confirm([{"old": "old text", "old_date": "2026-03-04", "new": "new text", "new_date": None}]) == [None]
     pairs = json.JSONDecoder().raw_decode(sent[0]["json"]["messages"][1]["content"])[0]
-    assert pairs == {"pairs": [{"n": 1, "old_fact": "old text", "new_fact": "new text"}]}
+    assert pairs == {"pairs": [{"n": 1, "old_fact": "old text", "old_date": "2026-03-04", "new_fact": "new text", "new_date": None}]}
     assert sent[0]["timeout"] == 60
 
 
@@ -190,3 +190,108 @@ def test_the_console_shows_the_reason_and_undoes_a_replacement(memory):
         page.get_by_text("Both facts are current again.").wait_for()
         assert not device.errors
     assert current(memory) == {OLD["text"], NEW["text"]}
+
+
+def stored(memory):
+    """Every fact's text with whether it is current, oldest first."""
+    everything = memory.history()[::-1]
+    replaced = {fact["supersedes"] for fact in everything}
+    return [(fact["text"], fact["id"] not in replaced) for fact in everything]
+
+
+def undo(memory):
+    memory.undo_replacement(next(fact["id"] for fact in memory.history() if fact["text"] == NEW["text"]))
+
+
+REWORDED = {**NEW, "text": "Juniper is where the tide app runs"}
+
+
+@pytest.mark.parametrize("fact, at", [
+    ({**NEW, "occurred_at": "2026-03-09"}, "2026-03-09T10:00:00Z"),
+    (REWORDED, "2026-03-04T20:00:00Z"),
+    ({**REWORDED, "topic": OLD["topic"], "occurred_at": "2026-03-09"}, "2026-03-09T10:00:00Z"),
+])
+def test_a_fact_the_owner_restored_is_never_replaced_automatically_again(memory, fact, at):
+    replace(memory)
+    undo(memory)
+    model = add(memory, "again", at, Proposes(fact, OLD["text"]))
+    assert OLD["text"] in current(memory) and fact["text"] in current(memory)
+    assert model.asked == []
+
+
+def test_a_restored_fact_stays_protected_when_restated_and_after_the_other_source_is_deleted(memory):
+    replace(memory)
+    undo(memory)
+    memory.delete_source(next(source["id"] for source in memory.sources() if source["external_id"] == "new"))
+    add(memory, "restated", "2026-03-06T10:00:00Z", Proposes({**OLD, "occurred_at": "2026-03-06"}, None))
+    add(memory, "again", "2026-03-09T10:00:00Z", Proposes({**NEW, "occurred_at": "2026-03-09"}, OLD["text"]))
+    assert current(memory) == {OLD["text"], NEW["text"]}
+
+
+class Proposes(Model):
+    """Proposes to replace the fact with this text, if it is shown."""
+
+    def __init__(self, fact, old, approve=True):
+        super().__init__(fact, approve)
+        self.old = old
+
+    def __call__(self, text, candidates):
+        return [{**self.fact, "supersedes": next((c["id"] for c in candidates if c["text"] == self.old), None)}]
+
+
+def test_a_correction_is_not_replaced_by_a_text_without_a_time(memory):
+    add(memory, "old", "2026-03-04T09:00:00Z", Model(OLD))
+    memory.correct(memory.recall()[0]["id"], "The tide app runs on marlin")
+    add(memory, "note", None, Model({**NEW, "topic": OLD["topic"], "occurred_at": "2027-06-01"}))
+    assert current(memory) == {"The tide app runs on marlin", NEW["text"]}
+
+
+def test_a_correction_repeated_by_an_undated_note_still_counts_from_when_it_was_made(memory):
+    add(memory, "old", "2026-03-04T09:00:00Z", Model(OLD))
+    memory.correct(memory.recall()[0]["id"], "The tide app runs on marlin")
+    add(memory, "note", None, Proposes({**OLD, "text": "The tide app runs on marlin"}, None))
+    add(memory, "new", "2026-03-09T18:00:00Z", Model({**NEW, "topic": OLD["topic"], "occurred_at": "2026-03-09"}))
+    assert "The tide app runs on marlin" in current(memory)
+
+
+@pytest.mark.parametrize("day", ["2026-03-04", "2026-03-09"])
+def test_an_approved_replacement_links_a_new_fact_that_is_already_stored(memory, day):
+    add(memory, "old", "2026-03-04T09:00:00Z", Proposes(OLD, None))
+    add(memory, "unlinked", "2026-03-04T10:00:00Z", Proposes(NEW, None))
+    add(memory, "linked", f"{day}T18:00:00Z", Proposes({**NEW, "occurred_at": day}, OLD["text"]))
+    assert [text for text, is_current in stored(memory) if is_current] == [NEW["text"]]
+    kept = next(fact for fact in memory.history() if fact["replaced_because"])
+    assert kept["replaced_because"] == "It moved."
+    memory.undo_replacement(kept["id"])
+    assert sorted(text for text, is_current in stored(memory) if is_current) == sorted([OLD["text"], NEW["text"]])
+
+
+def test_a_stored_fact_that_already_replaced_another_keeps_the_second_one(memory):
+    other = {**OLD, "text": "The tide app is hosted by Quillcloud", "topic": "service:quillcloud:tide-app"}
+    add(memory, "old", "2026-03-04T09:00:00Z", Proposes(OLD, None))
+    add(memory, "other", "2026-03-04T09:30:00Z", Proposes(other, None))
+    add(memory, "new", "2026-03-04T10:00:00Z", Proposes(NEW, OLD["text"]))
+    add(memory, "again", "2026-03-09T10:00:00Z", Proposes({**NEW, "occurred_at": "2026-03-09"}, other["text"]))
+    assert sorted(text for text, is_current in stored(memory) if is_current) == sorted([other["text"], NEW["text"]])
+
+
+def test_restating_a_fact_needs_no_question(memory):
+    add(memory, "old", "2026-03-04T09:00:00Z", Model(OLD))
+    assert add(memory, "again", "2026-03-09T09:00:00Z", Model({**OLD, "occurred_at": "2026-03-09"})).asked == []
+    assert current(memory) == {OLD["text"]}
+
+
+def test_the_question_covers_facts_that_say_two_things_and_gives_the_dates(memory):
+    assert "says something else" in CHECK_PROMPT and "plan" in CHECK_PROMPT
+    model = replace(memory, new={**NEW, "occurred_at": None})
+    assert model.asked == [[{"old": OLD["text"], "old_date": "2026-03-04", "new": NEW["text"], "new_date": None}]]
+
+
+def test_each_question_is_counted_without_its_content(memory):
+    replace(memory)
+    replace_failed = Proposes({**OLD, "text": "The tide app runs on marlin", "occurred_at": "2026-03-09"}, NEW["text"], approve=httpx.ReadTimeout("slow"))
+    add(memory, "later", "2026-03-09T10:00:00Z", replace_failed)
+    with memory.connect() as database:
+        rows = [tuple(row) for row in database.execute("SELECT pairs, approved, error FROM replacement_checks ORDER BY rowid")]
+        assert all(row[0] >= 0 for row in database.execute("SELECT seconds FROM replacement_checks"))
+    assert rows == [(1, 1, None), (1, 0, "ReadTimeout")]

@@ -54,3 +54,4 @@ guard | back to an earlier version | recall Which Paper Kite version is installe
 1 | two machines under one topic | current 7\.0.*marlin
 1 | two versions side by side | current 3\.11
 1 | two versions side by side | current 3\.13
+1 | correction, then a note without a time but with a later date | current Harbour Climbing

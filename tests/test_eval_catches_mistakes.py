@@ -27,7 +27,7 @@ def only_within(same_topic):
         def confirm(self, pairs):
             across = {fact["text"] for fact in self.reply if "replaces" in fact and self.topics.get(fact["replaces"]) != fact["topic"]}
             answers = super().confirm(pairs)
-            return [answer or ("Not asked." if (new in across) == same_topic else None) for answer, (_, new) in zip(answers, pairs)]
+            return [answer or ("Not asked." if (new in across) == same_topic else None) for answer, new in zip(answers, (pair["new"] for pair in pairs))]
 
         def __call__(self, text, candidates):
             self.topics = {fact["replaces"]: next((c["topic"] for c in candidates if eval_memory.matches(fact["replaces"], c["text"])), None)

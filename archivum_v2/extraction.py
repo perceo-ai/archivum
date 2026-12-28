@@ -121,7 +121,7 @@ class Extractor:
         return facts
 
     def confirm(self, pairs):
-        """For (old text, new text) pairs: why the new fact replaces the old, or None to keep both."""
+        """For pairs of `old` and `new` texts with their dates: why the new fact replaces the old, or None to keep both."""
         return read_answers(self._ask(CHECK_PROMPT, check_message(pairs), timeout=60), len(pairs))
 
     def _ask(self, prompt, message, timeout):

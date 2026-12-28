@@ -3,6 +3,7 @@ import itertools
 import json
 import logging
 import os
+import time
 from contextlib import asynccontextmanager, contextmanager, suppress
 from pathlib import Path
 from typing import Annotated
@@ -189,11 +190,16 @@ def confirm_replacements(memory, extractor, source_id, facts, end):
     proposed = memory.replaceable(source_id, facts, end)  # only these cost a request
     asked, reasons = proposed[:CHECKS_PER_PIECE], [None] * len(facts)
     if asked:
+        pairs = [{"old": old["text"], "old_date": old["occurred_at"], "new": facts[index]["text"], "new_date": facts[index].get("occurred_at")}
+                 for index, old in asked]
+        started, failure = time.monotonic(), None
         try:
-            for (index, _), reason in zip(asked, confirm([(old["text"], facts[index]["text"]) for index, old in asked])):
+            for (index, _), reason in zip(asked, confirm(pairs)):
                 reasons[index] = reason
         except Exception as error:  # the new facts matter more than what they replace: store them, keep the old
-            log.warning("replacement check failed: %s", type(error).__name__)
+            failure = type(error).__name__
+            log.warning("replacement check failed: %s", failure)
+        memory.count_check(len(pairs), sum(map(bool, reasons)), time.monotonic() - started, failure)
     for fact, reason in zip(facts, reasons):
         if isinstance(fact, dict) and not reason:
             fact["supersedes"] = None

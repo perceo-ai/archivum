@@ -71,9 +71,9 @@ class Scripted:
         return facts
 
     def confirm(self, pairs):
-        """For (old text, new text) pairs: why the new fact replaces the old, or None when unsure."""
+        """For pairs of `old` and `new` texts: why the new fact replaces the old, or None when unsure."""
         sure = {fact["text"] for fact in self.reply if fact.get("confirm") == "yes"}
-        return ["Scripted yes." if new in sure else None for _, new in pairs]
+        return ["Scripted yes." if pair["new"] in sure else None for pair in pairs]
 
 
 class Timed:
@@ -171,19 +171,21 @@ def evaluate(template, folder, cases, live=None, seconds=None):
     return rows, failed, left_out
 
 
-def judge_pairs(live, size=4):
-    """The model's answers on pairs of facts where it is known whether the new one replaces the old."""
+def judge_pairs(live, size):
+    """The model's answers on pairs of facts where it is known whether the new one replaces the old.
+    True when it never replaced a fact that is still true. `size` is how many pairs one request asks about."""
     pairs, wrong = json.loads(PAIRS.read_text()), {True: [], False: []}
     for start in range(0, len(pairs), size):
         group = pairs[start:start + size]
-        for pair, reason in zip(group, live.confirm([(pair["old"], pair["new"]) for pair in group])):
+        for pair, reason in zip(group, live.confirm([{name: pair[name] for name in ("old", "old_date", "new", "new_date")} for pair in group])):
             if bool(reason) != pair["replaces"]:
                 wrong[pair["replaces"]].append(f"{pair['old']} -> {pair['new']} ({reason})")
     changes = sum(pair["replaces"] for pair in pairs)
-    print(f"real changes missed: {len(wrong[True])} of {changes}; true facts wrongly replaced: {len(wrong[False])} of {len(pairs) - changes}")
-    for line in wrong[True] + wrong[False]:
+    print(f"true facts wrongly replaced: {len(wrong[False])} of {len(pairs) - changes}; real changes missed: {len(wrong[True])} of {changes}")
+    for line in wrong[False] + wrong[True]:
         print(f"  {line}")
-    print(f"{len(live.checks)} model requests, {sum(live.checks):.0f} s")
+    print(f"{len(live.checks)} requests of up to {size} pairs, seconds each: {' '.join(f'{seconds:.1f}' for seconds in live.checks)}")
+    return not wrong[False]
 
 
 def new_template(folder, filler=400):
@@ -204,7 +206,8 @@ def totals(rows):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--live", action="store_true", help="use ARCHIVUM_LLM_* and ARCHIVUM_EMBED_MODEL")
-    parser.add_argument("--pairs", action="store_true", help="only ask the model which of the known pairs are replacements (4 requests)")
+    parser.add_argument("--pairs", action="store_true", help="only ask the model which of the known pairs are replacements")
+    parser.add_argument("--size", type=int, default=2, help="with --pairs: pairs in one request")
     parser.add_argument("--goals", help="only these, such as 1,guard")
     parser.add_argument("--case", help="only cases whose name contains this")
     parser.add_argument("--seconds", type=float, help="start no further case after this long")
@@ -218,8 +221,9 @@ def main():
     if args.case:
         cases = [case for case in cases if args.case in case["name"]]
     if args.pairs:
-        return judge_pairs(Timed(Extractor(os.environ["ARCHIVUM_LLM_BASE_URL"], os.environ["ARCHIVUM_LLM_API_KEY"], os.environ["ARCHIVUM_LLM_MODEL"],
-                                           parse_extra_body(os.environ.get("ARCHIVUM_LLM_EXTRA_BODY")))))
+        safe = judge_pairs(Timed(Extractor(os.environ["ARCHIVUM_LLM_BASE_URL"], os.environ["ARCHIVUM_LLM_API_KEY"], os.environ["ARCHIVUM_LLM_MODEL"],
+                                           parse_extra_body(os.environ.get("ARCHIVUM_LLM_EXTRA_BODY")))), args.size)
+        sys.exit(0 if safe else 1)
     with tempfile.TemporaryDirectory() as folder:
         template = new_template(folder, args.filler)
         if args.live:
