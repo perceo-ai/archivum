@@ -211,7 +211,7 @@ def judge_pairs(live, size, pause=0, tuning=False):
     for name, numbers in (("wrongly replaced", lost), ("not judged", unjudged), ("missed", changes - approved - unjudged), ("approved", found)):
         for number in sorted(numbers):
             print(f"  {name}: {pairs[number]['old']} -> {pairs[number]['new']} ({reasons.get(number)})")
-    print(f"{len(live.checks)} checks of up to {size} pairs, {failed} failed, seconds each: {' '.join(f'{seconds:.1f}' for seconds in live.checks)}", flush=True)
+    print(f"{len(live.checks)} requests of up to {size} pairs, {failed} failed, seconds each: {' '.join(f'{seconds:.1f}' for seconds in live.checks)}", flush=True)
     return passed
 
 
@@ -238,7 +238,6 @@ def main():
     parser.add_argument("--pairs", action="store_true", help="only ask the model which of the known pairs are replacements")
     parser.add_argument("--size", type=int, default=2, help="with --pairs: pairs in one request")
     parser.add_argument("--tuning", action="store_true", help="with --pairs: leave out the pairs that are held back")
-    parser.add_argument("--second", action="store_true", help="with --pairs: ask only the second question, about every pair, to see how good it is alone")
     parser.add_argument("--pause", type=float, default=0, help="with --pairs: seconds between requests")
     parser.add_argument("--goals", help="only these, such as 1,guard")
     parser.add_argument("--case", help="only cases whose name contains this")
@@ -255,11 +254,8 @@ def main():
     if args.pairs:
         logging.basicConfig(stream=sys.stdout, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
         logging.getLogger("archivum").setLevel(logging.INFO)  # one line for each request: seconds, tokens, cut off
-        extractor = Extractor(os.environ["ARCHIVUM_LLM_BASE_URL"], os.environ["ARCHIVUM_LLM_API_KEY"], os.environ["ARCHIVUM_LLM_MODEL"],
-                              parse_extra_body(os.environ.get("ARCHIVUM_LLM_EXTRA_BODY")))
-        if args.second:
-            extractor.confirm = extractor.nothing_left
-        passed = judge_pairs(Timed(extractor), args.size, args.pause, args.tuning)
+        passed = judge_pairs(Timed(Extractor(os.environ["ARCHIVUM_LLM_BASE_URL"], os.environ["ARCHIVUM_LLM_API_KEY"], os.environ["ARCHIVUM_LLM_MODEL"],
+                                           parse_extra_body(os.environ.get("ARCHIVUM_LLM_EXTRA_BODY")))), args.size, args.pause, args.tuning)
         sys.exit(0 if passed else 1)
     with tempfile.TemporaryDirectory() as folder:
         template = new_template(folder, args.filler)
