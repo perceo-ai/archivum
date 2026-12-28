@@ -199,7 +199,10 @@ def confirm_replacements(memory, extractor, source_id, facts, end):
         except Exception as error:  # the new facts matter more than what they replace: store them, keep the old
             failure = type(error).__name__
             log.warning("replacement check failed: %s", failure)
-        memory.count_check(len(pairs), sum(map(bool, reasons)), time.monotonic() - started, failure)
+        try:
+            memory.count_check(len(pairs), sum(map(bool, reasons)), time.monotonic() - started, failure)
+        except Exception as error:  # only a measurement: never repeat an extraction for it
+            log.warning("replacement check not recorded: %s", type(error).__name__)
     for fact, reason in zip(facts, reasons):
         if isinstance(fact, dict) and not reason:
             fact["supersedes"] = None

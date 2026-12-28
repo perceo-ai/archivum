@@ -171,21 +171,34 @@ def evaluate(template, folder, cases, live=None, seconds=None):
     return rows, failed, left_out
 
 
-def judge_pairs(live, size):
+CHANGES_NEEDED = 5  # of the 7 real changes: a model that never says yes is safe but useless
+
+
+def judge_pairs(live, size, pause=0):
     """The model's answers on pairs of facts where it is known whether the new one replaces the old.
-    True when it never replaced a fact that is still true. `size` is how many pairs one request asks about."""
-    pairs, wrong = json.loads(PAIRS.read_text()), {True: [], False: []}
+    True when it never replaced a fact that is still true and found enough of the real changes.
+    `size` is how many pairs one request asks about, `pause` the seconds between requests."""
+    pairs, wrong, unanswered = json.loads(PAIRS.read_text()), {True: [], False: []}, 0
     for start in range(0, len(pairs), size):
         group = pairs[start:start + size]
-        for pair, reason in zip(group, live.confirm([{name: pair[name] for name in ("old", "old_date", "new", "new_date")} for pair in group])):
+        time.sleep(pause if start else 0)
+        try:
+            reasons = live.confirm([{name: pair[name] for name in ("old", "old_date", "new", "new_date")} for pair in group])
+        except Exception as error:  # as on the server, both facts would stay
+            reasons, unanswered = [None] * len(group), unanswered + 1
+            print(f"request failed: {type(error).__name__}", flush=True)
+        for pair, reason in zip(group, reasons):
             if bool(reason) != pair["replaces"]:
                 wrong[pair["replaces"]].append(f"{pair['old']} -> {pair['new']} ({reason})")
     changes = sum(pair["replaces"] for pair in pairs)
-    print(f"true facts wrongly replaced: {len(wrong[False])} of {len(pairs) - changes}; real changes missed: {len(wrong[True])} of {changes}")
-    for line in wrong[False] + wrong[True]:
-        print(f"  {line}")
-    print(f"{len(live.checks)} requests of up to {size} pairs, seconds each: {' '.join(f'{seconds:.1f}' for seconds in live.checks)}")
-    return not wrong[False]
+    found, passed = changes - len(wrong[True]), not wrong[False] and changes - len(wrong[True]) >= CHANGES_NEEDED
+    print(f"{'PASS' if passed else 'FAIL'}: true facts wrongly replaced {len(wrong[False])} of {len(pairs) - changes} (none allowed); "
+          f"real changes found {found} of {changes} (at least {CHANGES_NEEDED} needed)")
+    for name, lines in (("wrongly replaced", wrong[False]), ("missed", wrong[True])):
+        for line in lines:
+            print(f"  {name}: {line}")
+    print(f"{len(live.checks)} requests of up to {size} pairs, {unanswered} failed, seconds each: {' '.join(f'{seconds:.1f}' for seconds in live.checks)}", flush=True)
+    return passed
 
 
 def new_template(folder, filler=400):
@@ -208,6 +221,7 @@ def main():
     parser.add_argument("--live", action="store_true", help="use ARCHIVUM_LLM_* and ARCHIVUM_EMBED_MODEL")
     parser.add_argument("--pairs", action="store_true", help="only ask the model which of the known pairs are replacements")
     parser.add_argument("--size", type=int, default=2, help="with --pairs: pairs in one request")
+    parser.add_argument("--pause", type=float, default=0, help="with --pairs: seconds between requests")
     parser.add_argument("--goals", help="only these, such as 1,guard")
     parser.add_argument("--case", help="only cases whose name contains this")
     parser.add_argument("--seconds", type=float, help="start no further case after this long")
@@ -221,9 +235,9 @@ def main():
     if args.case:
         cases = [case for case in cases if args.case in case["name"]]
     if args.pairs:
-        safe = judge_pairs(Timed(Extractor(os.environ["ARCHIVUM_LLM_BASE_URL"], os.environ["ARCHIVUM_LLM_API_KEY"], os.environ["ARCHIVUM_LLM_MODEL"],
-                                           parse_extra_body(os.environ.get("ARCHIVUM_LLM_EXTRA_BODY")))), args.size)
-        sys.exit(0 if safe else 1)
+        passed = judge_pairs(Timed(Extractor(os.environ["ARCHIVUM_LLM_BASE_URL"], os.environ["ARCHIVUM_LLM_API_KEY"], os.environ["ARCHIVUM_LLM_MODEL"],
+                                           parse_extra_body(os.environ.get("ARCHIVUM_LLM_EXTRA_BODY")))), args.size, args.pause)
+        sys.exit(0 if passed else 1)
     with tempfile.TemporaryDirectory() as folder:
         template = new_template(folder, args.filler)
         if args.live:

@@ -1,4 +1,5 @@
 import json
+import sqlite3
 
 import httpx
 import pytest
@@ -295,3 +296,12 @@ def test_each_question_is_counted_without_its_content(memory):
         rows = [tuple(row) for row in database.execute("SELECT pairs, approved, error FROM replacement_checks ORDER BY rowid")]
         assert all(row[0] >= 0 for row in database.execute("SELECT seconds FROM replacement_checks"))
     assert rows == [(1, 1, None), (1, 0, "ReadTimeout")]
+
+
+def test_a_failed_duration_record_does_not_lose_the_extraction(memory, monkeypatch, caplog):
+    def locked(*args):
+        raise sqlite3.OperationalError("database is locked")
+    monkeypatch.setattr(memory, "count_check", locked)
+    replace(memory)
+    assert current(memory) == {NEW["text"]}  # stored and replaced, from the first and only extraction
+    assert "replacement check not recorded: OperationalError" in caplog.text
