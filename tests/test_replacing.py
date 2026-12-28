@@ -9,7 +9,7 @@ from browser import Device, chromium, serve
 from archivum_v2.api import create_app, process_pending
 from archivum_v2.extraction import Extractor
 from archivum_v2.memory import Memory
-from archivum_v2.replacing import CHECK_PROMPT, happened_order, is_later, may_be_past, LEFT_PROMPT, read_answers, read_left, session_times
+from archivum_v2.replacing import CHECK_PROMPT, happened_order, is_later, may_be_past, read_answers, session_times
 
 OLD = {"text": "The tide app runs on basalt", "topic": "machine:basalt:tide-app", "occurred_at": "2026-03-04"}
 NEW = {"text": "The tide app runs on juniper", "topic": "project:tide:host", "occurred_at": "2026-03-04"}
@@ -174,7 +174,7 @@ def test_an_answer_that_gives_a_name_twice_is_not_read(monkeypatch, fence):
     content = fence.replace("{}", '{"answers": [' + first + ", " + second + "]}")
     monkeypatch.setattr(httpx, "post", lambda url, **kwargs: httpx.Response(200, json={"choices": [{"message": {"content": content}}]}, request=httpx.Request("POST", url)))
     pair = {"old": "a", "old_date": None, "new": "b", "new_date": None}
-    assert Extractor("https://provider.example/v1", "test", "model").approved([pair, pair]) == [None, "Old: c. New: d. It moved."]
+    assert Extractor("https://provider.example/v1", "test", "model").confirm([pair, pair]) == [None, "Old: c. New: d. It moved."]
 
 
 def test_many_replacements_are_asked_in_small_requests_and_a_failure_keeps_only_its_own(memory):
@@ -478,7 +478,7 @@ YES = {"n": 1, "old": "a", "new": "b", "lost": [], "why": "It moved.", "replaces
 
 def test_the_model_server_gets_the_exact_format_and_a_length_limit(monkeypatch):
     sent = answered(monkeypatch, json.dumps({"answers": [YES, {**YES, "n": 2}]}))
-    assert Extractor("https://provider.example/v1", "key", "model", {"max_tokens": 9}).approved([PAIR, PAIR]) == ["Old: a. New: b. It moved."] * 2
+    assert Extractor("https://provider.example/v1", "key", "model", {"max_tokens": 9}).confirm([PAIR, PAIR]) == ["Old: a. New: b. It moved."] * 2
     schema = sent[0]["response_format"]["json_schema"]["schema"]["properties"]["answers"]
     assert schema["minItems"] == schema["maxItems"] == 2 and schema["items"]["required"] == list(YES)
     assert sent[0]["max_tokens"] == 1000
@@ -505,7 +505,7 @@ def test_each_request_logs_its_size_but_not_its_content(monkeypatch, caplog):
     caplog.set_level("INFO", logger="archivum")
     extractor = Extractor("https://provider.example/v1", "key", "model")
     answered(monkeypatch, json.dumps({"answers": [YES]}))
-    extractor.approved([PAIR])
+    extractor.confirm([PAIR])
     answered(monkeypatch, "{", finish="length", tokens=550)
     with pytest.raises(ValueError):
         extractor.confirm([PAIR])
@@ -514,89 +514,3 @@ def test_each_request_logs_its_size_but_not_its_content(monkeypatch, caplog):
         extractor.confirm([PAIR])
     assert [line.split(" s, ")[1] for line in caplog.messages] == ["42 tokens, cut off: no", "550 tokens, cut off: yes", "unknown tokens, cut off: unknown"]
     assert "tide" not in caplog.text and "moved" not in caplog.text
-
-
-def part(verdict, text="The tide app runs on basalt"):
-    return {"part": text, "new": "It runs on juniper", "verdict": verdict}
-
-
-@pytest.mark.parametrize("verdicts, answer", [
-    (["changed"], "yes"), (["changed", "ended", "repeated"], "yes"),
-    (["changed", "left"], ""), (["left"], ""), (["repeated"], ""),  # nothing is out of date
-    (["changed", "maybe"], None), (["changed", None], None), ([], None),
-])
-def test_the_second_answer_is_a_yes_only_if_no_part_of_the_old_fact_is_left(verdicts, answer):
-    read = read_left({"answers": [{"n": 1, "parts": [part(verdict) for verdict in verdicts]}]}, 1)
-    assert [reason and "yes" for reason in read] == [answer]
-
-
-def test_a_part_that_is_changed_into_nothing_counts_as_left():
-    for verdict, answer in (("changed", ""), ("repeated", ""), ("ended", "yes")):  # a detail can end without a word about it
-        for says in ({"new": ""}, {"new": " "}, {"new": None}):
-            read = read_left({"answers": [{"n": 1, "parts": [part("changed"), {**part(verdict, "a rule"), **says}]}]}, 1)
-            assert [reason and "yes" for reason in read] == [answer]
-
-
-def test_a_second_answer_that_is_unclear_is_no_answer():
-    good = {"n": 1, "parts": [part("changed")]}
-    for unclear in ({}, {"parts": None}, {"parts": ["changed"]}, {"parts": [{"verdict": "changed"}]}, {"parts": [part("changed", "")]}):
-        assert read_left({"answers": [{"n": 1, **unclear}]}, 1) == [None]
-    assert read_left({"answers": [good, good]}, 1) == [None]
-    assert read_left({"answers": [good]}, 2)[1] is None
-
-
-class TwoQuestions:
-    """A model server that answers the first question with `first` for each old fact and the second with `second`."""
-
-    def __init__(self, monkeypatch, first, second, finish="stop"):
-        self.first, self.second, self.finish, self.asked = first, second, finish, []
-        monkeypatch.setattr(httpx, "post", self.post)
-
-    def post(self, url, **kwargs):
-        system, user = (message["content"] for message in kwargs["json"]["messages"])
-        olds, again = [pair["old_fact"] for pair in json.JSONDecoder().raw_decode(user)[0]["pairs"]], system == LEFT_PROMPT
-        self.asked.append((again, olds))
-        if again and self.second is None:
-            raise httpx.ReadTimeout("slow")
-        answers = [{"n": n, "parts": [part(self.second[old], old)]} if again else {**YES, "n": n, "old": old, "replaces": self.first[old]}
-                   for n, old in enumerate(olds, start=1) if not again or self.second[old]]
-        finish = self.finish if again else "stop"
-        return httpx.Response(200, json={"choices": [{"finish_reason": finish, "message": {"content": json.dumps({"answers": answers})}}]}, request=httpx.Request("POST", url))
-
-
-def ask(names):
-    return Extractor("https://provider.example/v1", "key", "model").confirm([{**PAIR, "old": name} for name in names])
-
-
-def test_only_approved_pairs_are_asked_again_and_each_answer_reaches_its_own_pair(monkeypatch):
-    server = TwoQuestions(monkeypatch, {"a": True, "b": False, "c": True, "d": True}, {"a": "left", "c": "changed", "d": None})
-    reasons = ask("abcd")
-    assert server.asked == [(False, ["a", "b", "c", "d"]), (True, ["a", "c", "d"])]
-    assert reasons[0] == "" and reasons[1] == "" and reasons[3] is None  # doubt, refusal, no second answer
-    assert reasons[2] == "Old: c. New: b. It moved. Part by part: c (changed)."
-
-
-def test_nothing_is_asked_again_without_an_approval(monkeypatch):
-    server = TwoQuestions(monkeypatch, {"a": False, "b": False}, None)
-    assert ask("ab") == ["", ""] and len(server.asked) == 1
-
-
-@pytest.mark.parametrize("second, finish, error", [(None, "stop", "ReadTimeout"), ("changed", "length", "ValueError"), ("left", "stop", None)])
-def test_a_second_answer_that_fails_or_doubts_keeps_both_facts_and_stores_the_new_one(memory, monkeypatch, second, finish, error):
-    TwoQuestions(monkeypatch, {OLD["text"]: True}, second and {OLD["text"]: second}, finish)
-    model = Proposes(NEW, OLD["text"])
-    model.confirm = Extractor("https://provider.example/v1", "key", "model").confirm
-    add(memory, "old", "2026-03-04T09:00:00Z", Proposes(OLD, None))
-    add(memory, "new", "2026-03-04T10:00:00Z", model)
-    assert current(memory) == {OLD["text"], NEW["text"]}
-    with memory.connect() as database:
-        assert [tuple(row) for row in database.execute("SELECT approved, error FROM replacement_checks")] == [(0, error)]
-
-
-def test_two_yeses_replace_the_old_fact(memory, monkeypatch):
-    TwoQuestions(monkeypatch, {OLD["text"]: True}, {OLD["text"]: "changed"})
-    model = Proposes(NEW, OLD["text"])
-    model.confirm = Extractor("https://provider.example/v1", "key", "model").confirm
-    add(memory, "old", "2026-03-04T09:00:00Z", Proposes(OLD, None))
-    add(memory, "new", "2026-03-04T10:00:00Z", model)
-    assert current(memory) == {NEW["text"]}
