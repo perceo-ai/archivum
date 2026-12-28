@@ -9,7 +9,7 @@ from browser import Device, chromium, serve
 from archivum_v2.api import create_app, process_pending
 from archivum_v2.extraction import Extractor
 from archivum_v2.memory import Memory
-from archivum_v2.replacing import CHECK_PROMPT, happened_order, is_later, may_be_past, read_answers, session_times
+from archivum_v2.replacing import CHECK_PROMPT, LOST_PROMPT, happened_order, is_later, may_be_past, read_answers, read_lost, session_times
 
 OLD = {"text": "The tide app runs on basalt", "topic": "machine:basalt:tide-app", "occurred_at": "2026-03-04"}
 NEW = {"text": "The tide app runs on juniper", "topic": "project:tide:host", "occurred_at": "2026-03-04"}
@@ -168,7 +168,7 @@ def test_an_answer_that_gives_a_name_twice_is_not_read(monkeypatch, fence):
     content = fence.replace("{}", '{"answers": [' + first + ", " + second + "]}")
     monkeypatch.setattr(httpx, "post", lambda url, **kwargs: httpx.Response(200, json={"choices": [{"message": {"content": content}}]}, request=httpx.Request("POST", url)))
     pair = {"old": "a", "old_date": None, "new": "b", "new_date": None}
-    assert Extractor("https://provider.example/v1", "test", "model").confirm([pair, pair]) == [None, "Old: c. New: d. It moved."]
+    assert Extractor("https://provider.example/v1", "test", "model").approved([pair, pair]) == [None, "Old: c. New: d. It moved."]
 
 
 def test_many_replacements_are_asked_in_small_requests_and_a_failure_keeps_only_its_own(memory):
@@ -472,7 +472,7 @@ YES = {"n": 1, "old": "a", "new": "b", "lost": [], "why": "It moved.", "replaces
 
 def test_the_model_server_gets_the_exact_format_and_a_length_limit(monkeypatch):
     sent = answered(monkeypatch, json.dumps({"answers": [YES, {**YES, "n": 2}]}))
-    assert Extractor("https://provider.example/v1", "key", "model", {"max_tokens": 9}).confirm([PAIR, PAIR]) == ["Old: a. New: b. It moved."] * 2
+    assert Extractor("https://provider.example/v1", "key", "model", {"max_tokens": 9}).approved([PAIR, PAIR]) == ["Old: a. New: b. It moved."] * 2
     schema = sent[0]["response_format"]["json_schema"]["schema"]["properties"]["answers"]
     assert schema["minItems"] == schema["maxItems"] == 2 and schema["items"]["required"] == list(YES)
     assert sent[0]["max_tokens"] == 1000
@@ -499,7 +499,7 @@ def test_each_request_logs_its_size_but_not_its_content(monkeypatch, caplog):
     caplog.set_level("INFO", logger="archivum")
     extractor = Extractor("https://provider.example/v1", "key", "model")
     answered(monkeypatch, json.dumps({"answers": [YES]}))
-    extractor.confirm([PAIR])
+    extractor.approved([PAIR])
     answered(monkeypatch, "{", finish="length", tokens=550)
     with pytest.raises(ValueError):
         extractor.confirm([PAIR])
@@ -508,3 +508,80 @@ def test_each_request_logs_its_size_but_not_its_content(monkeypatch, caplog):
         extractor.confirm([PAIR])
     assert [line.split(" s, ")[1] for line in caplog.messages] == ["42 tokens, cut off: no", "550 tokens, cut off: yes", "unknown tokens, cut off: unknown"]
     assert "tide" not in caplog.text and "moved" not in caplog.text
+
+
+BOAT = {"old": "The boat lies at pier 4, and nobody may sail alone.", "old_date": None, "new": "The boat lies at pier 9.", "new_date": None}
+
+
+def part(status, quote="nobody may sail alone"):
+    return {"quote": quote, "why": "It is about sailing.", "status": status}
+
+
+@pytest.mark.parametrize("parts, lost", [
+    ([], []), ([part("mentioned"), part("ended")], []),
+    ([part("ended", "pier 4"), part("still true")], ["nobody may sail alone"]),
+    ([part("still true", "Nobody may sail ALONE.")], ["Nobody may sail ALONE."]),
+    ([part("still true", "the engine is checked in May")], None),  # the old fact does not say that
+    ([part("still true", "")], None), ([part("still true", None)], None), ([part("maybe")], None), (["still true"], None), (None, None), ("", None),
+])
+def test_only_words_of_the_old_fact_that_are_still_true_stop_a_replacement(parts, lost):
+    assert read_lost({"answers": [{"n": 1, "parts": parts}]}, [BOAT]) == [lost]
+
+
+def test_a_missing_or_doubled_second_answer_is_no_answer():
+    good = {"n": 1, "parts": []}
+    assert read_lost({"answers": [good, {"n": 1, "parts": [part("still true")]}]}, [BOAT]) == [None]
+    assert read_lost({"answers": [{"n": 2, "parts": []}]}, [BOAT, BOAT]) == [None, []]
+    assert read_lost({"answers": [{"n": 1}]}, [BOAT]) == [None]
+
+
+class TwoQuestions:
+    """A model server that approves the old facts in `yes` and then finds in them what `lost` says: [] is nothing,
+    None is no answer. Without `lost` the second request times out."""
+
+    def __init__(self, monkeypatch, yes, lost, finish="stop"):
+        self.yes, self.lost, self.finish, self.asked = yes, lost, finish, []
+        monkeypatch.setattr(httpx, "post", self.post)
+
+    def post(self, url, **kwargs):
+        system, user = (message["content"] for message in kwargs["json"]["messages"])
+        olds, again = [pair["old_fact"] for pair in json.JSONDecoder().raw_decode(user)[0]["pairs"]], system == LOST_PROMPT
+        self.asked.append((again, olds))
+        if again and self.lost is None:
+            raise httpx.ReadTimeout("slow")
+        answers = [{"n": n, "parts": [part("still true", quote) for quote in self.lost[old]]} if again else {**YES, "n": n, "old": old, "replaces": old in self.yes}
+                   for n, old in enumerate(olds, start=1) if not again or self.lost[old] is not None]
+        choice = {"finish_reason": self.finish if again else "stop", "message": {"content": json.dumps({"answers": answers})}}
+        return httpx.Response(200, json={"choices": [choice]}, request=httpx.Request("POST", url))
+
+
+def ask(names):
+    return Extractor("https://provider.example/v1", "key", "model").confirm([{**PAIR, "old": name} for name in names])
+
+
+def test_only_approved_pairs_are_asked_again_and_each_answer_reaches_its_own_pair(monkeypatch):
+    server = TwoQuestions(monkeypatch, "acd", {"a": ["a"], "c": [], "d": None})
+    assert ask("abcd") == ["", "", "Old: c. New: b. It moved.", None]
+    assert server.asked == [(False, ["a", "b", "c", "d"]), (True, ["a", "c", "d"])]
+
+
+def test_nothing_is_asked_again_without_an_approval(monkeypatch):
+    server = TwoQuestions(monkeypatch, "", None)
+    assert ask("ab") == ["", ""] and len(server.asked) == 1
+
+
+@pytest.mark.parametrize("lost, finish, left, approved, error", [
+    ([], "stop", {NEW["text"]}, 1, None),
+    ([OLD["text"]], "stop", {OLD["text"], NEW["text"]}, 0, None),
+    ([], "length", {OLD["text"], NEW["text"]}, 0, "ValueError"),  # cut off
+    (None, "stop", {OLD["text"], NEW["text"]}, 0, "ReadTimeout"),
+])
+def test_a_fact_is_replaced_only_when_the_second_answer_names_nothing(memory, monkeypatch, lost, finish, left, approved, error):
+    TwoQuestions(monkeypatch, [OLD["text"]], None if lost is None else {OLD["text"]: lost}, finish)
+    model = Proposes(NEW, OLD["text"])
+    model.confirm = Extractor("https://provider.example/v1", "key", "model").confirm
+    add(memory, "old", "2026-03-04T09:00:00Z", Proposes(OLD, None))
+    add(memory, "new", "2026-03-04T10:00:00Z", model)
+    assert current(memory) == left  # the new fact is stored in every case
+    with memory.connect() as database:
+        assert [tuple(row) for row in database.execute("SELECT approved, error FROM replacement_checks")] == [(approved, error)]
