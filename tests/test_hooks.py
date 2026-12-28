@@ -140,214 +140,16 @@ def test_upgraded_spool_accepts_old_hook_queue_insert(tmp_path):
     assert Spool(spool_path).pending()[0]["text"] == "old hook text"
 
 
-def test_company_capture_requires_explicit_project_and_repo_policy(tmp_path):
+def test_the_private_spool_takes_no_company_text(tmp_path):
     transcript = tmp_path / "session.jsonl"
-    transcript.write_text("")
+    transcript.write_text(json.dumps({"type": "user", "message": {"role": "user", "content": "Synthetic company text"}}) + "\n")
     spool = Spool(tmp_path / "spool.sqlite")
-
-    with pytest.raises(ValueError, match="company capture requires"):
-        spool.capture("codex", "session", transcript, "https://test.example", scope_id="company")
-
-    with pytest.raises(ValueError, match="company capture is disabled"):
-        spool.capture(
-            "codex",
-            "session",
-            transcript,
-            "https://test.example",
-            scope_id="company",
-            project_id="project-a",
-            repo_id="github.com/hexera/project-a",
-            credential_id="company-client",
-        )
-
-    spool.mark_session(
-        "codex",
-        "session",
-        transcript,
-        "https://test.example",
-        scope_id="company",
-        project_id="project-a",
-        repo_id="github.com/hexera/project-a",
-        credential_id="company-client",
-        company_enabled=True,
-    )
-    with transcript.open("a") as stream:
-        stream.write(json.dumps({"type": "user", "message": {"role": "user", "content": "Company fact"}}) + "\n")
-    spool.capture(
-        "codex",
-        "session",
-        transcript,
-        "https://test.example",
-        scope_id="company",
-        project_id="project-a",
-        repo_id="github.com/hexera/project-a",
-        credential_id="company-client",
-        company_enabled=True,
-    )
-    item = spool.pending("https://test.example", scope_id="company", credential_id="company-client")[0]
-    assert item["scope_id"] == "company"
-    assert item["project_id"] == "project-a"
-    assert item["repo_id"] == "github.com/hexera/project-a"
-    assert item["client_id"] == "company-client"
-    assert item["text"] == "user: Company fact"
-
-
-def test_company_capture_requires_prior_start_marker(tmp_path):
-    transcript = tmp_path / "session.jsonl"
-    transcript.write_text(json.dumps({"type": "user", "message": {"role": "user", "content": "Private copied secret"}}) + "\n")
-    spool = Spool(tmp_path / "spool.sqlite")
-
-    with pytest.raises(ValueError, match="company capture requires start marker"):
-        spool.capture(
-            "codex",
-            "session",
-            transcript,
-            "https://test.example",
-            scope_id="company",
-            project_id="project-a",
-            repo_id="github.com/hexera/project-a",
-            credential_id="company-client",
-            company_enabled=True,
-        )
-
-    assert spool.pending("https://test.example", scope_id="company", credential_id="company-client") == []
-    assert all("Private copied secret" not in item["text"] for item in spool.pending("https://test.example"))
-
-
-def test_company_capture_does_not_import_copied_private_transcript(tmp_path):
-    private = tmp_path / "private.jsonl"
-    private.write_text(json.dumps({"type": "user", "message": {"role": "user", "content": "Private diary phrase"}}) + "\n")
-    spool = Spool(tmp_path / "spool.sqlite")
-    spool.capture("codex", "private-session", private)
-
-    company = tmp_path / "company-copy.jsonl"
-    company.write_text(private.read_text() + json.dumps({"type": "user", "message": {"role": "user", "content": "Company follow-up"}}) + "\n")
-    with pytest.raises(ValueError, match="company capture requires start marker"):
-        spool.capture(
-            "codex",
-            "company-session",
-            company,
-            "https://test.example",
-            scope_id="company",
-            project_id="project-a",
-            repo_id="github.com/hexera/project-a",
-            credential_id="company-client",
-            company_enabled=True,
-        )
-
-    assert spool.pending("https://test.example", scope_id="company", credential_id="company-client") == []
-    assert [item["text"] for item in spool.pending("https://test.example", scope_id="private:owner")] == ["user: Private diary phrase"]
-
-
-def test_paused_company_start_skips_text_until_next_stop(tmp_path):
-    transcript = tmp_path / "session.jsonl"
-    transcript.write_text(json.dumps({"type": "user", "message": {"role": "user", "content": "Paused private text"}}) + "\n")
-    spool = Spool(tmp_path / "spool.sqlite")
-    spool.mark_session(
-        "codex",
-        "session",
-        transcript,
-        "https://test.example",
-        scope_id="company",
-        project_id="project-a",
-        repo_id="github.com/hexera/project-a",
-        credential_id="company-client",
-        company_enabled=True,
-    )
-
-    with transcript.open("a") as stream:
-        stream.write(json.dumps({"type": "user", "message": {"role": "user", "content": "Unpaused company text"}}) + "\n")
-    spool.capture(
-        "codex",
-        "session",
-        transcript,
-        "https://test.example",
-        scope_id="company",
-        project_id="project-a",
-        repo_id="github.com/hexera/project-a",
-        credential_id="company-client",
-        company_enabled=True,
-    )
-
-    items = spool.pending("https://test.example", scope_id="company", credential_id="company-client")
-    assert [item["text"] for item in items] == ["user: Unpaused company text"]
-
-
-def test_company_replay_excludes_legacy_and_private_spool_rows(tmp_path):
-    transcript = tmp_path / "session.jsonl"
-    transcript.write_text(json.dumps({"type": "user", "message": {"role": "user", "content": "Private queued fact"}}) + "\n")
-    spool = Spool(tmp_path / "spool.sqlite")
-    spool.capture("claude", "private-session", transcript)
-
-    with transcript.open("a") as stream:
-        stream.write(json.dumps({"type": "user", "message": {"role": "user", "content": "Company queued fact"}}) + "\n")
-    spool.mark_session(
-        "claude",
-        "company-session",
-        transcript,
-        "https://test.example",
-        scope_id="company",
-        project_id="project-a",
-        repo_id="github.com/hexera/project-a",
-        credential_id="company-client",
-        company_enabled=True,
-    )
-    with transcript.open("a") as stream:
-        stream.write(json.dumps({"type": "user", "message": {"role": "user", "content": "Company queued fact after marker"}}) + "\n")
-    spool.capture(
-        "claude",
-        "company-session",
-        transcript,
-        "https://test.example",
-        scope_id="company",
-        project_id="project-a",
-        repo_id="github.com/hexera/project-a",
-        credential_id="company-client",
-        company_enabled=True,
-    )
-
-    company = spool.pending("https://test.example", scope_id="company", credential_id="company-client")
-    assert [item["scope_id"] for item in company] == ["company"]
-    assert [item["text"] for item in company] == ["user: Company queued fact after marker"]
-    assert [item["scope_id"] for item in spool.pending("https://test.example", scope_id="private:owner")] == ["private:owner"]
-
-
-def test_company_queue_rows_are_hidden_from_legacy_private_replay(tmp_path):
-    transcript = tmp_path / "session.jsonl"
-    transcript.write_text("")
-    spool_path = tmp_path / "spool.sqlite"
-    spool = Spool(spool_path)
-    spool.mark_session(
-        "claude",
-        "company-session",
-        transcript,
-        "https://test.example",
-        scope_id="company",
-        project_id="project-a",
-        repo_id="github.com/hexera/project-a",
-        credential_id="company-client",
-        company_enabled=True,
-    )
-    with transcript.open("a") as stream:
-        stream.write(json.dumps({"type": "user", "message": {"role": "user", "content": "Company rollback-only secret"}}) + "\n")
-    spool.capture(
-        "claude",
-        "company-session",
-        transcript,
-        "https://test.example",
-        scope_id="company",
-        project_id="project-a",
-        repo_id="github.com/hexera/project-a",
-        credential_id="company-client",
-        company_enabled=True,
-    )
-
-    with sqlite3.connect(spool_path) as database:
-        legacy_private_rows = database.execute("SELECT text FROM queue ORDER BY rowid").fetchall()
-
-    company = spool.pending("https://test.example", scope_id="company", credential_id="company-client")
-    assert [row[0] for row in legacy_private_rows] == []
-    assert [item["text"] for item in company] == ["user: Company rollback-only secret"]
+    for refused in (lambda: spool.capture("codex", "session", transcript, "https://test.example", scope_id="company"),
+                    lambda: spool.pending("https://test.example", scope_id="company")):
+        with pytest.raises(ValueError, match="scope_id must be private"):
+            refused()
+    with sqlite3.connect(spool.path) as database:
+        assert [database.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] for table in ("queue", "company_queue", "cursors")] == [0, 0, 0]
 
 
 def test_existing_company_queue_rows_migrate_out_of_legacy_queue(tmp_path):
@@ -380,69 +182,34 @@ def test_existing_company_queue_rows_migrate_out_of_legacy_queue(tmp_path):
     spool = Spool(spool_path)
 
     with sqlite3.connect(spool_path) as database:
-        legacy_private_rows = database.execute("SELECT text FROM queue ORDER BY rowid").fetchall()
-    company = spool.pending("https://test.example", scope_id="company", credential_id="company-client")
-    assert [row[0] for row in legacy_private_rows] == []
-    assert [item["text"] for item in company] == ["old company queued text"]
+        private = database.execute("SELECT text FROM queue").fetchall()
+        company = database.execute("SELECT text FROM company_queue").fetchall()
+    assert private == [] and company == [("old company queued text",)]
+    assert spool.pending("https://test.example") == []
 
 
-def test_scope_change_and_paused_stop_do_not_queue_company_rows(tmp_path):
+def test_a_session_an_earlier_version_shared_is_not_captured_privately(tmp_path):
     transcript = tmp_path / "session.jsonl"
-    transcript.write_text(json.dumps({"type": "user", "message": {"role": "user", "content": "Private start"}}) + "\n")
+    transcript.write_text(json.dumps({"type": "user", "message": {"role": "user", "content": "Earlier company text"}}) + "\n")
     spool = Spool(tmp_path / "spool.sqlite")
-    spool.capture("codex", "session", transcript, "https://test.example")
-
+    spool.capture("codex", "session", transcript, "https://test.example", enabled=False)
+    with sqlite3.connect(spool.path) as database:
+        database.execute("UPDATE cursors SET scope_id = 'company'")
     with transcript.open("a") as stream:
-        stream.write(json.dumps({"type": "user", "message": {"role": "user", "content": "Would be company"}}) + "\n")
+        stream.write(json.dumps({"type": "user", "message": {"role": "user", "content": "Later text"}}) + "\n")
     with pytest.raises(ValueError, match="scope changed"):
-        spool.capture(
-            "codex",
-            "session",
-            transcript,
-            "https://test.example",
-            scope_id="company",
-            project_id="project-a",
-            repo_id="github.com/hexera/project-a",
-            credential_id="company-client",
-            company_enabled=True,
-        )
-    assert spool.pending("https://test.example", scope_id="company", credential_id="company-client") == []
-
-    spool.capture("codex", "paused-session", transcript, "https://test.example", enabled=False)
-    assert all("Would be company" not in item["text"] for item in spool.pending("https://test.example"))
+        spool.mark_session("codex", "session", transcript, "https://test.example")
+    with pytest.raises(ValueError, match="scope changed"):
+        spool.capture("codex", "session", transcript, "https://test.example")
+    assert spool.pending("https://test.example") == []
 
 
-def test_company_replay_requires_original_credential(tmp_path):
+def test_text_from_a_paused_stop_is_not_queued(tmp_path):
     transcript = tmp_path / "session.jsonl"
-    transcript.write_text("")
+    transcript.write_text(json.dumps({"type": "user", "message": {"role": "user", "content": "Said while paused"}}) + "\n")
     spool = Spool(tmp_path / "spool.sqlite")
-    spool.mark_session(
-        "codex",
-        "session",
-        transcript,
-        "https://test.example",
-        scope_id="company",
-        project_id="project-a",
-        repo_id="github.com/hexera/project-a",
-        credential_id="company-a",
-        company_enabled=True,
-    )
-    with transcript.open("a") as stream:
-        stream.write(json.dumps({"type": "user", "message": {"role": "user", "content": "Company A queued text"}}) + "\n")
-    spool.capture(
-        "codex",
-        "session",
-        transcript,
-        "https://test.example",
-        scope_id="company",
-        project_id="project-a",
-        repo_id="github.com/hexera/project-a",
-        credential_id="company-a",
-        company_enabled=True,
-    )
-
-    assert spool.pending("https://test.example", scope_id="company", credential_id="company-b") == []
-    assert [item["text"] for item in spool.pending("https://test.example", scope_id="company", credential_id="company-a")] == ["user: Company A queued text"]
+    spool.capture("codex", "paused-session", transcript, "https://test.example", enabled=False)
+    assert spool.pending("https://test.example") == []
 
 
 def test_pending_limit_is_applied_in_query(tmp_path):
