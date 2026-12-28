@@ -147,11 +147,18 @@ def test_an_answer_must_name_both_facts_and_give_a_reason():
     assert read_answers({"answers": [good]}, 1) == ["Old: tide app on basalt. New: tide app on juniper. It moved."]
     for change in ({"old": ""}, {"new": None}, {"why": " "}, {"lost": None}, {"lost": ""}, {"replaces": "true"}, {"n": 2}, {"n": "1"}):
         assert read_answers({"answers": [{**good, **change}]}, 1) == [None]  # no readable answer
-    for change in ({"lost": ["at most 2 GB each"]}, {"lost": [""]}, {"replaces": False}):
+    for change in ({"lost": ["at most 2 GB each"]}, {"lost": [""]}, {"replaces": False}, {"replaces": False, "lost": None, "old": 5}):
         assert read_answers({"answers": [{**good, **change}]}, 1) == [""]  # both facts stay
     assert read_answers({"answers": [good, {**good, "replaces": False}]}, 1) == [None]
     assert read_answers({"answers": [{name: value for name, value in good.items() if name != "lost"}]}, 1) == [None]
     assert read_answers({"answers": [good]}, 2) == ["Old: tide app on basalt. New: tide app on juniper. It moved.", None]
+
+
+def test_a_name_in_parts_is_read_as_text():
+    parts = {"n": 1, "old": {"subject": "Tide app", "property": "runs on basalt"}, "new": "tide app on juniper", "lost": [], "why": "It moved.", "replaces": True}
+    assert read_answers({"answers": [parts]}, 1) == ["Old: Tide app: runs on basalt. New: tide app on juniper. It moved."]
+    for unclear in ({}, {"subject": ""}, {"subject": "Tide app", "port": 8600}, ["Tide app"]):
+        assert read_answers({"answers": [{**parts, "old": unclear}]}, 1) == [None]
 
 
 @pytest.mark.parametrize("fence", ["{}", "```json\n{}\n```", "Here it is: {}"])

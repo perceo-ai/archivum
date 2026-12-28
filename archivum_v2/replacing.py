@@ -30,7 +30,7 @@ CHECK_PROMPT = (
     "It does not when the new fact is a plan, wish or suggestion and the old one says how things are, or "
     "when the new fact may describe an earlier time, for example because it has no date. If you are not sure, it does not.\n"
     "Return JSON {\"answers\": [{\"n\": 1, \"old\": \"...\", \"new\": \"...\", \"lost\": [], \"why\": \"...\", \"replaces\": false}]}. "
-    "old and new name exactly what each fact is about, including the machine, project or person. lost lists every such part "
+    "old and new are plain text and name exactly what each fact is about, including the machine, project or person. lost lists every such part "
     "of the old fact that the new fact neither repeats nor changes, however minor it seems; the outdated value itself, "
     "details of the old place or version that ended together with it (an address, path or size), its date and who reported it "
     "do not belong there. When lost is not empty, replaces is false. why is one sentence "
@@ -93,6 +93,12 @@ def once(fields):
     return dict(fields) if len(dict(fields)) == len(fields) else {}
 
 
+def named(value):
+    """What an answer calls a fact. Now and then the model splits the name into parts: {"subject": "...", "property": "..."}."""
+    parts = list(value.values()) if isinstance(value, dict) else [value]
+    return ": ".join(part.strip() for part in parts) if parts and all(isinstance(part, str) and part.strip() for part in parts) else ""
+
+
 def read_answers(content, count):
     """For each pair a reason if the reply clearly approves it, "" if it does not, None without one readable answer."""
     reasons, seen = [None] * count, set()
@@ -100,11 +106,14 @@ def read_answers(content, count):
         n = answer.get("n") if isinstance(answer, dict) else None
         if type(n) is not int or not 1 <= n <= count:
             continue
-        told, lost, replaces = [answer.get(name) for name in ("old", "new", "why")], answer.get("lost"), answer.get("replaces")
-        readable = isinstance(lost, list) and isinstance(replaces, bool) and all(isinstance(value, str) and value.strip() for value in told)
+        old, new, why, lost, replaces = named(answer.get("old")), named(answer.get("new")), answer.get("why"), answer.get("lost"), answer.get("replaces")
+        reason = None
         # Asked only for a verdict, the model saw that a limit would be lost, called it minor and still approved.
-        approved = readable and replaces and not lost
+        if replaces is False or (isinstance(lost, list) and lost):
+            reason = ""  # a refusal needs nothing else
+        elif replaces is True and lost == [] and old and new and isinstance(why, str) and why.strip():
+            reason = f"Old: {old}. New: {new}. {why.strip()}"[:1000]
         # Two answers for one pair contradict each other or are a mistake.
-        reasons[n - 1] = None if n in seen or not readable else f"Old: {told[0].strip()}. New: {told[1].strip()}. {told[2].strip()}"[:1000] if approved else ""
+        reasons[n - 1] = None if n in seen else reason
         seen.add(n)
     return reasons
