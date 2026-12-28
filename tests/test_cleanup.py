@@ -1,41 +1,33 @@
 import json
-import sqlite3
+import random
 import stat
 
 import pytest
 
-from archivum_v2.api import process_pending
-from archivum_v2.cleanup import KINDS, apply, contents, main, plan, try_on_copy, undo
+from archivum_v2.cleanup import apply, contents, main, plan, undo
 from archivum_v2.knowledge_map import KnowledgeMap
 from archivum_v2.memory import Memory
 
 MANAGER, OWNER = "From Willow (agent manager). Orchard news for the owner.", "what is new in orchard"
-FACTS = {
-    "manager": ("The owner wants no pushes on Fridays.", "The owner was informed that the Orchard export writes semicolons.",
-                "The owner was informed on 2026-08-01 that Orchard moved to juniper.", "Orchard PR #93 is pushed and all 412 tests pass.", "Orchard keeps backups for a week."),
-    "owner": ("The owner wants short answers.", "The owner was informed that Orchard has a new icon.", "Orchard PR #94 is pushed and all 413 tests pass."),
-    "naming": ("The owner wants to fix the Orchard login.",),
-    "again": ("Orchard keeps the backups for a week.",),
-}
+OLD, NEW = "The owner was informed that the Orchard export writes semicolons.", "The Orchard export writes semicolons."
 
 
-def tell(memory, name, message, *facts, day="2026-08-01"):
-    memory.capture("claude", name, f"[{day}T10:00:00.000Z] user: {message}\n[{day}T10:01:00.000Z] assistant: Done.")
-    # Stored directly, as before the rules about who said what.
-    memory.apply(memory.pending()[0]["id"], [{"text": text, "topic": f"project:orchard:{name}-{number}", "occurred_at": None} for number, text in enumerate(facts)])
+def tell(memory, name, message, *facts, day="2026-08-01", occurred_at=None):
+    memory.capture("claude", name, f"[{day}T10:00:00.000Z] user: {message}\n[{day}T10:01:00.000Z] assistant: Done." if message else "a note")
+    memory.apply(memory.pending()[0]["id"], [{"text": text, "topic": f"project:orchard:{name}-{number}", "occurred_at": occurred_at} for number, text in enumerate(facts)])
 
 
 @pytest.fixture
 def memory(tmp_path):
     memory = Memory(tmp_path / "test.sqlite")
-    for name, message in (("manager", MANAGER), ("owner", OWNER), ("naming", "Name a coding task from the request below."), ("again", MANAGER)):
-        tell(memory, name, message, *FACTS[name])
+    tell(memory, "manager", MANAGER, OLD, "The owner wants no pushes on Fridays.", "Orchard PR #93 is pushed and all 412 tests pass.", "Orchard keeps backups for a week.")
+    tell(memory, "typed", OWNER, "The owner was informed that Orchard has a new icon.", "The owner wants short answers.")
     return memory
 
 
 def planned(memory):
     with memory.connect() as database:
-        return plan(database)
+        return plan(database, ("Willow",))
 
 
 def everything(memory):
@@ -47,130 +39,171 @@ def current(memory):
     return {fact["text"] for fact in memory.recall(limit=100)}
 
 
-def test_what_is_planned(memory):
-    found = {(change["kind"], change["old"], change["new"]) for change in planned(memory)}
-    assert {one for one in found if one[0] != "repeat"} == {
-        ("credit", "The owner wants no pushes on Fridays.", "According to Willow, the owner wants no pushes on Fridays."),
-        ("informed", "The owner was informed that the Orchard export writes semicolons.", "The Orchard export writes semicolons."),
-        ("progress", "Orchard PR #93 is pushed and all 412 tests pass.", None),
-        ("naming", "The owner wants to fix the Orchard login.", None)}  # the dated one would lose its only date
-    assert [kind for kind, _, _ in found].count("repeat") == 1
+def source(memory, name):
+    with memory.connect() as database:
+        return database.execute("SELECT id FROM sources WHERE external_id = ?", (name,)).fetchone()[0]
 
 
-@pytest.mark.parametrize("name, message, fact", [
-    ("typed", OWNER, "The owner wants no pushes on Fridays."),
-    ("quoted", "please keep to this: no pushes on Fridays", "The owner was informed that the Orchard export writes semicolons."),
+def test_only_what_the_owner_was_informed_of_changes(memory):
+    assert [(change["old"], change["new"]) for change in planned(memory)] == [(OLD, NEW)]
+
+
+@pytest.mark.parametrize("message, text", [
+    (OWNER, "The owner was informed that Orchard moved to juniper."),
+    (None, "The owner was informed that Orchard moved to juniper."),  # a note: no certain speaker
+    (MANAGER, "The owner was informed on 2026-08-01 that Orchard moved to juniper."),  # its only date
+    (MANAGER, "The owner was informed that Orchard should move to juniper."),
+    (MANAGER, "The owner was informed that the owner wants tea."),
+    (MANAGER, "The owner was informed that Orchard keeps backups for a week."),  # stored already
 ])
-def test_what_the_owner_may_have_said_in_any_text_stays(memory, name, message, fact):
-    tell(memory, name, message, fact, day="2026-08-02")
-    assert fact not in {change["old"] for change in planned(memory)}
+def test_what_is_not_certain_stays(memory, message, text):
+    tell(memory, "more", message, text)
+    assert text not in {change["old"] for change in planned(memory)}
 
 
-def test_notes_and_corrections_stay(memory):
-    memory.capture("claude", "note", "The owner was informed that Orchard is old.")
-    process_pending(memory, lambda text, known: [{"text": "The owner was informed that Orchard is old.", "topic": None}])
-    fact = next(fact for fact in memory.recall(limit=100) if fact["text"].startswith("Orchard PR #93"))
-    memory.correct(fact["id"], "Orchard PR #93 is pushed and all 411 tests pass.")
-    assert not {change["old"] for change in planned(memory)} & {"The owner was informed that Orchard is old.", "Orchard PR #93 is pushed and all 411 tests pass."}
+def test_a_date_that_is_also_stored_may_go(memory):
+    tell(memory, "more", MANAGER, "The owner was informed on 2026-08-01 that Orchard moved to juniper.", occurred_at="2026-08-01")
+    assert "Orchard moved to juniper." in {change["new"] for change in planned(memory)}
 
 
-def test_numbered_parts_are_no_repeat(memory):
-    tell(memory, "parts", MANAGER, "Work package WP-01 is about the login.", "Work package WP-02 is about the login.")
-    assert not any("WP-0" in change["old"] for change in planned(memory))
+def test_what_the_owner_said_in_another_text_stays(memory):
+    tell(memory, "more", OWNER, OLD, day="2026-08-02")
+    assert planned(memory) == []
 
 
 def test_apply_and_undo(memory):
     before, shown = everything(memory), current(memory)
-    run, done = apply(memory, planned(memory), list(KINDS))
-    assert done == {"naming": 1, "repeat": 1, "progress": 1, "credit": 1, "informed": 1}
-    assert len(everything(memory)["facts"]) == len(before["facts"])  # nothing is deleted
-    assert "According to Willow, the owner wants no pushes on Fridays." in current(memory) and len(current(memory)) == len(shown) - 3
-    assert [fact["text"] for fact in memory.recall("semicolons")] == ["The Orchard export writes semicolons."]
-    assert not memory.recall("login") and not memory.recall("informed semicolons")[0]["text"].startswith("The owner was")
-    history = {fact["text"]: fact for fact in memory.history()}
-    assert history["The Orchard export writes semicolons."]["text_before"].startswith("The owner was informed")
-    assert history["The owner wants to fix the Orchard login."]["hidden_because"] == "naming"
-    assert undo(memory, run) == 5
-    assert everything(memory) == before and current(memory) == shown
+    run, done = apply(memory, planned(memory))
+    assert done == {"changed": 1} and current(memory) == shown - {OLD} | {NEW}
+    assert [fact["text"] for fact in memory.recall("semicolons")] == [NEW] and OLD not in {fact["text"] for fact in memory.recall("informed")}
+    assert next(fact for fact in memory.history() if fact["text"] == NEW)["text_before"] == OLD
+    assert undo(memory, run) == 1 and everything(memory) == before
     with pytest.raises(ValueError):
         undo(memory, run)
 
 
-def test_only_the_chosen_kinds(memory):
-    _, done = apply(memory, planned(memory), ["informed"])
-    assert done == {"informed": 1}
-    with pytest.raises(ValueError):
-        apply(memory, planned(memory), ["all"])
-
-
 def test_what_changed_since_the_plan_stays(memory):
     changes = planned(memory)
-    tell(memory, "typed", OWNER, "The owner wants no pushes on Fridays.", "Orchard PR #93 is pushed and all 412 tests pass.", day="2026-08-02")
-    tell(memory, "other", MANAGER, "The Orchard export writes semicolons.")
-    _, done = apply(memory, changes, ["credit", "progress", "informed"])
-    assert done == {"left alone": 3} and "The owner wants no pushes on Fridays." in current(memory)
+    tell(memory, "more", OWNER, OLD, day="2026-08-02")
+    assert apply(memory, changes)[1] == {"left alone": 1} and OLD in current(memory)
 
 
-def test_undo_keeps_what_came_later(memory):
-    run, _ = apply(memory, planned(memory), list(KINDS))
-    fact = next(fact for fact in memory.recall(limit=100) if fact["text"].startswith("According to"))
-    memory.correct(fact["id"], "Orchard has no rule about Fridays.")
-    tell(memory, "later", OWNER, "Orchard is written in Rust.", day="2026-08-03")
+def test_new_words_stored_since_the_plan_are_not_doubled(memory):
+    changes = planned(memory)
+    tell(memory, "more", MANAGER, NEW)
+    assert apply(memory, changes)[1] == {"left alone": 1} and {OLD, NEW} <= current(memory)
+
+
+@pytest.mark.parametrize("message", [OWNER, MANAGER])
+def test_what_a_later_text_said_in_the_new_words_stays_after_the_undo(memory, message):
+    before = everything(memory)
+    run, _ = apply(memory, planned(memory))
+    tell(memory, "later", message, NEW, day="2026-08-02")
     undo(memory, run)
-    assert {"Orchard has no rule about Fridays.", "Orchard is written in Rust."} <= current(memory)
-    assert "The owner wants no pushes on Fridays." not in current(memory)  # corrected, and kept in the history
-    assert "The owner wants no pushes on Fridays." in {fact["text"] for fact in memory.history()}
+    facts, later = {fact["text"]: fact for fact in memory.recall(limit=100)}, source(memory, "later")
+    assert facts[NEW]["source_ids"] == [later] and later not in facts[OLD]["source_ids"]
+    memory.delete_source(later)
+    assert everything(memory) == before  # nothing of the later text was left in the old fact
 
 
-def test_a_hidden_fact_that_is_said_again_is_shown(memory):
-    run, _ = apply(memory, planned(memory), ["naming"])
-    assert "The owner wants to fix the Orchard login." not in current(memory)
-    tell(memory, "typed", OWNER, "The owner wants to fix the Orchard login.", day="2026-08-02")
-    assert "The owner wants to fix the Orchard login." in current(memory)
+def test_new_words_with_a_newer_date_stay_beside_the_old_ones(memory):
+    run, _ = apply(memory, planned(memory))
+    tell(memory, "later", OWNER, NEW, day="2026-08-02")
+    tell(memory, "dated", OWNER, NEW, day="2026-08-03", occurred_at="2026-08-03")
+    undo(memory, run)
+    facts = {fact["text"]: fact for fact in memory.recall(limit=100)}
+    assert set(facts[NEW]["source_ids"]) == {source(memory, "later"), source(memory, "dated")} and facts[OLD]["source_ids"] == [source(memory, "manager")]
 
 
-def test_a_hidden_repeat_is_shown_when_the_other_one_is_deleted(memory):
-    change = next(change for change in planned(memory) if change["kind"] == "repeat")
-    apply(memory, [change], ["repeat"])
-    kept = next(fact for fact in memory.recall(limit=100) if fact["id"] == change["same_as"])
-    assert change["old"] not in current(memory)
-    memory.delete_source(kept["source_id"])
-    assert change["old"] in current(memory)
+def test_what_was_replaced_meanwhile_does_not_come_back(memory):
+    run, _ = apply(memory, planned(memory))
+    tell(memory, "later", OWNER, NEW, day="2026-08-02")
+    memory.correct(next(fact for fact in memory.recall(limit=100) if fact["text"] == NEW)["id"], "The Orchard export writes commas.")
+    undo(memory, run)
+    assert not {OLD, NEW} & current(memory) and {OLD, NEW} <= {fact["text"] for fact in memory.history()}
 
 
-def test_the_map_leaves_hidden_facts_out(memory):
-    found = KnowledgeMap(memory)
-    found._refresh()
-    before = len(found.facts)
-    apply(memory, planned(memory), ["naming", "progress"])
-    found._refresh()
-    assert len(found.facts) < before
+def test_a_deleted_text_does_not_come_back_with_the_undo(memory):
+    run, _ = apply(memory, planned(memory))
+    tell(memory, "later", OWNER, NEW, day="2026-08-02")
+    memory.delete_source(source(memory, "manager"))
+    assert undo(memory, run) == 0
+    assert NEW in current(memory) and OLD not in {fact["text"] for fact in memory.history()}
 
 
-def test_the_commands(memory, tmp_path, capsys):
-    path, file, before = str(memory.path), tmp_path / "plan.json", everything(memory)
-    main(["plan", path, str(file)])
-    assert stat.S_IMODE(file.stat().st_mode) == 0o600 and "pushes" not in capsys.readouterr().out
-    main(["try", path, str(file)])
-    result = json.loads(capsys.readouterr().out)
-    assert result["different afterwards"] == [] and result["restored"] == 5 and everything(memory) == before
-    main(["apply", path, str(file), "--kinds", "credit,naming"])
-    run = capsys.readouterr().out.split()[1].rstrip(":")
-    main(["runs", path])
-    assert run in capsys.readouterr().out
-    main(["undo", path, run])
+def test_a_text_that_is_still_read_waits(memory):
+    changes = planned(memory)
+    with memory.connect() as database:
+        database.execute("UPDATE sources SET status = 'pending' WHERE external_id = 'manager'")
+    assert planned(memory) == [] and apply(memory, changes)[1] == {"left alone": 1}
+
+
+@pytest.mark.parametrize("seed", range(25))
+def test_after_the_undo_all_is_as_if_there_had_been_no_cleanup(tmp_path, seed):
+    """The same random texts, repeats and deletions, once with a cleanup in between that is undone and once without."""
+    seen = []
+    for cleaned in (True, False):
+        chance, memory = random.Random(seed), Memory(tmp_path / f"{cleaned}.sqlite")
+        old, new = [f"The owner was informed that part {n} is ready to use." for n in range(4)], [f"Part {n} is ready to use." for n in range(4)]
+        for name in range(4):
+            tell(memory, f"first-{name}", MANAGER, *chance.sample(old, 2))
+        run = apply(memory, planned(memory))[0] if cleaned else None
+        for name in range(6):
+            tell(memory, f"later-{name}", chance.choice([OWNER, MANAGER]), chance.choice(new), day=f"2026-08-1{name}", occurred_at=chance.choice([None, f"2026-08-1{name}"]))
+            if chance.random() < 0.3:
+                gone = chance.choice([f"first-{chance.randrange(4)}", f"later-{chance.randrange(name + 1)}"])
+                with memory.connect() as database:
+                    row = database.execute("SELECT id FROM sources WHERE external_id = ?", (gone,)).fetchone()
+                if row:
+                    memory.delete_source(row[0])
+        if cleaned:
+            undo(memory, run)
+        with memory.connect() as database:
+            names = dict(database.execute("SELECT id, external_id FROM sources"))
+        facts = memory.recall(limit=100)
+        seen.append((sorted(fact["text"] for fact in facts), {(text, names[one]) for text in {fact["text"] for fact in facts}
+                                                              for fact in memory.history() if fact["text"] == text for one in fact["source_ids"]}))
+    assert seen[0] == seen[1]
+
+
+def test_the_later_run_is_undone_first(memory):
+    before = everything(memory)
+    first, _ = apply(memory, planned(memory))
+    fact = next(fact for fact in memory.recall(limit=100) if fact["text"] == NEW)
+    second, _ = apply(memory, [{"id": fact["id"], "old": NEW, "new": "Orchard exports have semicolons.", "sources": fact["source_ids"]}])
+    with pytest.raises(ValueError, match=second):
+        undo(memory, first)
+    undo(memory, second)
+    undo(memory, first)
     assert everything(memory) == before
-
-
-def test_the_previous_version_can_still_read_the_database(memory):
-    apply(memory, planned(memory), list(KINDS))
-    with sqlite3.connect(memory.path) as database:
-        assert database.execute("SELECT COUNT(*) FROM facts WHERE text LIKE 'According to Willow%'").fetchone()[0] == 1
 
 
 def test_a_failure_changes_nothing(memory):
     before, changes = everything(memory), planned(memory)
     with pytest.raises(KeyError):
-        apply(memory, [*changes, {"id": "x", "kind": "credit"}], list(KINDS))
+        apply(memory, [*changes, {"id": "x"}])
     assert everything(memory) == before
-    assert try_on_copy(memory.path, changes, list(KINDS))["different afterwards"] == []
+
+
+def test_the_map_shows_the_new_words(memory):
+    found = KnowledgeMap(memory)
+    found._refresh()
+    before = found.version
+    apply(memory, planned(memory))
+    found._refresh()
+    assert found.version != before
+
+
+def test_the_commands(memory, tmp_path, capsys):
+    path, file, before = str(memory.path), tmp_path / "plan.json", everything(memory)
+    main(["plan", path, str(file)])
+    assert stat.S_IMODE(file.stat().st_mode) == 0o600 and capsys.readouterr().out == "1 facts would change\n"
+    main(["try", path, str(file)])
+    result = json.loads(capsys.readouterr().out)
+    assert result["different afterwards"] == [] and result["restored"] == 1 and everything(memory) == before
+    main(["apply", path, str(file)])
+    run = capsys.readouterr().out.split()[1].rstrip(":")
+    main(["runs", path])
+    assert run in capsys.readouterr().out
+    main(["undo", path, run])
+    assert everything(memory) == before

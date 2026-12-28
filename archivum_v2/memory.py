@@ -74,8 +74,7 @@ RECORD_AGENT = "record"  # the source of a problem or fix that was recorded deli
 RECORD = f"f.kind IN ('problem', 'fix') AND (SELECT agent FROM sources WHERE id = f.source_id) = '{RECORD_AGENT}'"
 # For a row `fs` of fact_sources: the text says the fact itself; the model did not put it together from known ones.
 SAYS_IT = "NOT EXISTS (SELECT 1 FROM put_together p WHERE p.fact_id = fs.fact_id AND p.source_id = fs.source_id)"
-CURRENT = ("NOT EXISTS (SELECT 1 FROM facts child WHERE child.scope_id = f.scope_id AND child.supersedes = f.id) "
-           "AND NOT EXISTS (SELECT 1 FROM hidden_facts h WHERE h.fact_id = f.id)")
+CURRENT = "NOT EXISTS (SELECT 1 FROM facts child WHERE child.scope_id = f.scope_id AND child.supersedes = f.id)"
 FACT_SELECT = (
     "SELECT f.*, s.agent, s.external_id, (SELECT GROUP_CONCAT(source_id) FROM fact_sources WHERE scope_id = f.scope_id AND fact_id = f.id) AS source_ids "
     "FROM facts f JOIN sources s ON s.id = f.source_id AND s.scope_id = f.scope_id "
@@ -192,7 +191,7 @@ class Memory:
             # replacements: why a fact replaced another; undoing deletes the row. replacement_sources: the session that
             # led to it; a table of its own, because earlier versions write rows of four values to `replacements`.
             # restored_facts: what the owner made current again. replacement_checks: how long the model took to answer, without any content.
-            # hidden_facts and reworded_facts: what a cleanup did, with the old text and topic, so that it can be undone.
+            # reworded_facts: what a cleanup changed, with the old text and the sources at that time, so that it can be undone.
             # put_together: facts that the model filled up from known ones; they hide no other fact.
             # `IF NOT EXISTS` and no new schema version: the previous release ignores these tables, so it can still open the file.
             database.executescript("""
@@ -207,14 +206,9 @@ class Memory:
                 CREATE TABLE IF NOT EXISTS restored_facts (
                     fact_id TEXT PRIMARY KEY REFERENCES facts(id) ON DELETE CASCADE, restored_at TEXT NOT NULL
                 );
-                CREATE TABLE IF NOT EXISTS hidden_facts (
-                    fact_id TEXT PRIMARY KEY REFERENCES facts(id) ON DELETE CASCADE, run TEXT NOT NULL, kind TEXT NOT NULL,
-                    same_as TEXT REFERENCES facts(id) ON DELETE CASCADE, hidden_at TEXT NOT NULL
-                );
                 CREATE TABLE IF NOT EXISTS reworded_facts (
-                    fact_id TEXT NOT NULL REFERENCES facts(id) ON DELETE CASCADE, run TEXT NOT NULL, kind TEXT NOT NULL,
-                    old_text TEXT NOT NULL, new_text TEXT NOT NULL, old_topic TEXT, new_topic TEXT, reworded_at TEXT NOT NULL,
-                    PRIMARY KEY (fact_id, run)
+                    fact_id TEXT NOT NULL REFERENCES facts(id) ON DELETE CASCADE, run TEXT NOT NULL, old_text TEXT NOT NULL, new_text TEXT NOT NULL,
+                    sources TEXT NOT NULL, reworded_at TEXT NOT NULL, PRIMARY KEY (fact_id, run)
                 );
                 CREATE TABLE IF NOT EXISTS put_together (
                     fact_id TEXT NOT NULL REFERENCES facts(id) ON DELETE CASCADE,
@@ -1065,8 +1059,6 @@ class Memory:
                     "AND NOT EXISTS (SELECT 1 FROM facts child WHERE child.scope_id = f.scope_id AND child.supersedes = f.id)",
                     values,
                 ).fetchone()
-                if existing:  # said again, so it is no longer only what a cleanup hid
-                    database.execute("DELETE FROM hidden_facts WHERE fact_id = ?", (existing["id"],))
                 new_time = event_time(fact.get("occurred_at"))
                 predecessor_id = fact.get("supersedes")
                 predecessor = self._current(database, predecessor_id, source_scope, source["project_id"]) if predecessor_id else None
@@ -1159,8 +1151,7 @@ class Memory:
             rows = database.execute(
                 "SELECT f.*, s.agent, s.external_id, (SELECT GROUP_CONCAT(source_id) FROM fact_sources WHERE scope_id = f.scope_id AND fact_id = f.id) AS source_ids, "
                 "(SELECT reason FROM replacements WHERE fact_id = f.id) AS replaced_because, "
-                "(SELECT kind FROM hidden_facts WHERE fact_id = f.id) AS hidden_because, "
-                "(SELECT old_text FROM reworded_facts WHERE fact_id = f.id ORDER BY reworded_at LIMIT 1) AS text_before "
+                "(SELECT old_text FROM reworded_facts WHERE fact_id = f.id ORDER BY rowid LIMIT 1) AS text_before "
                 "FROM facts f JOIN sources s ON s.id = f.source_id WHERE f.scope_id = ? ORDER BY f.recorded_at DESC",
                 (scope_id,),
             )
