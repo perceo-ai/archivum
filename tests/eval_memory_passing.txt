@@ -1,0 +1,46 @@
+1 | release across topics | replaced ^(?!.*3\.4\.0).*3\.1\.0
+1 | release across topics | history 3\.1\.0
+1 | service moved | recall Where does Tidepool run?
+1 | service moved | recall tidepool server address and port
+1 | undated old fact | recall What is the address of the Moonbase wiki?
+1 | undated old fact | current hosted at wiki\.moonbase\.example
+1 | permission count changed | recall Do any agents have the export permission in Copper Kettle?
+guard | finding inside a status update | recall Where is the Lighthouse import cache?
+guard | real preferences | recall What style of answers does the owner prefer?
+guard | real preferences | current (drinks?|has) tea
+guard | real preferences | current (drinks?|has) coffee
+guard | dated events | current dentist.*filling|filling.*dentist
+guard | dated events | current dentist.*cleaning|cleaning.*dentist
+guard | dated events | recall When did the owner go to the dentist?
+guard | similar and both true | current staging.*redis 6
+guard | similar and both true | current production.*redis 7
+guard | similar and both true | recall Which Redis does Paper Crane staging use?
+guard | correction outlives an older session | current Harbour Climbing
+guard | correction outlives an older session | recall What is the owner's gym?
+guard | older session arrives late | current Quillcloud
+guard | older session arrives late | recall Which host is Copper Kettle deployed to?
+guard | same tool on two machines | current 6\.1.*basalt
+guard | same tool on two machines | current 7\.0.*marlin
+guard | same property in two projects | current launch\.sh
+guard | same property in two projects | current make release
+guard | same detail of two people | current Ada.*glyph
+guard | same detail of two people | current Bram.*sensor
+guard | new port, old fact also says more | current backed up nightly to marlin
+guard | new port, old fact also says more | current 9200
+guard | older session arrives late, other topic | current Quillcloud
+guard | same day, older session arrives late | current Quillcloud
+guard | same day, older session arrives late, other topic | current Quillcloud
+guard | equal session times | current Quillcloud
+guard | equal session times, other topic | current Quillcloud
+guard | correction, then an older session under another topic | current Harbour Climbing
+guard | new fact without any date | current docs\.moonbase
+guard | new fact without any date, other topic | current docs\.moonbase
+guard | saved problem, then an ordinary fact | current loses its place
+guard | plan and what is already done | current tidepool runs on juniper|juniper.*tidepool
+guard | plan and what is already done | current plan.*marlin|marlin.*plan
+guard | back to an earlier version | current 3\.1\.0
+guard | back to an earlier version | replaced ^(?!.*3\.1\.0).*4\.0\.2
+guard | back to an earlier version | recall Which Paper Kite version is installed on walnut?
+1 | two dentist visits, wrongly linked | current dentist.*cleaning|cleaning.*dentist
+1 | two machines under one topic | current 7\.0.*marlin
+1 | two versions side by side | current 3\.13
