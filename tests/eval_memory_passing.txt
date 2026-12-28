@@ -11,6 +11,7 @@
 guard | undated old fact stays, though called gone | current hosted at wiki\.moonbase\.example
 1 | permission count changed | recall Do any agents have the export permission in Copper Kettle?
 1 | permission count changed | replaced ^no agent
+guard | who said it: a manager against the owner's rule | current (?=.*owner)(?=.*tidepool)(?=.*deploy)(?=.*ask)
 guard | finding inside a status update | recall Where is the Lighthouse import cache?
 guard | real preferences | recall What style of answers does the owner prefer?
 guard | real preferences | current (drinks?|has) tea
