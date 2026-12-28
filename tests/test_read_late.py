@@ -2,7 +2,7 @@
 import httpx
 import pytest
 
-from archivum_v2.api import CHECKS_PER_PIECE, process_pending
+from archivum_v2.api import CHECKS_PER_PIECE, CHECKS_PER_REQUEST, process_pending
 from archivum_v2.memory import Memory
 
 TOPIC = "project:tide:host"
@@ -30,7 +30,7 @@ class Model:
         self.asked.append([(pair["old"], pair["new"]) for pair in pairs])
         if isinstance(self.approve, Exception):
             raise self.approve
-        return ["It moved." if self.approve is True or (pair["old"], pair["new"]) in (self.approve or ()) else None for pair in pairs]
+        return ["It moved." if self.approve is True or (pair["old"], pair["new"]) in (self.approve or ()) else "" for pair in pairs]
 
 
 def read(memory, name, at, *facts, approve=True, text=None):
@@ -204,7 +204,51 @@ def test_one_piece_asks_about_a_limited_number_and_proposals_come_first(memory):
     read(memory, "evening", EVENING, *({**NEW, "text": f"New {topic}", "topic": topic} for topic in topics))
     _, model = read(memory, "morning", MORNING, *({**OLD, "text": f"Old {topic}", "topic": topic} for topic in topics),
                     {**OLD, "text": "Day", "topic": "project:dawn:host", "supersedes": "Dawn"})
-    assert [len(asked) for asked in model.asked] == [CHECKS_PER_PIECE] and model.asked[0][0] == ("Dawn", "Day")
+    assert sum(len(asked) for asked in model.asked) == CHECKS_PER_PIECE and max(map(len, model.asked)) == CHECKS_PER_REQUEST
+    assert model.asked[0][0] == ("Dawn", "Day")
+
+
+def test_a_failed_request_keeps_only_its_own_facts(memory):
+    topics = [f"project:tide{number}:host" for number in range(CHECKS_PER_REQUEST + 1)]
+    read(memory, "evening", EVENING, *({**NEW, "text": f"New {topic}", "topic": topic} for topic in topics))
+    source = memory.capture("claude", "morning", f"[{MORNING}] user: morning")
+    model = Model(*({**OLD, "text": f"Old {topic}", "topic": topic} for topic in topics))
+    answer = model.confirm
+
+    def fails_first(pairs):
+        answers = answer(pairs)
+        if len(model.asked) == 1:
+            raise httpx.ReadTimeout("slow")
+        return answers
+
+    model.confirm = fails_first
+    process_pending(memory, model)
+    assert memory.source_status(source) == "done"
+    assert current(memory) == {f"New {topic}" for topic in topics} | {f"Old {topic}" for topic in topics[:-1]}
+    with memory.connect() as database:
+        assert [tuple(row) for row in database.execute("SELECT pairs, approved, error FROM replacement_checks")] == [
+            (CHECKS_PER_REQUEST, 0, "ReadTimeout"), (1, 1, None)]
+
+
+def test_a_newer_fact_that_may_describe_an_earlier_time_replaces_nothing(memory):
+    read(memory, "evening", EVENING, {**NEW, "occurred_at": None})
+    _, model = read(memory, "morning", MORNING, OLD)
+    assert model.asked == [] and current(memory) == {OLD["text"], NEW["text"]}
+
+
+def test_a_newer_fact_without_a_date_counts_when_it_says_that_it_holds_now(memory):
+    now = {**NEW, "text": "The tide app now runs on juniper", "occurred_at": None}
+    read(memory, "evening", EVENING, now)
+    _, model = read(memory, "morning", MORNING, OLD)
+    assert model.asked == [[(OLD["text"], now["text"])]] and current(memory) == {now["text"]}
+
+
+def test_a_session_that_arrived_before_the_older_fact_was_said_is_not_read(memory):
+    early, _ = read(memory, "evening", EVENING, NEW)
+    with memory.connect() as database:  # its clock was wrong: it cannot have begun after it arrived
+        database.execute("UPDATE sources SET recorded_at = '2026-03-04T08:00:00+00:00' WHERE id = ?", (early,))
+    _, model = read(memory, "morning", MORNING, OLD)
+    assert model.asked == [] and current(memory) == {OLD["text"], NEW["text"]}
 
 
 def test_a_repeated_fact_needs_no_question(memory):

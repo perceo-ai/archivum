@@ -744,9 +744,14 @@ class Memory:
     @staticmethod
     def _stated_after(database, fact_id, source_id, said):
         """A source that stated the fact in a session begun after the time `said`, or that is the owner's later correction."""
-        for row in database.execute("SELECT s.id, s.agent, s.text, s.recorded_at FROM fact_sources fs JOIN sources s ON s.id = fs.source_id "
-                                    "WHERE fs.fact_id = ? AND s.id != ? ORDER BY s.recorded_at DESC", (fact_id, source_id)):
-            stated = moment(row["recorded_at"]) if row["agent"] == "owner" else (session_times(row["text"]) or (None,))[0]
+        for row in database.execute("SELECT s.id, s.agent, s.recorded_at FROM fact_sources fs JOIN sources s ON s.id = fs.source_id "
+                                    "WHERE fs.fact_id = ? AND s.id != ? ORDER BY s.recorded_at DESC", (fact_id, source_id)).fetchall():
+            stated = moment(row["recorded_at"])
+            if not stated or stated <= said:
+                continue  # it arrived before that time, so it cannot have begun after it: no need to load its text
+            if row["agent"] != "owner":
+                text = database.execute("SELECT text FROM sources WHERE id = ?", (row["id"],)).fetchone()["text"]
+                stated = (session_times(text) or (None,))[0]
             if stated and stated > said:
                 return row["id"]
         return None
@@ -762,6 +767,8 @@ class Memory:
         if any(row["text"].lower() == text.lower() for row in rows) or self._replaced_before(database, source_id, source, text, end):
             return  # stored already, also when the owner restored it, or known to be old
         for row in rows:
+            if may_be_past(row["text"], row["occurred_at"]):
+                continue
             stated = self._stated_after(database, row["id"], source_id, said[1])
             if stated and happened_order(row["occurred_at"], fact.get("occurred_at")) != -1 and self._first_copy(database, row["id"]):
                 yield row, stated
