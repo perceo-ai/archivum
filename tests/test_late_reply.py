@@ -66,6 +66,31 @@ def test_a_late_reply_is_stored_with_its_own_turn(session):
     assert session.captured() == ["user: question\n\nassistant: answer"]
 
 
+def typed_meanwhile(text):
+    return {"type": "attachment", "attachment": {"type": "queued_command", "commandMode": "prompt", "prompt": text}}
+
+
+def test_a_reply_that_repeats_the_one_before_a_message_typed_meanwhile_is_waited_for(session, monkeypatch):
+    session.write("user", "question")
+    session.write("assistant", "Done.")
+    with session.file.open("a") as stream:
+        stream.write(json.dumps(typed_meanwhile("again please")) + "\n")
+    write_when_looked_for(session, monkeypatch, "assistant", "Done.")
+    hooks.wait_for_reply(session.file, "Done.")
+    assert len(session.file.read_text().splitlines()) == 4
+
+
+def test_a_notice_after_the_reply_does_not_make_the_hook_wait(session, monkeypatch):
+    session.write("user", "question")
+    session.write("assistant", "Done.")
+    notice = typed_meanwhile("a task finished")
+    notice["attachment"]["commandMode"] = "task-notification"
+    with session.file.open("a") as stream:
+        stream.write(json.dumps(notice) + "\n")
+    monkeypatch.setattr(hooks.time, "sleep", lambda seconds: pytest.fail("waited"))
+    hooks.wait_for_reply(session.file, "Done.")
+
+
 def test_a_reply_that_never_arrives_costs_only_the_wait_and_is_kept_for_the_next_stop(session):
     session.write("user", "question")
     session.stop("answer")

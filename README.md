@@ -426,7 +426,8 @@ uv run python -m archivum_v2.install install codex   # with the Codex token
 The first time, the installer saves the address and token in
 `~/.local/share/archivum-v2/<agent>.env` (mode `0600`) and points the hooks at
 `~/.local/share/archivum-v2/bin/python-<agent>`, a small launcher that loads them, so
-the hooks work however the agent is started. Running it again keeps what is saved and
+the hooks work however the agent is started. It always runs the installed version, also when the
+agent works in an Archivum checkout. Running it again keeps what is saved and
 needs nothing set; to change the address or token, edit that file. It installs nothing if
 it has neither, and it keeps a launcher of your own if that supplies both. A session that
 sets both variables itself uses its own.
