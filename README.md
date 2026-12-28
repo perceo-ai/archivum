@@ -78,6 +78,10 @@ is retried every cycle. A text that times out goes on in pieces half as long, do
 service stops trying, unless the model answers no other text either: the text stays stored
 and is shown as failed with "extraction stopped". A `202` response means queued, not extracted.
 
+A long source does not hold up the others: before each further piece up to five turns go to other
+waiting sources, also to ones that have arrived since. All long sources share these turns, and each is
+read to its end.
+
 Pending sources are read in the order they arrived, except turns that an automatic Archductor watch
 notice started: those are read after everything else, also after texts that arrive meanwhile, but for
 at most two hours, after which they take their place by arrival. Only notices that match
