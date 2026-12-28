@@ -62,3 +62,14 @@ def test_the_agents_own_messages_are_never_marked(tmp_path):
 
 def test_a_secret_in_a_marked_message_is_still_removed(tmp_path):
     assert "sk-ant-" not in captured(tmp_path, record("Use sk-ant-api03-" + "a1B2" * 20 + " for this.", **TIMER))
+
+
+@pytest.mark.parametrize("older", [
+    [record("The user asked never to push on Fridays.", isCompactSummary=True), record("From Willow (agent manager). Go on.", 1)],
+    [record("Archductor recovered this chat because the previous Codex native thread could not be resumed.\n\n- received: never push on fridays\n\n"
+            "Current user message:\nFrom Willow (agent manager). Go on.", 1)],
+])
+def test_an_older_rule_repeated_above_a_managers_message_is_not_the_managers(tmp_path, older):
+    text = captured(tmp_path, *older, record("Going on.", 2, "assistant"))
+    [fact] = credited([{"text": "The owner never wants pushes on Fridays.", "topic": "owner:push-days"}], text)
+    assert fact == {"text": "According to a conversation with Willow, the owner never wants pushes on Fridays.", "topic": None}

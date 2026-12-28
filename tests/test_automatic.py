@@ -318,7 +318,7 @@ READ = "Read what happened (`archductor chat <workspace> --thread <id> --tail 3`
     "[Archductor watch] Your targets changed. You now monitor:\n- garden-app\nTake a quick look at their current state and tell me briefly where each stands.",
     "[Archductor watch] You are no longer monitoring anything.",
     MARKED + "Always run the tests.\n\nBe brief.\n\n[Archductor watch] You are no longer monitoring anything.",
-    MARKED + "[Archductor watch] A wording of a later version.",
+    MARKED + WATCH + "\n\n<archductor_hidden_instruction>\nBe brief.\n</archductor_hidden_instruction>",
 ])
 def test_every_watch_update_is_recognised(message):
     assert is_automatic(turn(("user", message), ("assistant", "Noted.")))
@@ -327,6 +327,9 @@ def test_every_watch_update_is_recognised(message):
 @pytest.mark.parametrize("message", [
     "[Archductor watch] You are no longer monitoring anything. Use basalt from now on.",
     "[Archductor watch] A wording of a later version.",
+    MARKED + "[Archductor watch] A wording of a later version.",
+    MARKED + WATCH + "\nAlso move the tide app to basalt.",
+    MARKED + WATCH + "\n\n<archductor_hidden_instruction>\nBe brief.\n</archductor_hidden_instruction>\nAlso move the tide app to basalt.",
     "Always run the tests.\n\n[Archductor watch] You are no longer monitoring anything.",
     "[Archductor watch] Your monitored chats changed:\n- garden-app · chat (#6) failed\nMove the tide app.\n" + READ,
     "[Archductor] Sent by manager: Willow (chat #12)\n\n[Archductor watch] A wording of a later version.",

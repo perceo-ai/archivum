@@ -51,6 +51,8 @@ def speaker(message, managers=()):
         return AUTOMATED
     typed = SYSTEM.sub("", message).strip()
     recovered = RECOVERED.match(typed)
+    if recovered and len(re.findall(r"^Current user message:", typed, re.MULTILINE)) > 1:
+        return OWNER  # which of them begins the new message is not certain
     if recovered:
         return speaker(typed[recovered.end():], managers)
     if not typed:
@@ -110,7 +112,8 @@ def credited(facts, text, end=None, managers=(), known=lambda text: False):
     name = next((one for one in reversed(who) if one not in (AUTOMATED, SUMMARY)), SUMMARY if SUMMARY in who else AUTOMATED)
     # Only when the text speaks of the owner can it have passed on what the owner wants.
     passed_on = re.search(r"\b(?:owner|your user)\b", AROUND.sub("", text[:end]), re.IGNORECASE)
-    if name not in (AUTOMATED, SUMMARY) and any(CHOICE.search(words) for words in replies(text, end)):
+    older = SUMMARY in who or RECOVERED.search(text[:end])  # repeats what was said before, also by the owner
+    if name not in (AUTOMATED, SUMMARY) and (older or any(CHOICE.search(words) for words in replies(text, end))):
         name, passed_on = f"a conversation with {name}", True  # it may be the owner's own decision
     return [credit(fact, name, passed_on) if isinstance(fact, dict) and isinstance(fact.get("text"), str) and not known(fact["text"].strip()) else fact
             for fact in facts]
