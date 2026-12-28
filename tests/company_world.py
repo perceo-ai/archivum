@@ -155,7 +155,9 @@ def long_ago():
 
 
 class FakeProvider:
-    """A chat-completions endpoint on localhost. `reply(source_text)` returns the facts to extract."""
+    """A chat-completions endpoint on localhost. `reply(source_text)` returns the facts to extract.
+
+    The owner's own texts, which come without a source context, are answered in the short format."""
 
     def __init__(self, reply):
         self.requests, provider = [], self
@@ -169,6 +171,8 @@ class FakeProvider:
                 provider.requests.append(body)
                 asked, _ = json.JSONDecoder().raw_decode(body["messages"][1]["content"])
                 facts = {"facts": reply(asked["source"]) if "source" in asked else []}
+                if "source_context" not in asked:
+                    facts = {"facts": [{"f": fact["text"], "t": fact.get("topic"), "d": fact.get("occurred_at")} for fact in facts["facts"]]}
                 answer = json.dumps({"choices": [{"message": {"content": json.dumps(facts)}}]}).encode()
                 self.send_response(200)
                 self.send_header("content-length", str(len(answer)))

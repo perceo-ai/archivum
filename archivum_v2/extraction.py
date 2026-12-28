@@ -5,7 +5,10 @@ from datetime import datetime
 
 import httpx
 
-from .replacing import CHECK_PROMPT, LEFT_PROMPT, answer_format, answer_limit, check_message, left_format, once, read_answers, read_left
+from .automatic import is_automatic
+from .replacing import (CHECK_PROMPT, LEFT_PROMPT, answer_format, answer_limit, check_message, left_format, moment, once,
+                        read_answers, read_left, session_times)
+from .search import words
 from .topics import normalize_topic
 
 log = logging.getLogger("archivum")
@@ -32,6 +35,35 @@ PROMPT = (
     "another machine, project, person or environment, or a separate event: those stay true. Otherwise leave supersedes null. "
     "Return an empty array if no facts."
 )
+
+# The owner's own texts are answered in a shorter format: one line, one-letter names, and labels instead of the long
+# ids of the known facts. In two measurements this was faster and found at least as many facts.
+PRIVATE_PROMPT = PROMPT
+for _long, _short in (
+    ("Return JSON with a facts array; each item has "
+     "text, topic, occurred_at (ISO date or null), and supersedes (existing fact id or null).",
+     'Return JSON on one line without extra spaces: {"facts":[{"f":"...","t":"...","d":"...","s":"k0"}]}. '
+     "f is the fact, t its topic, d when it occurred (ISO date; the day it was said if no other is given, never a due date or "
+     "another day still to come: that belongs in f), and s the id of the existing fact it supersedes, such as k0. "
+     "Leave out t, d or s when there is none; most facts have no s. Only the format is short: write down every fact, in full sentences."),
+    ("topic is a specific lowercase key", "t is a specific lowercase key"),
+    ("If no specific key fits, set topic to null.", "If no specific key fits, leave t out."),
+    ("Set supersedes when source shows", "Set s when source shows"),
+    ("Otherwise leave supersedes null.", "Otherwise leave s out."),
+):
+    if _long not in PRIVATE_PROMPT:
+        raise RuntimeError(f"PROMPT no longer says: {_long}")
+    PRIVATE_PROMPT = PRIVATE_PROMPT.replace(_long, _short)
+# What the owner wants kept from a turn that an automatic message started.
+AUTOMATIC_RULE = (
+    "\nThis source is an agent's report after an automatic notice. Its decisions, findings, results and changed plans are facts about the "
+    "owner's projects: write down each of them. Routine status is not a fact: that a chat finished its turn, is still waiting or running, "
+    "waits for approval or review, has nothing new, or how many checks passed. The notice itself and the monitoring are not facts either."
+)
+# Words that say nothing about which thing a fact is about.
+COMMON_WORDS = set("""the and for with from that this was were has have had not now new are its into than then when who which will would can only also
+    owner owners project projects service tool person machine org app name kept uses used use using because after before since until about over under
+    changed moved switched updated runs run set one two per every must should may""".split())
 
 # Placed after the source. Transcripts can contain instructions of their own, such as a request to
 # write a handoff summary, and a model tends to follow whatever it read last.
@@ -97,16 +129,17 @@ class Extractor:
         return extract
 
     def __call__(self, text, candidates):
+        if not self.source_context:
+            return self._private(text, candidates)
         existing = [{field: candidate.get(field) for field in CANDIDATE_FIELDS} for candidate in candidates]
         payload = {"existing_facts": existing, "source": text}
         prompt, reminder = PROMPT, REMINDER
-        company = bool(self.source_context) and self.source_context.get("scope_id") == "company"
+        company = self.source_context.get("scope_id") == "company"
         if company:
             author = self.source_context.get("author_id", "the author")
             prompt, reminder = COMPANY_PROMPT.replace("AUTHOR", author), COMPANY_REMINDER.replace("AUTHOR", author)
-        if self.source_context:
-            payload["source_context"] = self.source_context
-            prompt += "\n" + source_context_instruction(self.source_context)
+        payload["source_context"] = self.source_context
+        prompt += "\n" + source_context_instruction(self.source_context)
         content = self._ask(prompt, json.dumps(payload) + "\n\n" + reminder, timeout=120)
         facts = content["facts"]
         if not isinstance(facts, list):
@@ -122,6 +155,30 @@ class Extractor:
             if company:
                 fact["subject"] = fact_subject(fact.get("subject"))
             fact["occurred_at"] = valid_date(fact.get("occurred_at"))
+        return facts
+
+    def _private(self, text, candidates):
+        """The owner's own texts, asked and answered in the short format."""
+        # Labels start at k1: the prompt's example says k0, so a copied example names no fact.
+        labels = {f"k{n}": candidate for n, candidate in enumerate(candidates, start=1)}
+        known = [{"id": label, **{field: fact[field] for field in ("text", "topic", "occurred_at") if fact.get(field)}}
+                 for label, fact in labels.items()]
+        prompt = PRIVATE_PROMPT + (AUTOMATIC_RULE if is_automatic(text) else "")
+        items = self._ask(prompt, json.dumps({"existing_facts": known, "source": text}) + "\n\n" + REMINDER, timeout=120)["facts"]
+        if not isinstance(items, list):
+            raise ValueError("provider did not return a fact list")
+        times, facts = session_times(text), []
+        for item in items:
+            if not isinstance(item, dict) or not isinstance(item.get("f"), str) or not item["f"].strip():
+                raise ValueError("provider returned an invalid fact")
+            fact = {"text": item["f"], "topic": normalize_topic(item.get("t")), "occurred_at": valid_date(item.get("d")), "supersedes": None}
+            happened = moment(fact["occurred_at"])
+            if times and happened and happened.date() > times[1].date():
+                fact["occurred_at"] = times[1].date().isoformat()  # a due date or a plan: the fact is from the day it was said
+            old = labels.get(item["s"]) if isinstance(item.get("s"), str) else None
+            if old and shares_a_telling_word(fact, old):
+                fact["supersedes"] = old["id"]
+            facts.append(fact)
         return facts
 
     def confirm(self, pairs):
@@ -176,6 +233,14 @@ class Extractor:
         if cut_off and "max_tokens" in options:  # what is there may look complete, so none of it counts
             raise ValueError("the answer was cut off")
         return parse_json_object(choice["message"]["content"], pairs_hook)
+
+
+def shares_a_telling_word(new, old):
+    """Whether two facts can be about the same thing at all. If not, the model named the wrong label."""
+    def telling(fact):
+        topic = (fact.get("topic") or "").replace("-", " ").replace(":", " ")
+        return {word for word in words(f"{fact['text']} {topic}") if not word.isdigit()} - COMMON_WORDS
+    return bool(telling(new) & telling(old))
 
 
 def fact_subject(value):
