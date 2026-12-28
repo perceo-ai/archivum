@@ -103,7 +103,7 @@ def test_an_owner_correction_is_not_replaced_by_a_session_from_before_it(memory)
 
 
 def test_later_pieces_of_one_session_can_replace_earlier_ones(memory, monkeypatch):
-    monkeypatch.setattr("archivum_v2.api.next_piece", lambda text, start: text.index("\n") + 1 if start == 0 else len(text))
+    monkeypatch.setattr("archivum_v2.api.next_piece", lambda text, start, limit: text.index("\n") + 1 if start == 0 else len(text))
     memory.capture("claude", "long", session("2026-03-04T09:00:00Z", "a" * 30) + "\n" + session("2026-03-04T09:05:00Z", "b" * 30))
 
     def extract(text, candidates):
