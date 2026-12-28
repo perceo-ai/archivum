@@ -47,7 +47,7 @@ def test_the_confirmation_answers_include_a_wrong_yes_and_an_unsure():
     answers = {(case["goal"], fact["confirm"]) for case in CASES for session in case["sessions"] for fact in session.get("reply", []) if "confirm" in fact}
     assert {("guard", "yes"), ("guard", "unsure"), (1, "yes"), (1, "unsure")} <= answers
     reply = [{"text": "sure", "confirm": "yes"}, {"text": "not sure", "confirm": "unsure"}]
-    assert eval_memory.Scripted(reply).confirm([("old", "sure"), ("old", "not sure")]) == ["Scripted yes.", None]
+    assert eval_memory.Scripted(reply).confirm([{"old": "old", "new": "sure"}, {"old": "old", "new": "not sure"}]) == ["Scripted yes.", None]
 
 
 def test_a_check_for_a_replaced_fact_needs_the_fact_to_have_existed(tmp_path):
