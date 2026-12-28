@@ -17,7 +17,7 @@ from .migrations import add_vault, run as run_migrations
 from .redaction import redact
 from .replacing import happened_order, is_later, moment, session_times
 from .repos import canonical_repo
-from .search import VectorIndex, normalized, rrf
+from .search import VectorIndex, normalized, passages, related, rrf
 from .session_schema import migrate as migrate_session_search
 from .sign_out import sign_out
 from .topics import normalize_topic
@@ -1323,23 +1323,17 @@ class Memory:
             results.sort(key=lambda fact: sum(term in fact["text"].lower() for term in terms), reverse=True)
         return results[:limit]
 
-    def candidates(self, text, limit=100, scope_id=DEFAULT_SCOPE):
+    def candidates(self, text, limit=40, scope_id=DEFAULT_SCOPE):
         """Current facts most related to a source, so updates can reach older facts.
 
+        Each message proposes its closest facts in turn. Ranked against the text as a whole, long
+        facts and common words crowd out the one fact that a single message is about.
         Never records: extraction could repeat one as an ordinary fact, which every agent may read."""
         scope_id = require_scope(scope_id)
-        words = {word for word in re.findall(r"\w+", text.lower(), flags=re.UNICODE) if len(word) > 2}
         with self.connect() as database:
-            rows = database.execute(
-                "SELECT f.*, s.agent, s.external_id, (SELECT GROUP_CONCAT(source_id) FROM fact_sources WHERE scope_id = f.scope_id AND fact_id = f.id) AS source_ids "
-                "FROM facts f JOIN sources s ON s.id = f.source_id "
-                f"WHERE f.scope_id = ? AND {CURRENT} ORDER BY f.recorded_at DESC",
-                (scope_id,),
-            ).fetchall()
+            rows = database.execute(f"{FACT_SELECT} WHERE f.scope_id = ? AND {CURRENT} ORDER BY f.recorded_at DESC", (scope_id,)).fetchall()
         facts = [fact for fact in map(self.fact_dict, rows) if not is_record(fact)]
-        def overlap(fact):
-            return len(words & set(re.findall(r"\w+", f"{fact['text']} {fact['topic'] or ''}".lower(), flags=re.UNICODE)))
-        return sorted(facts, key=overlap, reverse=True)[:limit]
+        return [facts[index] for index in related(passages(text), [f"{fact['text']} {fact['topic'] or ''}" for fact in facts], limit)]
 
     def correct(self, fact_id, text, scope_id=DEFAULT_SCOPE, author_id=DEFAULT_USER, client_id=None):
         if not isinstance(text, str) or not text.strip():
