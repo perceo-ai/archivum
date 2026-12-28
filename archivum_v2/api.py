@@ -23,7 +23,7 @@ from .knowledge_map import KnowledgeMap, fact_versions, topic_facts
 from .memory import DEFAULT_SCOPE, DEFAULT_USER, Memory, NotYourClaim, SourceConflict, canonical_repo, is_record
 from .oauth import agent_name, consent_page, create_remote_mcp
 from .records import Records
-from .replacing import CHECKS_PER_PIECE, moment
+from .replacing import CHECKS_PER_PIECE, CHECKS_PER_REQUEST, moment
 from .search import Embedder
 from .transcripts import Transcripts, parse_audiences
 from .turns import TurnTickets
@@ -171,12 +171,14 @@ def piece_limit(source):
     return max(MIN_PIECE_CHARS, int(timed_out[1] or PIECE_CHARS) // 2) if timed_out else PIECE_CHARS
 
 
-def can_wait(source):
-    """Whether a text is an automatic turn that lets every other text go first."""
-    if source["scope_id"] != DEFAULT_SCOPE or source["kind"] != "session" or not is_automatic(source["text"]):
-        return False
+def in_time(source):
     arrived = moment(source["recorded_at"])
     return bool(arrived) and datetime.now(timezone.utc) - arrived < AUTOMATIC_WAIT
+
+
+def can_wait(source):
+    """Whether a text is an automatic turn that lets every other text go first."""
+    return source["scope_id"] == DEFAULT_SCOPE and source["kind"] == "session" and in_time(source) and is_automatic(source["text"])
 
 
 def process_pending(memory, extractor, company_provider_approved=False):
@@ -192,7 +194,7 @@ def process_pending(memory, extractor, company_provider_approved=False):
     waiting.sort(key=lambda source: (source["attempts"] >= MAX_FAILURES - 1, source["id"] in last))
     while waiting:
         # A round can take hours, so an automatic turn that has waited long enough by now goes ahead of texts that arrived after it.
-        overdue = [source for source in waiting if source["id"] in last and source["attempts"] < MAX_FAILURES - 1 and not can_wait(source)]
+        overdue = [source for source in waiting if source["id"] in last and source["attempts"] < MAX_FAILURES - 1 and not in_time(source)]
         source = min([waiting[0]] + overdue, key=lambda source: source["recorded_at"])
         waiting.remove(source)
         if source["id"] in last and source not in overdue:
@@ -237,19 +239,19 @@ def confirm_replacements(memory, extractor, source_id, facts, end):
     confirm = getattr(extractor, "confirm", None)
     if not confirm or not isinstance(facts, list):
         return None, None
-    # Only these cost a request, one for all of them.
+    # Only these cost a request.
     asked = [(index, old, False) for index, old in memory.replaceable(source_id, facts, end)]
     asked = (asked + [(index, newer, True) for index, newer in memory.outdated(source_id, facts, end)])[:CHECKS_PER_PIECE]
-    reasons, replaced_by, answers = [None] * len(facts), {}, []
-    if asked:
-        pairs = []
-        for index, stored, read_late in asked:
+    reasons, replaced_by = [None] * len(facts), {}
+    for start in range(0, len(asked), CHECKS_PER_REQUEST):
+        group, pairs, answers = asked[start:start + CHECKS_PER_REQUEST], [], []
+        for index, stored, read_late in group:
             old, new = (facts[index], stored) if read_late else (stored, facts[index])
             pairs.append({"old": old["text"], "old_date": old.get("occurred_at"), "new": new["text"], "new_date": new.get("occurred_at")})
         started, failure = time.monotonic(), None
         try:
             answers = confirm(pairs)
-            for (index, stored, read_late), reason in zip(asked, answers):
+            for (index, stored, read_late), reason in zip(group, answers):
                 if not read_late:
                     reasons[index] = reason
                 elif reason:

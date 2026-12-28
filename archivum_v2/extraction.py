@@ -3,7 +3,7 @@ from datetime import datetime
 
 import httpx
 
-from .replacing import CHECK_PROMPT, check_message, read_answers
+from .replacing import CHECK_PROMPT, check_message, once, read_answers
 from .topics import normalize_topic
 
 
@@ -121,10 +121,11 @@ class Extractor:
         return facts
 
     def confirm(self, pairs):
-        """For pairs of `old` and `new` texts with their dates: why the new fact replaces the old, or None to keep both."""
-        return read_answers(self._ask(CHECK_PROMPT, check_message(pairs), timeout=60), len(pairs))
+        """For pairs of `old` and `new` texts with their dates: why the new fact replaces the old, "" when the
+        model keeps both, None when it gave no readable answer. Only a reason lets a fact be replaced."""
+        return read_answers(self._ask(CHECK_PROMPT, check_message(pairs), timeout=60, pairs_hook=once), len(pairs))
 
-    def _ask(self, prompt, message, timeout):
+    def _ask(self, prompt, message, timeout, pairs_hook=None):
         body = {
             "temperature": 0.2,
             **self.extra_body,
@@ -139,7 +140,7 @@ class Extractor:
         }
         response = httpx.post(self.url, headers={"Authorization": f"Bearer {self.api_key}"}, json=body, timeout=timeout)
         response.raise_for_status()
-        return parse_json_object(response.json()["choices"][0]["message"]["content"])
+        return parse_json_object(response.json()["choices"][0]["message"]["content"], pairs_hook)
 
 
 def fact_subject(value):
@@ -192,7 +193,7 @@ def parse_extra_body(value):
     return parsed
 
 
-def parse_json_object(content):
+def parse_json_object(content, pairs_hook=None):
     """Parse a JSON object reply, tolerating a Markdown code fence or surrounding prose.
 
     Some OpenAI-compatible servers (for example llama.cpp with certain chat
@@ -202,17 +203,17 @@ def parse_json_object(content):
         raise ValueError("provider returned no text content")
     text = content.strip()
     try:
-        return json.loads(text)
+        return json.loads(text, object_pairs_hook=pairs_hook)
     except json.JSONDecodeError:
         pass
     if text.startswith("```"):
         body = text.split("\n", 1)[1] if "\n" in text else ""
         body = body.rsplit("```", 1)[0]
         try:
-            return json.loads(body)
+            return json.loads(body, object_pairs_hook=pairs_hook)
         except json.JSONDecodeError:
             pass
     start, end = text.find("{"), text.rfind("}")
     if start != -1 and end > start:
-        return json.loads(text[start : end + 1])
+        return json.loads(text[start : end + 1], object_pairs_hook=pairs_hook)
     raise ValueError("provider did not return a JSON object")
