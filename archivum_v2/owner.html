@@ -555,7 +555,7 @@
           h("span", { class: "dot", style: { "--c": statusColor(source) } }), h("strong", { style: { fontWeight: 500 } }, source.agent),
           h("span", { class: "faint", style: { fontSize: "12px" } }, size(source.size ?? source.text.length))),
           h("div", { class: "preview" }, source.error ? `⚠ ${source.error}` : source.text.replace(/\s+/g, " "))),
-        h("div", { class: "side" }, h("span", { class: "badge", style: { "--c": statusColor(source) } }, source.error ? "error" : source.status)))))
+        h("div", { class: "side" }, h("span", { class: "badge", style: { "--c": statusColor(source) } }, source.error ? "error" : source.skipped ? "automatic, not read" : source.status)))))
         : h("div", { class: "card empty" }, "No sources here."));
   }
 
