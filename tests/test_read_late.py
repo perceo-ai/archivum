@@ -219,6 +219,41 @@ def test_a_fact_that_is_now_only_stated_earlier_no_longer_hides_a_later_one_unde
     assert OLD["text"] in current(memory)  # said at noon, and what is left of the other is from the morning
 
 
+def test_after_a_deletion_older_copies_of_the_statement_are_checked_too(memory):
+    first = {**NEW, "occurred_at": "2026-03-04"}
+    read(memory, "day 1", "2026-03-04T03:00:00.000Z", first)
+    again, _ = read(memory, "day 2", "2026-03-05T04:00:00.000Z", {**first, "occurred_at": "2026-03-05"})
+    read(memory, "late", "2026-03-05T01:00:00.000Z", {**OLD, "occurred_at": "2026-03-05"})
+    third = {**NEW, "text": "The tide app runs on flint", "occurred_at": "2026-03-05", "supersedes": NEW["text"]}
+    newest, _ = read(memory, "newest", "2026-03-05T18:00:00.000Z", third)
+    memory.delete_source(again)
+    memory.delete_source(newest)
+    assert OLD["text"] in current(memory)
+
+
+def test_a_restored_fact_stays_current_when_its_session_is_deleted_and_another_copy_is_hidden(memory):
+    dawn, _ = read(memory, "dawn", DAWN, {**OLD, "occurred_at": "2026-03-03"})
+    read(memory, "evening", EVENING, {**NEW, "supersedes": OLD["text"]})
+    memory.undo_replacement(fact_id(memory, NEW))
+    with memory.connect() as database:  # another copy of the restored statement, which is still replaced
+        database.execute("INSERT INTO sources(id, agent, external_id, text, digest, recorded_at, status) SELECT 'copy', agent, 'copy', text, 'copy', recorded_at, 'done' FROM sources WHERE id = ?", (dawn,))
+        database.execute("INSERT INTO facts(id, text, occurred_at, recorded_at, source_id, topic) SELECT 'copy', text, occurred_at, recorded_at, 'copy', topic FROM facts WHERE text = ?", (OLD["text"],))
+        database.execute("INSERT INTO fact_sources(scope_id, fact_id, source_id) VALUES ('private:owner', 'copy', 'copy')")
+        database.execute("UPDATE facts SET supersedes = 'copy' WHERE text = ?", (NEW["text"],))
+    assert current(memory) == {OLD["text"], NEW["text"]}
+    memory.delete_source(dawn)
+    assert current(memory) == {OLD["text"], NEW["text"]}
+
+
+def test_a_restored_fact_that_the_owner_corrected_does_not_come_back_when_its_session_is_deleted(memory):
+    dawn, _ = read(memory, "dawn", DAWN, OLD)
+    read(memory, "evening", EVENING, {**NEW, "supersedes": OLD["text"]})
+    restored = memory.undo_replacement(fact_id(memory, NEW))
+    memory.correct(restored, "The tide app runs on marlin")
+    memory.delete_source(dawn)
+    assert OLD["text"] not in current(memory) and "The tide app runs on marlin" in current(memory)
+
+
 def test_a_newer_copy_keeps_the_reason_when_the_older_copy_is_deleted(memory):
     read(memory, "morning", MORNING, OLD)
     noon, _ = read(memory, "noon", NOON, {**NEW, "supersedes": OLD["text"]})

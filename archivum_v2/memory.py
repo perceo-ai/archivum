@@ -874,6 +874,19 @@ class Memory:
                 database.execute(f"DELETE FROM {table} WHERE fact_id = ?", (first,))
 
     @staticmethod
+    def _keep_shown(database, fact):
+        """After the restored `fact` was deleted: when every other copy of the statement is replaced, make the newest current."""
+        copies = database.execute(
+            "SELECT child.id AS next, child.text = f.text COLLATE NOCASE AS same FROM facts f LEFT JOIN facts child ON child.supersedes = f.id "
+            "WHERE f.scope_id = ? AND f.project_id IS ? AND f.text = ? COLLATE NOCASE ORDER BY f.recorded_at DESC",
+            (fact["scope_id"], fact["project_id"], fact["text"])).fetchall()
+        hidden_by = [copy["next"] for copy in copies if copy["next"] and not copy["same"]]
+        if hidden_by and all(copy["next"] for copy in copies):
+            database.execute("UPDATE facts SET supersedes = NULL WHERE id = ?", (hidden_by[0],))
+            for table in ("replacements", "replacement_sources"):
+                database.execute(f"DELETE FROM {table} WHERE fact_id = ?", (hidden_by[0],))
+
+    @staticmethod
     def _hand_on_reason(database, fact_id, replaced):
         """Before a fact is deleted: whatever follows it now follows what it had replaced, and keeps a reason for that."""
         for child in database.execute("SELECT id FROM facts WHERE supersedes = ?", (fact_id,)).fetchall():
@@ -1547,7 +1560,9 @@ class Memory:
                 "SELECT 1 FROM sources WHERE id = ? AND scope_id = ?", (source_id, require_scope(scope_id))
             ).fetchone():
                 return
-            stated = [row["fact_id"] for row in database.execute("SELECT fact_id FROM fact_sources WHERE source_id = ? AND scope_id = ?", (source_id, DEFAULT_SCOPE))]
+            stated = [row["id"] for row in database.execute(
+                "SELECT DISTINCT same.id FROM fact_sources fs JOIN facts f ON f.id = fs.fact_id JOIN facts same ON same.scope_id = f.scope_id "
+                "AND same.project_id IS f.project_id AND same.text = f.text COLLATE NOCASE WHERE fs.source_id = ? AND f.scope_id = ?", (source_id, DEFAULT_SCOPE))]
             database.execute("DELETE FROM fact_sources WHERE source_id = ?", (source_id,))
             self._take_back_replacements(database, source_id)
             for row in database.execute("SELECT id FROM facts WHERE source_id = ?", (source_id,)).fetchall():
@@ -1557,12 +1572,15 @@ class Memory:
                     continue
                 # Read the live predecessor: an earlier iteration may have deleted the original one.
                 supersedes = database.execute("SELECT supersedes FROM facts WHERE id = ?", (row["id"],)).fetchone()["supersedes"]
+                shown = database.execute(f"SELECT f.* FROM facts f JOIN restored_facts r ON r.fact_id = f.id WHERE f.id = ? AND {CURRENT}", (row["id"],)).fetchone()
                 self._hand_on_reason(database, row["id"], supersedes)
                 database.execute("UPDATE facts SET supersedes = ? WHERE supersedes = ?", (supersedes, row["id"]))
                 # What the owner restored stays protected through any other copy of the same statement.
                 database.execute("INSERT OR IGNORE INTO restored_facts SELECT other.id, r.restored_at FROM restored_facts r JOIN facts f ON f.id = r.fact_id "
                                  "JOIN facts other ON other.scope_id = f.scope_id AND other.id != f.id AND other.text = f.text COLLATE NOCASE WHERE f.id = ?", (row["id"],))
                 database.execute("DELETE FROM facts WHERE id = ?", (row["id"],))
+                if shown:
+                    self._keep_shown(database, shown)
             for fact_id in stated:
                 if database.execute("SELECT 1 FROM facts WHERE id = ?", (fact_id,)).fetchone():
                     self._take_back_if_older(database, fact_id)
