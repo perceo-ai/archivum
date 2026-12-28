@@ -154,10 +154,63 @@ def test_without_a_clear_yes_the_versions_stay_linked_as_they_were(memory):
     assert current(memory) == {OLD["text"], NEW["text"]} and link(memory) == [(NEW["text"], FIRST["text"], "It moved.")]
 
 
-def test_a_fact_from_before_both_versions_is_not_put_between_them(memory):
-    *_, model = three_versions(memory, middle_at="2026-03-04T05:00:00.000Z")
+NIGHT = "2026-03-04T05:00:00.000Z"
+
+
+def test_a_fact_from_before_both_versions_is_replaced_by_the_older_of_them(memory):
+    *_, model = three_versions(memory, middle_at=NIGHT)
+    assert model.asked == [[(OLD["text"], FIRST["text"])]]  # asked about the fact that takes its place, not about the newest
+    assert current(memory) == {NEW["text"]}
+    assert sorted(link(memory)) == [(NEW["text"], FIRST["text"], "It moved."), (FIRST["text"], OLD["text"], "It moved.")]
+
+
+@pytest.mark.parametrize("approve", [False, httpx.ReadTimeout("slow")])
+def test_a_fact_from_before_both_versions_also_needs_a_clear_yes(memory, approve):
+    three_versions(memory, middle_at=NIGHT, approve=approve)
+    assert current(memory) == {OLD["text"], NEW["text"]} and link(memory) == [(NEW["text"], FIRST["text"], "It moved.")]
+
+
+@pytest.mark.parametrize("dawn", [None, NIGHT])
+def test_a_fact_is_not_placed_below_a_replaced_one_that_is_not_certainly_later(memory, dawn):
+    read(memory, "dawn", dawn, FIRST)
+    read(memory, "evening", EVENING, {**NEW, "occurred_at": "2026-03-05", "supersedes": FIRST["text"]})
+    assert current(memory) == {NEW["text"]}
+    _, model = read(memory, "night", NIGHT, OLD)
     assert model.asked == [] and current(memory) == {OLD["text"], NEW["text"]}
-    assert link(memory) == [(NEW["text"], FIRST["text"], "It moved.")]
+
+
+@pytest.mark.parametrize("first", [{**FIRST, "occurred_at": "2026-03-03"}, {**FIRST, "occurred_at": None}])
+def test_a_replaced_fact_about_an_earlier_day_or_the_past_does_not_replace_a_late_one(memory, first):
+    read(memory, "dawn", DAWN, first)
+    read(memory, "evening", EVENING, {**NEW, "supersedes": first["text"]})
+    assert current(memory) == {NEW["text"]}
+    _, model = read(memory, "night", NIGHT, OLD)
+    assert model.asked == [] and current(memory) == {OLD["text"], NEW["text"]}
+
+
+def test_in_a_longer_history_late_facts_take_their_places_in_any_order(memory):
+    hosts = [{**OLD, "text": f"The tide app runs on {name}"} for name in ("slate", "flint", "marlin", "basalt", "juniper")]
+    ats = [f"2026-03-04T{hour:02}:00:00.000Z" for hour in (5, 8, 11, 14, 17)]
+    read(memory, "3", ats[3], hosts[3])
+    read(memory, "4", ats[4], {**hosts[4], "supersedes": hosts[3]["text"]})
+    for number in (1, 0, 2):
+        read(memory, str(number), ats[number], hosts[number])
+    assert current(memory) == {hosts[4]["text"]}
+    assert {pair[:2] for pair in link(memory)} == {(new["text"], old["text"]) for old, new in zip(hosts, hosts[1:])}
+
+
+def test_what_a_fact_below_the_newest_hides_does_not_depend_on_the_newest(memory):
+    for number, (left, links) in enumerate([
+            ({NEW["text"]}, [(NEW["text"], OLD["text"])]),       # dawn: the newest now follows the oldest
+            ({FIRST["text"]}, [(FIRST["text"], OLD["text"])]),   # evening
+            ({NEW["text"]}, [(NEW["text"], FIRST["text"])])]):   # night
+        copy = Memory(memory.path.with_name(f"copy{number}.sqlite"))
+        sources = three_versions(copy, middle_at=NIGHT)[:3]
+        copy.delete_source(sources[number])
+        assert current(copy) == left and [pair[:2] for pair in link(copy)] == links
+    three_versions(memory, middle_at=NIGHT)
+    memory.undo_replacement(fact_id(memory, FIRST))
+    assert current(memory) == {NEW["text"], OLD["text"]} and link(memory) == [(NEW["text"], FIRST["text"], "It moved.")]
 
 
 def test_a_late_fact_that_replaces_another_one_is_not_put_between(memory):
@@ -290,11 +343,11 @@ def test_a_restored_fact_that_the_owner_then_corrected_stays_as_corrected(memory
     assert model.asked == [] and current(memory) == {NEW["text"], "The tide app also runs on basalt"}
 
 
-def test_a_newer_fact_that_was_itself_replaced_is_not_used(memory):
+def test_a_newer_fact_that_was_itself_replaced_is_used(memory):
     read(memory, "noon", NOON, {**NEW, "text": "The tide app runs on slate"})
     read(memory, "evening", EVENING, {**NEW, "supersedes": "The tide app runs on slate"})
     _, model = read(memory, "morning", MORNING, OLD)
-    assert model.asked == [] and current(memory) == {NEW["text"], OLD["text"]}
+    assert model.asked == [[(OLD["text"], "The tide app runs on slate")]] and current(memory) == {NEW["text"]}
 
 
 def test_a_newer_session_that_began_before_the_older_text_is_not_certainly_later(memory):
