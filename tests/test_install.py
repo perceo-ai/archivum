@@ -138,6 +138,44 @@ def test_installed_hooks_know_the_address_and_token_without_the_agents_environme
     assert (machine.data / f"{agent}.env").stat().st_mode & 0o777 == 0o600
 
 
+def checkout_with_other_code(folder):
+    """A folder an agent may work in, whose archivum_v2 leaves a note when it is loaded."""
+    package = folder / "archivum_v2"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text(f"open({str(folder / 'loaded')!r}, 'w').close()\n")
+    return folder
+
+
+@pytest.mark.parametrize("agent", ["claude", "codex"])
+@pytest.mark.parametrize("private", [True, False])
+@pytest.mark.parametrize("way", ["folder", "PYTHONPATH"])
+def test_hooks_run_the_installed_version_inside_a_checkout(machine, tmp_path, agent, private, way):
+    own = {"ARCHIVUM_URL": machine.url, "ARCHIVUM_TOKEN": "first"}
+    result = machine.install(agent, "install", *([] if private else ["--company"]), **(own if private else {}))
+    assert result.returncode == 0, result.stderr
+    checkout, transcript = checkout_with_other_code(tmp_path / "checkout"), tmp_path / "session.jsonl"
+    transcript.touch()
+    session = {} if private else own
+    if way == "PYTHONPATH":
+        session = {**session, "PYTHONPATH": str(checkout)}
+    event = json.dumps({"session_id": "s", "transcript_path": str(transcript), "cwd": str(checkout)})
+    for command in machine.commands(agent):
+        ran = subprocess.run(command, shell=True, cwd=checkout if way == "folder" else tmp_path, input=event, capture_output=True, text=True,
+                             env=machine.env(ARCHIVUM_SPOOL=str(tmp_path / "spool.sqlite"), **session))
+        assert ran.returncode == 0, ran.stderr
+        assert not (checkout / "loaded").exists()
+
+
+def test_installing_again_repairs_a_launcher_that_loads_the_checkout(machine):
+    machine.install(ARCHIVUM_URL=machine.url, ARCHIVUM_TOKEN="first")
+    launcher = machine.data / "bin" / "python-claude"
+    now = launcher.read_text()
+    launcher.write_text(now.replace("unset PYTHONPATH\n", "").replace(" -P ", " "))  # as earlier versions wrote it
+    assert launcher.read_text() != now
+    assert machine.install().returncode == 0
+    assert launcher.read_text() == now
+
+
 def test_installing_again_from_a_shell_without_settings_keeps_them(machine):
     machine.install(ARCHIVUM_URL=machine.url, ARCHIVUM_TOKEN="first")
     before = machine.settings["claude"].read_text()

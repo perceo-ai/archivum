@@ -559,7 +559,7 @@ def last_reply(path):
         return None
     for line in reversed(lines):
         try:
-            text = extract_line(line, redact_content=False)
+            text = extract_line(typed_during_turn(line), redact_content=False)
         except (ValueError, AttributeError):  # cut off, still being written, or not a message
             continue
         if text:

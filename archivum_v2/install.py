@@ -25,6 +25,11 @@ print(code.hexdigest(), folder)"""
 CHECK = "import os, sys, archivum_v2; sys.exit(not (os.environ.get('ARCHIVUM_URL') and os.environ.get('ARCHIVUM_TOKEN')))"
 
 
+# Agents start hooks in the folder they work in. Inside an Archivum checkout, or with a PYTHONPATH that names
+# one, Python would load that code instead of the installed version.
+RUN = "unset PYTHONPATH\nexec"
+
+
 def read_settings(path):
     try:
         settings = json.loads(path.read_text()) if path.exists() else {}
@@ -129,7 +134,7 @@ if [ -z "$ARCHIVUM_URL" ] || [ -z "$ARCHIVUM_TOKEN" ]; then
   echo '{{}}'
   exit 0
 fi
-exec {shlex.quote(python)} "$@"
+{RUN} {shlex.quote(python)} -P "$@"
 """, 0o700)
         return str(launcher)
     if not saved.exists():
@@ -145,7 +150,7 @@ if [ -z "$ARCHIVUM_URL" ] || [ -z "$ARCHIVUM_TOKEN" ]; then
   . {shlex.quote(str(saved))}
   set +a
 fi
-exec {shlex.quote(python)} "$@"
+{RUN} {shlex.quote(python)} -P "$@"
 """, 0o700)
     if not knows_settings(str(launcher)):
         raise ValueError(f"{saved} does not give both ARCHIVUM_URL and ARCHIVUM_TOKEN. Correct it, then run this again. The hooks were not changed.")
