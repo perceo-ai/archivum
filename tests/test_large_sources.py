@@ -1,6 +1,7 @@
 import re
 import sqlite3
 from datetime import datetime, timedelta, timezone
+from random import Random
 
 import httpx
 import pytest
@@ -36,6 +37,51 @@ def test_pieces_cover_the_text_exactly_and_prefer_line_breaks():
     assert transcript(372008)[: next_piece(transcript(372008), 0)].endswith("\n")
 
 
+def conversation(seed, statements=400):
+    """Messages of very different lengths, each made of numbered statements, some with line breaks inside."""
+    random, messages, number = Random(seed), [], 0
+    while number < statements:
+        said = []
+        for _ in range(random.choice([1, 1, 3, 12, 40])):
+            said.append(f"Shelf {number} holds {'very ' * random.randrange(12)}old maps.")
+            number += 1
+        messages.append(f"[2026-03-{1 + len(messages) % 28:02}T09:00:00.000Z] {random.choice(['user', 'assistant'])}: " + random.choice([" ", "\n"]).join(said))
+    return "\n".join(messages), number
+
+
+def cut(text):
+    pieces, start = [], 0
+    while start < len(text):
+        end = next_piece(text, start)
+        pieces.append(text[start:end])
+        start = end
+    return pieces
+
+
+def test_a_long_text_starts_in_pieces_that_a_busy_model_still_answers():
+    assert PIECE_CHARS == 10000 and max(map(len, cut(transcript(50000)))) <= 10000
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_no_statement_is_cut_or_repeated_where_two_pieces_meet(seed):
+    text, count = conversation(seed)
+    pieces = cut(text)
+    assert "".join(pieces) == text and len(pieces) > 2
+    found = [int(number) for piece in pieces for number in re.findall(r"Shelf (\d+) holds (?:very )*old maps\.", piece)]
+    assert found == list(range(count))
+
+
+def test_a_piece_begins_with_a_message_and_its_time_when_one_is_near(tmp_path):
+    message = "[2026-03-04T09:00:00.000Z] user: " + "First line.\nSecond line.\n" * 40
+    assert all(piece.startswith("[2026-03-04T") for piece in cut(message * 40))
+
+
+@pytest.mark.parametrize("line", ["The old map hangs in the hall. " * 900, "maps and shelves and lamps " * 1000])
+def test_a_long_line_is_cut_between_sentences_or_at_least_between_words(line):
+    for piece in cut(line)[:-1]:
+        assert piece.endswith(". " if "." in line else " ")
+
+
 def test_large_source_is_extracted_in_pieces_and_kept_whole(tmp_path):
     memory = Memory(tmp_path / "brain.sqlite")
     text = transcript(200946)
@@ -48,7 +94,7 @@ def test_large_source_is_extracted_in_pieces_and_kept_whole(tmp_path):
 
     process_pending(memory, extractor)
     assert "".join(piece for piece, _ in seen) == text
-    assert len(seen) == 11
+    assert len(seen) == 21
     assert "Fact 1" in seen[1][1]  # earlier pieces' facts are offered to later ones
     assert memory.source_status(source) == "done"
     assert memory.sources()[0]["text"] == text
@@ -119,7 +165,7 @@ def run_until_settled(memory, model, runs=60):
     raise AssertionError("still retrying")
 
 
-@pytest.mark.parametrize("answers_up_to", [12000, 6000, 2500])
+@pytest.mark.parametrize("answers_up_to", [6000, 2500])
 def test_a_text_that_keeps_timing_out_gets_through_in_smaller_pieces(tmp_path, answers_up_to):
     memory = Memory(tmp_path / "brain.sqlite")
     text, model = numbered(30), SlowModel(answers_up_to)
@@ -151,20 +197,20 @@ def test_a_timeout_after_saved_pieces_repeats_none_of_them(tmp_path):
 
 def test_only_the_text_that_timed_out_gets_smaller_pieces(tmp_path):
     memory = Memory(tmp_path / "brain.sqlite")
-    memory.capture("claude", "session/1", "stuck " + transcript(15000))
-    memory.capture("claude", "session/2", "other " + transcript(19000))
+    memory.capture("claude", "session/1", "stuck " + transcript(8000))
+    memory.capture("claude", "session/2", "other " + transcript(9000))
     asked = []
 
     def model(piece, candidates):
         asked.append((piece[:5], len(piece)))
-        if piece.startswith("stuck") and len(piece) > 10000:
+        if piece.startswith("stuck") and len(piece) > 5000:
             raise httpx.ReadTimeout("slow")
         return []
 
     process_pending(memory, model)
     process_pending(memory, model)
-    assert asked[:2] == [("stuck", 15006), ("other", 19006)]
-    assert len(asked) == 4 and all(size <= 10000 for _, size in asked[2:])
+    assert asked[:2] == [("stuck", 8006), ("other", 9006)]
+    assert len(asked) == 4 and all(size <= 5000 for _, size in asked[2:])
     assert memory.pending() == []
 
 

@@ -23,7 +23,7 @@ from .memory import DEFAULT_SCOPE, DEFAULT_USER, Memory, NotYourClaim, SourceCon
 from .oauth import agent_name, consent_page, create_remote_mcp
 from .reading_order import MAX_FAILURES, ReadingOrder, waiting_counts
 from .records import Records
-from .replacing import CHECKS_PER_PIECE, CHECKS_PER_REQUEST, moment
+from .replacing import CHECKS_PER_PIECE, CHECKS_PER_REQUEST, STAMP, moment
 from .search import Embedder
 from .transcripts import Transcripts, parse_audiences
 from .turns import TurnTickets
@@ -32,8 +32,9 @@ from .vault_api import vault_routes
 from .web_login import PrivateResponses, WebLogin, consent_purpose, login_router, require_verified, with_policy
 
 
-# A local model reads and answers this well within the extractor's request timeout. At 50,000 it did not always.
-PIECE_CHARS = 20000
+# A local model reads and answers this within the extractor's request timeout. At 20,000 more than half of the long
+# texts timed out first, which cost two minutes each.
+PIECE_CHARS = 10000
 # A text that times out goes on in pieces half as long, and half again, down to this length.
 MIN_PIECE_CHARS = 2500
 # A round takes in new texts as they arrive, so it ends after this long in any case: failed texts,
@@ -155,12 +156,19 @@ class Ingest(BaseModel):
 
 
 def next_piece(text, start, limit=PIECE_CHARS):
-    """End offset of the next piece to extract, ending at a line break when there is one."""
-    end = start + limit
+    """End offset of the next piece to extract. The next one begins with a message, and so with its time, when one
+    starts in the second half; else after a line break, a sentence or at least a word."""
+    end, half = start + limit, start + limit // 2
     if end >= len(text):
         return len(text)
-    line_break = text.rfind("\n", start, end)
-    return line_break + 1 if line_break > start else end
+    messages = [found.start() for found in STAMP.finditer(text, half, end)]
+    if messages:
+        return messages[-1]
+    for mark, first in (("\n", start), (". ", half), (" ", half)):
+        at = text.rfind(mark, first, end)
+        if at > start:
+            return at + len(mark)
+    return end
 
 
 def piece_limit(source):

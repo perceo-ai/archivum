@@ -70,7 +70,7 @@ facts, source status and history. The console has a page per entity with its sum
 removes facts with no other supporting source. Opened this way, the token stays in the page's
 memory, not browser storage; to stay signed in, see
 [Signing in with a passkey](#signing-in-with-a-passkey). The service processes pending sources on a 30-second cycle. Long
-sources are extracted in pieces of up to 20,000 characters, saving progress after each,
+sources are extracted in pieces of up to 10,000 characters, saving progress after each,
 while the stored source stays whole. Failures remain visible and are retried: once
 on the next cycle, then after waits that double up to an hour. An unreachable provider
 is retried every cycle. A text that times out goes on in pieces half as long, down to
