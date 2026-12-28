@@ -1,90 +1,89 @@
 """Which facts a brief shows first. Nothing is deleted or hidden elsewhere: recall still finds every fact.
 
-Facts that are mostly progress talk ("PR #93 is pushed, 412 tests pass") come after all others, and a fact that
-says nothing new is left out next to the one that says it."""
+Plain progress talk ("Orchard PR #93 is pushed, all 412 tests pass") comes after all other facts, and a fact that is
+written twice is shown once. Both hold only for what is known here: one other word, and a fact keeps its own place."""
 import re
 
-COUNT = r"\d[\d,]*(?: (?:of|out of) (?:the )?\d[\d,]*)? (?:\w+ )?(?:tests?|checks?)\b"
-UNMERGED = r"\bnot (?:yet )?(?:been )?(?:merged|deployed|released)(?:,? (?:or|and|nor) (?:merged|deployed|released))*(?: yet)?\b"
-# What only tells how far work is. Each find counts as its number of words.
-PROGRESS = re.compile("|".join((
-    COUNT, UNMERGED,
-    r"\b(?:PRs?|pull requests?) #\d+(?:(?:, and|,| and) #\d+)*", r"\b(?:at |as )?(?:commit )?\b(?=[a-f]*\d)[0-9a-f]{7,40}\b",
-    r"\b(?:waiting|waits?|awaiting|pending)(?: (?:for|on))?(?: (?:the|its|their|a|an))?(?: owner's)?(?: (?:approval|review|merge|CI|checks|input|answer|reply))?\b",
-    r"\bready (?:for review|to merge|to be merged)\b", r"\b(?:in|under|being) (?:review|progress)\b|\bbeing reviewed\b", r"\breview(?:ed)?\b", r"\bneed(?:s|ed)? a rebase\b",
-    r"\bfinished (?:its|their|the) turn\b", r"\bstill (?:running|working|open)\b", r"\bnothing (?:has )?(?:changed|new)\b", r"\bup to date\b",
-    r"\b(?:CI|tests?|checks?|green|pass(?:es|ed|ing)?|running|finished|pushed|merged|rebased|draft|branch|commits?|status|progress)\b",
-)), re.IGNORECASE)
-# Rules, wishes, decisions, approvals and events are never mostly progress talk, whatever else is in the fact.
-MATTERS = re.compile(
-    r"\b(?:rules?|always|never|must|may|should|has to|have to|needs? to|only|unless|without asking|wants?|prefer\w*|requir\w+|expects?|allow\w*|forbid\w*|forbade|prohibit\w*|permi\w+|"
-    r"authori[sz]\w+|approv(?:ed|es|e)|agreed|accepted|reject\w+|declin\w+|decid\w+|decision|chose\w*|instead of|rather than|switched|moved|replaced|"
-    r"deployed|deploys|went live|is live|released|installed|upgraded|deleted?|removed|restored|revoked|lost|broke\w*|down|outage|expired|renewed|"
-    r"fail\w*|crash\w*|leak\w*|bugs?|because|caused?|due to|found|discovered|fixe[sd]|refuses)\b", re.IGNORECASE)
-REPORTED = re.compile(r"^(?:The owner|The agent|\w+) (?:was (?:informed|notified|told)|reported|confirmed)(?: on \d{4}-\d\d-\d\d)? that ")
-SMALL = set("""a an and are as at be been being both but by for from had has have in is it its of on or so than that the their them they this to was were which
-    while with now also all owner owner's project project's agent agent's""".split())
-WORD = re.compile(r"[\w#./~-]*\w")
-DATE = re.compile(r"(?:\b(?:as of|on|since) )?\b\d{4}-\d\d-\d\d(?:T[\d:.]+Z?)?\b")
-MOSTLY = 0.5
+INFORMED = re.compile(r"The owner was (?:informed|notified)(?: on \d{4}-\d\d-\d\d)? that ")
+NAMES = r"((?:[A-Z][\w-]* ){1,3})"
+# The name of a project, only where it can be nothing else.
+NAMED = re.compile(rf"\b(?:[Tt]he owner's project|project) {NAMES}|{NAMES}(?=(?:PRs?|pull requests?) #\d|chat\b)|\b(?:for|in) (?:the )?{NAMES}(?=project\b)")
+REQUEST = r"\b(?:PRs?|[Pp]ull requests?) #\d+(?:(?:, and|,| and) #\d+)*(?![\w.]*\w)"
+# What can be said about how far work is, each with the word that stands for it in WORDS.
+PARTS = [(re.compile(pattern), f" {word} ") for pattern, word in (
+    (r"(?:,? (?:as of|on|at))? \d{4}-\d\d-\d\d(?:T[\d:.]+Z?)?(?: at \d\d:\d\d(?: UTC)?)?(?![\w-])", "<date>"),
+    (REQUEST, "<request>"),
+    (r"\b(?:at |as )?commit [0-9a-f]{7,40}\b", "<commit>"),
+    (r"\b(?:is|are|has|have)(?: still)? not(?: yet)?(?: been)? (?:merged|deployed)(?:,? (?:or|and|nor) (?:merged|deployed))?(?: yet)?\b", "<state>"),
+    (r"\b(?:waiting for|awaiting) (?:(?:the|a|an|its|the owner's) )?(?:approval|review|CI|checks)(?: (?:before merging|to merge|to be merged))?\b", "<state>"),
+    (r"\bready for review\b|\b(?:needs|needed|is waiting for) a rebase\b|\b(?:in|under) review\b|\bin progress\b|\bfinished its turn\b", "<state>"),
+    (r"\b(?:the |a |its )?review (?:of|for) (?=<request>|\s)", "review "),
+)]
+COUNT = re.compile(r"\b(?:(\d[\d,]*) (?:of|out of) (?:the )?)?(\d[\d,]*) (?:tests|checks)\b")
+STATE = set("pass passes passed passing green running finished pushed merged rebased open draft pending <state>".split())
+WORDS = STATE | set("""<date> <request> <commit> <count> a again all an and are as at been both but chat ci currently for had has have in is it its now of on
+    project review still test tests that the their they was were which while with yet checks""".split())
+# Without a number, only words like these tell a state of today from how a project works.
+TODAY = {"<date>", "now", "still", "currently", "yet"}
+ASKED = re.compile(rf"{REQUEST}|\b(?:CI|tests?|checks?|status|progress|merged|pushed|reviews?)\b", re.IGNORECASE)
 
 
-def is_mostly_progress(text):
-    """Whether at least half of what a fact says is how far some work is."""
-    text = REPORTED.sub("", text)
-    if MATTERS.search(re.sub(UNMERGED, "", text)):
+def is_progress(text, topic=None):
+    """Whether a fact says nothing but how far a pull request, a test run or a chat is. In doubt it does not."""
+    text = INFORMED.sub("", text.strip(), count=1).removesuffix(".")
+    kind, _, rest = (topic if isinstance(topic, str) else "").partition(":")
+    if kind in ("owner", "person"):
         return False
-
-    def content(part):
-        return [word for word in WORD.findall(part.lower()) if word not in SMALL]
-    text = DATE.sub(" ", text)
-    whole = len(content(text))
-    return bool(whole) and 1 - len(content(PROGRESS.sub(" ", text))) / whole >= MOSTLY
-
-
-# Numbered parts of one thing, such as WP-01 and WP-02.
-LABEL = re.compile(r"\b[A-Za-z]+-\d+\b")
-# Two ways to say the same: "wants" and "prefers", "must" and "has to".
-SAME = [(re.compile(pattern), word) for pattern, word in (
-    (r"\bthe owner (?:wants|prefers|would like|requires)(?: that)?\b", "wish"), (r"\bthe owner (?:has|gave|set) an? (?:standing )?rule that\b", "wish"),
-    (r"\b(?:must|has to|have to|needs? to|should)\b", "must"), (r"\bmust not\b", "never"), (r"\b(?:doesn't|does not|do not|don't)\b", "not"))]
-# With one of these the shown fact may hold for less than the other one, or be only someone's report of it.
-LIMITS = set("according not never no none only unless except if when until without after before must may".split())
-FEWEST, SHARE = 4, 0.8
-
-
-def meaning(text):
-    """The words of a fact that carry its meaning, in order, without the labels of numbered parts."""
-    text = LABEL.sub(" ", text).lower()
-    for pattern, word in SAME:
+    names = set(re.findall(r"\w+", rest.partition(":")[0].lower())) if kind == "project" else set()
+    for found in NAMED.finditer(text):
+        names |= set(re.findall(r"\w+", (found[1] or found[2] or found[3]).lower()))
+    text = re.sub(r"\b[Tt]he owner's project ", "", f" {text}")
+    if any(passed and passed != whole or not int(whole.replace(",", "")) for passed, whole in COUNT.findall(text)):
+        return False  # some tests did not pass
+    text = COUNT.sub(" <count> ", text)
+    for pattern, word in PARTS:
         text = pattern.sub(word, text)
-    return [word for word in WORD.findall(text) if word not in SMALL]
+    said = [word for word in re.split(r"[\s,;:()]+|\.(?=\s)|'s(?=\s)|(?<=\w)-(?=\w)", text.lower()) if word]
+    known = set(said)
+    if any(word not in WORDS and word not in names for word in said) or not known & STATE:
+        return False
+    if said[0] in STATE:
+        return False  # "Open PR #12 on Monday" is an order or a plan
+    if "review" in known and known & {"pass", "passes", "passed", "finished", "green"}:
+        return False  # a review's result can count as an approval
+    return bool(known & {"<request>", "<count>"} or known & {"ci", "tests", "checks", "chat"} and known & TODAY or "chat" in known and "<state>" in known)
 
 
-def says_nothing_new(words, shown):
-    """Whether a fact has no word that the shown one lacks, in the same order, and the shown one no further limit."""
-    if len(set(words)) < FEWEST or len(words) < SHARE * len(shown):
-        return False
-    rest = iter(shown)
-    if not all(word in rest for word in words):
-        return False
-    return not LIMITS & (set(shown) - set(words))
+# The numbered parts of one thing, such as "work package WP-01" and "work package WP-02".
+LABEL = re.compile(r"\b((?:work package|step|phase|milestone|chapter|section|lesson) )((?:[A-Z]{1,4}-)?\d+)\b(?![.:]\d)")
+
+
+def wording(fact):
+    """What two facts must have in common to be the same: every word and sign in order except articles, and the date."""
+    text = LABEL.sub(r"\1<number>", fact["text"].strip())
+    words = [word.rstrip(",;:") for word in text.removesuffix(".").split()]
+    words = [word for word in words if word.lower() not in ("a", "an", "the")]
+    return " ".join(words[:1]).lower(), *words[1:], fact.get("occurred_at"), fact.get("status")
 
 
 def ordered(facts, query=""):
     """(fact, labels) in the order a brief shows them. `labels` are the numbered parts of which facts left out say the same.
 
     Within each half the order stays. Someone who asks about pull requests or tests gets them where recall put them."""
-    asked = " " in query.strip() and bool(PROGRESS.search(query))  # the hook sends only a folder's name
-    last = [not asked and fact.get("kind") not in ("problem", "fix") and is_mostly_progress(fact["text"]) for fact in facts]
-    shown = []
-    for fact in [fact for fact, late in zip(facts, last) if not late] + [fact for fact, late in zip(facts, last) if late]:
-        words, own = meaning(fact["text"]), LABEL.findall(fact["text"])
-        same = None
-        if fact.get("kind") not in ("problem", "fix"):
-            same = next((one for one in shown if says_nothing_new(words, one[1]) and (own == one[2] or len(own) == len(one[2]) == 1)), None)
-        if not same:
-            shown.append((fact, words if fact.get("kind") not in ("problem", "fix") else [], own, []))
-        else:
-            same[3].extend(label for label in own if label not in same[2] and label not in same[3])
-    return [(fact, labels) for fact, _, _, labels in shown]
+    asked = " " in query.strip() and ASKED.search(query)  # the hook sends only a folder's name
+
+    def record(fact):
+        return fact.get("kind") in ("problem", "fix")
+    late = [not asked and not record(fact) and is_progress(fact["text"], fact.get("topic")) for fact in facts]
+    shown, places = [], {}
+    for fact in [fact for fact, last in zip(facts, late) if not last] + [fact for fact, last in zip(facts, late) if last]:
+        labels = [number for _, number in LABEL.findall(fact["text"])]
+        # With two numbers in it, such as "WP-01 before WP-02", only the very same fact says the same.
+        key = (fact["id"],) if record(fact) else (wording(fact), tuple(labels) if len(labels) > 1 else len(labels))
+        if key not in places:
+            places[key] = len(shown)
+            shown.append((fact, []))
+        elif labels:
+            first, others = shown[places[key]]
+            others.extend(label for label in labels if label not in others and label not in [number for _, number in LABEL.findall(first["text"])])
+    return shown
