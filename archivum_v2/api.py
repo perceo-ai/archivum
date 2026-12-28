@@ -3,6 +3,7 @@ import itertools
 import json
 import logging
 import os
+import re
 import time
 from contextlib import asynccontextmanager, contextmanager, suppress
 from pathlib import Path
@@ -31,6 +32,12 @@ from .web_login import PrivateResponses, WebLogin, consent_purpose, login_router
 
 # A local model reads and answers this well within the extractor's request timeout. At 50,000 it did not always.
 PIECE_CHARS = 20000
+# A text that times out goes on in pieces half as long, and half again, down to this length.
+MIN_PIECE_CHARS = 2500
+# A text that still times out in the shortest pieces is left after this many failures in a row, about 13 hours.
+MAX_FAILURES = 20
+GAVE_UP = "extraction stopped: the model keeps timing out"
+TIMED_OUT = re.compile(r"extraction failed: ReadTimeout(?: in pieces of (\d+))?")
 BRIEF_CHARS = 4000
 OWNER_PROFILE_CHARS = 600
 BRIEF_FACTS = 10
@@ -153,18 +160,27 @@ def next_piece(text, start, limit=PIECE_CHARS):
     return line_break + 1 if line_break > start else end
 
 
+def piece_limit(source):
+    """Shorter pieces for a text whose last failure was a timeout, which says how long its pieces were."""
+    timed_out = TIMED_OUT.fullmatch(source["error"] or "")
+    return max(MIN_PIECE_CHARS, int(timed_out[1] or PIECE_CHARS) // 2) if timed_out else PIECE_CHARS
+
+
 def process_pending(memory, extractor, company_provider_approved=False):
     for source in memory.pending(due_only=True):
         scope_id = source.get("scope_id", DEFAULT_SCOPE)
         # Approval covers company text only, never another person's private scope.
         if scope_id != DEFAULT_SCOPE and not (scope_id == "company" and company_provider_approved):
             continue
+        if source["error"] == GAVE_UP:
+            continue
         text, start = source["text"], source["processed"]
+        limit, failures = piece_limit(source), source["attempts"]
         try:
             # Progress is saved per piece, so a failure repeats only the piece that failed,
             # and later pieces can supersede facts from earlier ones.
             while start < len(text):
-                end = next_piece(text, start)
+                end = next_piece(text, start, limit)
                 piece = text[start:end]
                 scope_id = source.get("scope_id", "private:owner")
                 active_extractor = (
@@ -175,9 +191,14 @@ def process_pending(memory, extractor, company_provider_approved=False):
                 facts = active_extractor(piece, memory.candidates(piece, scope_id=scope_id))
                 reasons = confirm_replacements(memory, extractor, source["id"], facts, end) if scope_id == DEFAULT_SCOPE else None
                 memory.apply(source["id"], facts, processed=end, scope_id=scope_id, reasons=reasons)
-                start = end
+                start, failures = end, 0
         except Exception as error:
-            memory.failure(source["id"], f"extraction failed: {type(error).__name__}",
+            problem = f"extraction failed: {type(error).__name__}"
+            if isinstance(error, httpx.ReadTimeout):
+                problem += f" in pieces of {limit}"
+                if limit == MIN_PIECE_CHARS and failures + 1 >= MAX_FAILURES:
+                    problem = GAVE_UP
+            memory.failure(source["id"], problem,
                            back_off=not isinstance(error, httpx.ConnectError))
 
 
