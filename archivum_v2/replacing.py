@@ -21,10 +21,15 @@ CHECK_PROMPT = (
     "It does not when they are about different machines, projects, people, environments or accounts, about different "
     "versions or components that can exist side by side, about separate events, or when the new fact only adds detail. "
     "It does not when the old fact also says something else that the new one does not replace: hiding the old fact would "
-    "lose that part. It does not when the new fact is a plan, wish or suggestion and the old one says how things are, or "
+    "lose that part. Such parts are limits, thresholds, deadlines, conditions, exceptions, reasons, permissions and rules for "
+    "how to do something, even when they are only a side remark and the main point has clearly changed. "
+    "It does not when the new fact is a plan, wish or suggestion and the old one says how things are, or "
     "when the new fact may describe an earlier time, for example because it has no date. If you are not sure, it does not.\n"
-    "Return JSON {\"answers\": [{\"n\": 1, \"old\": \"...\", \"new\": \"...\", \"why\": \"...\", \"replaces\": false}]}. "
-    "old and new name exactly what each fact is about, including the machine, project or person. why is one sentence "
+    "Return JSON {\"answers\": [{\"n\": 1, \"old\": \"...\", \"new\": \"...\", \"lost\": [], \"why\": \"...\", \"replaces\": false}]}. "
+    "old and new name exactly what each fact is about, including the machine, project or person. lost lists every such part "
+    "of the old fact that the new fact neither repeats nor changes, however minor it seems; the outdated value itself, "
+    "details of the old place or version that ended together with it (an address, path or size), its date and who reported it "
+    "do not belong there. When lost is not empty, replaces is false. why is one sentence "
     "saying whether any part of the old fact is still true, and why."
 )
 
@@ -81,7 +86,8 @@ def read_answers(content, count):
         if type(n) is not int or not 1 <= n <= count:
             continue
         told = [answer.get(name) for name in ("old", "new", "why")]
-        clear = answer.get("replaces") is True and all(isinstance(value, str) and value.strip() for value in told)
+        # Asked only for a verdict, the model saw that a limit would be lost, called it minor and still approved.
+        clear = answer.get("replaces") is True and answer.get("lost") == [] and all(isinstance(value, str) and value.strip() for value in told)
         # Two answers for one pair contradict each other or are a mistake.
         reasons[n - 1] = f"Old: {told[0].strip()}. New: {told[1].strip()}. {told[2].strip()}"[:1000] if clear and n not in seen else None
         seen.add(n)

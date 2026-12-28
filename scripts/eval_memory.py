@@ -179,6 +179,7 @@ def judge_pairs(live, size, pause=0):
     True when it never replaced a fact that is still true and found enough of the real changes.
     `size` is how many pairs one request asks about, `pause` the seconds between requests."""
     pairs, wrong, unanswered = json.loads(PAIRS.read_text()), {True: [], False: []}, 0
+    unjudged = 0  # true facts in failed requests: kept, but the model did not decide it
     for start in range(0, len(pairs), size):
         group = pairs[start:start + size]
         time.sleep(pause if start else 0)
@@ -186,13 +187,14 @@ def judge_pairs(live, size, pause=0):
             reasons = live.confirm([{name: pair[name] for name in ("old", "old_date", "new", "new_date")} for pair in group])
         except Exception as error:  # as on the server, both facts would stay
             reasons, unanswered = [None] * len(group), unanswered + 1
+            unjudged += sum(not pair["replaces"] for pair in group)
             print(f"request failed: {type(error).__name__}", flush=True)
         for pair, reason in zip(group, reasons):
             if bool(reason) != pair["replaces"]:
                 wrong[pair["replaces"]].append(f"{pair['old']} -> {pair['new']} ({reason})")
     changes = sum(pair["replaces"] for pair in pairs)
     found, passed = changes - len(wrong[True]), not wrong[False] and changes - len(wrong[True]) >= CHANGES_NEEDED
-    print(f"{'PASS' if passed else 'FAIL'}: true facts wrongly replaced {len(wrong[False])} of {len(pairs) - changes} (none allowed); "
+    print(f"{'PASS' if passed else 'FAIL'}: true facts wrongly replaced {len(wrong[False])} of {len(pairs) - changes} (none allowed; {unjudged} not judged); "
           f"real changes found {found} of {changes} (at least {CHANGES_NEEDED} needed)")
     for name, lines in (("wrongly replaced", wrong[False]), ("missed", wrong[True])):
         for line in lines:

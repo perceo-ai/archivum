@@ -143,11 +143,12 @@ def test_deleting_a_source_deletes_the_reason_and_restores_the_older_fact(memory
 
 
 def test_an_answer_must_name_both_facts_and_give_a_reason():
-    good = {"n": 1, "old": "tide app on basalt", "new": "tide app on juniper", "why": "It moved.", "replaces": True}
+    good = {"n": 1, "old": "tide app on basalt", "new": "tide app on juniper", "lost": [], "why": "It moved.", "replaces": True}
     assert read_answers({"answers": [good]}, 1) == ["Old: tide app on basalt. New: tide app on juniper. It moved."]
-    for change in ({"old": ""}, {"new": None}, {"why": " "}, {"replaces": False}, {"replaces": "true"}, {"n": 2}, {"n": "1"}):
+    for change in ({"old": ""}, {"new": None}, {"why": " "}, {"lost": ["at most 2 GB each"]}, {"lost": None}, {"lost": ""}, {"replaces": False}, {"replaces": "true"}, {"n": 2}, {"n": "1"}):
         assert read_answers({"answers": [{**good, **change}]}, 1) == [None]
     assert read_answers({"answers": [good, {**good, "replaces": False}]}, 1) == [None]
+    assert read_answers({"answers": [{name: value for name, value in good.items() if name != "lost"}]}, 1) == [None]
     assert read_answers({"answers": [good]}, 2) == ["Old: tide app on basalt. New: tide app on juniper. It moved.", None]
 
 
