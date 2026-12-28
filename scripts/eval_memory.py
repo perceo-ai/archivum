@@ -217,6 +217,8 @@ def judge_pairs(live, size, pause=0, tuning=False):
 def new_template(folder, filler=400):
     memory = Memory(Path(folder) / "template.sqlite")
     synthetic.fill(memory, facts=filler, extra_entities=20, summaries=False)
+    with memory.connect() as database:  # facts are dated by when they were said: the filler is older than every case
+        database.execute("UPDATE facts SET recorded_at = datetime(recorded_at, '-5 years') || '+00:00'")
     return memory
 
 

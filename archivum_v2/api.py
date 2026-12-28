@@ -6,6 +6,7 @@ import os
 import re
 import time
 from contextlib import asynccontextmanager, contextmanager, suppress
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Annotated
 
@@ -15,13 +16,14 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from .automatic import is_automatic
 from .entities import Summarizer
 from .extraction import Extractor, parse_extra_body
 from .knowledge_map import KnowledgeMap, fact_versions, topic_facts
 from .memory import DEFAULT_SCOPE, DEFAULT_USER, Memory, NotYourClaim, SourceConflict, canonical_repo, is_record
 from .oauth import agent_name, consent_page, create_remote_mcp
 from .records import Records
-from .replacing import CHECKS_PER_PIECE, CHECKS_PER_REQUEST
+from .replacing import CHECKS_PER_PIECE, CHECKS_PER_REQUEST, moment
 from .search import Embedder
 from .transcripts import Transcripts, parse_audiences
 from .turns import TurnTickets
@@ -37,6 +39,8 @@ MIN_PIECE_CHARS = 2500
 # A text that still times out in the shortest pieces is left after this many failures in a row, about 13 hours,
 # but only once the model has just answered another text: in an outage nothing is given up.
 MAX_FAILURES = 20
+# Turns that an automatic message started are read last, but after this long they take their place by arrival again.
+AUTOMATIC_WAIT = timedelta(hours=2)
 GAVE_UP = "extraction stopped: the model keeps timing out"
 TIMED_OUT = re.compile(r"extraction failed: ReadTimeout(?: in pieces of (\d+))?")
 BRIEF_CHARS = 4000
@@ -167,16 +171,37 @@ def piece_limit(source):
     return max(MIN_PIECE_CHARS, int(timed_out[1] or PIECE_CHARS) // 2) if timed_out else PIECE_CHARS
 
 
+def in_time(source):
+    arrived = moment(source["recorded_at"])
+    return bool(arrived) and datetime.now(timezone.utc) - arrived < AUTOMATIC_WAIT
+
+
+def can_wait(source):
+    """Whether a text is an automatic turn that lets every other text go first."""
+    return source["scope_id"] == DEFAULT_SCOPE and source["kind"] == "session" and in_time(source) and is_automatic(source["text"])
+
+
 def process_pending(memory, extractor, company_provider_approved=False):
-    answered = False
-    # Texts at the limit come last, so that by then the others have shown whether the model answers at all.
-    for source in sorted(memory.pending(due_only=True), key=lambda source: source["attempts"] >= MAX_FAILURES - 1):
-        scope_id = source.get("scope_id", DEFAULT_SCOPE)
+    def readable():
         # Approval covers company text only, never another person's private scope.
-        if scope_id != DEFAULT_SCOPE and not (scope_id == "company" and company_provider_approved):
-            continue
-        if source["error"] == GAVE_UP:
-            continue
+        scopes = {DEFAULT_SCOPE, "company"} if company_provider_approved else {DEFAULT_SCOPE}
+        return [source for source in memory.pending(due_only=True) if source["scope_id"] in scopes and source["error"] != GAVE_UP]
+
+    answered = overtaken = False
+    waiting = readable()
+    known, last = {source["id"] for source in waiting}, {source["id"] for source in waiting if can_wait(source)}
+    # Texts at the limit come last, so that by then the others have shown whether the model answers at all.
+    waiting.sort(key=lambda source: (source["attempts"] >= MAX_FAILURES - 1, source["id"] in last))
+    while waiting:
+        # A round can take hours, so an automatic turn that has waited long enough by now goes ahead of texts that arrived after it.
+        overdue = [source for source in waiting if source["id"] in last and source["attempts"] < MAX_FAILURES - 1 and not in_time(source)]
+        source = min([waiting[0]] + overdue, key=lambda source: source["recorded_at"])
+        waiting.remove(source)
+        if source["id"] in last and source not in overdue:
+            # Texts that arrived meanwhile go first, in the next round.
+            overtaken = overtaken or any(new["id"] not in known and not can_wait(new) for new in readable())
+            if overtaken:
+                continue
         text, start = source["text"], source["processed"]
         limit, failures = piece_limit(source), source["attempts"]
         try:

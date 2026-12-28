@@ -685,6 +685,12 @@ class Memory:
                              (str(error)[:500], attempts, retry_at, source_id))
 
     @staticmethod
+    def _said_at(source, end):
+        """When the piece up to `end` was said: its last message, or the text's arrival if that is earlier or no time is given."""
+        said, arrived = session_times(source["text"], source["processed"], end), moment(source["recorded_at"])
+        return min(time for time in (said and said[1], arrived, datetime.now(timezone.utc)) if time)
+
+    @staticmethod
     def _said_later(database, fact, source_id, text, start, end):
         """Whether text[start:end] was said after everything that stated `fact`. None when a time is missing."""
         others = database.execute(
@@ -830,7 +836,7 @@ class Memory:
                 raise ValueError("supersedes must be a fact id")
         with self.connect() as database:
             database.execute("BEGIN IMMEDIATE")
-            source = database.execute("SELECT status, text, scope_id, author_id, project_id, processed FROM sources WHERE id = ?", (source_id,)).fetchone()
+            source = database.execute("SELECT status, text, scope_id, author_id, project_id, processed, recorded_at FROM sources WHERE id = ?", (source_id,)).fetchone()
             if source is None:
                 raise ValueError("unknown source")
             source_scope = source["scope_id"]
@@ -840,6 +846,7 @@ class Memory:
                 return
             company, author = source_scope == "company", source["author_id"]
             members = self._members(database) if company else []
+            said_at = None if company else self._said_at(source, processed)
             for index, fact in enumerate(facts):
                 content = redact(fact["text"].strip())
                 named = redact(fact["topic"]) if isinstance(fact.get("topic"), str) else None
@@ -911,7 +918,8 @@ class Memory:
                         source_scope,
                         content,
                         fact.get("occurred_at"),
-                        timestamp(),
+                        # Newest first means said last, not read last. The microseconds keep the order within one text.
+                        (said_at + timedelta(microseconds=source["processed"] + index)).isoformat() if said_at else timestamp(),
                         source_id,
                         predecessor_id,
                         topic,

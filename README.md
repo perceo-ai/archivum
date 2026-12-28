@@ -78,6 +78,14 @@ is retried every cycle. A text that times out goes on in pieces half as long, do
 service stops trying, unless the model answers no other text either: the text stays stored
 and is shown as failed with "extraction stopped". A `202` response means queued, not extracted.
 
+Pending sources are read in the order they arrived, except turns that an automatic Archductor watch
+notice started: those are read after everything else, also after texts that arrive meanwhile, but for
+at most two hours, after which they take their place by arrival. Only notices that match
+`archivum_v2/automatic.py` word for word count; a turn with any other user message keeps its normal
+place. A message typed while such a turn is running does not count when the hooks did not record it.
+In private memory "newest first" follows when a fact was said, not when it was read, so an older turn
+read late does not come before newer facts, and it never replaces one.
+
 Extraction requests use a temperature of 0.2 unless `ARCHIVUM_LLM_EXTRA_BODY` sets another.
 
 `ARCHIVUM_LLM_EXTRA_BODY` is optional: a JSON object merged into every
@@ -426,7 +434,8 @@ uv run python -m archivum_v2.install install codex   # with the Codex token
 The first time, the installer saves the address and token in
 `~/.local/share/archivum-v2/<agent>.env` (mode `0600`) and points the hooks at
 `~/.local/share/archivum-v2/bin/python-<agent>`, a small launcher that loads them, so
-the hooks work however the agent is started. Running it again keeps what is saved and
+the hooks work however the agent is started. It always runs the installed version, also when the
+agent works in an Archivum checkout. Running it again keeps what is saved and
 needs nothing set; to change the address or token, edit that file. It installs nothing if
 it has neither, and it keeps a launcher of your own if that supplies both. A session that
 sets both variables itself uses its own.
