@@ -2,9 +2,10 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from archivum_v2.api import AUTOMATIC_WAIT, MAX_FAILURES, MIN_PIECE_CHARS, brief_text, process_pending
+from archivum_v2.api import MAX_FAILURES, MIN_PIECE_CHARS, brief_text, process_pending
 from archivum_v2.automatic import is_automatic
 from archivum_v2.memory import Memory
+from archivum_v2.reading_order import OTHERS_WAIT
 
 WATCH = ("[Archductor watch] Your monitored chats changed:\n- garden-app · chat \"Fix the tide view\" (#12) finished its turn\n"
          "- garden-app · chat \"Review\" (#14) is waiting for input\n"
@@ -111,26 +112,21 @@ def test_a_chat_that_arrives_meanwhile_goes_before_the_automatic_turns_left(memo
     assert reader.names == ["watch 0", "chat", "watch 1", "watch 2"]
 
 
-def test_automatic_turns_do_not_wait_for_each_other(memory):
+def test_automatic_turns_are_read_in_the_order_they_arrived(memory):
     for number in range(2):
         capture(memory, f"watch {number}", waited=timedelta(minutes=30 - number))
     reader = Reader(memory, lambda name: name == "watch 0" and capture(memory, "watch 2"))
     process_pending(memory, reader)
-    assert reader.names == ["watch 0", "watch 1"]
+    assert reader.names == ["watch 0", "watch 1", "watch 2"]
 
 
-def test_an_automatic_turn_is_read_in_time_although_chats_keep_coming(memory):
-    waited = AUTOMATIC_WAIT - timedelta(minutes=10)
-    watch = capture(memory, "watch", waited=waited)
-    reader = Reader(memory, lambda name: capture(memory, f"chat after {name}"[-60:] + str(len(reader.names))))
-    capture(memory, "chat")
-    for _ in range(5):  # there is always a chat waiting
-        process_pending(memory, reader)
-    assert len(reader.names) == 5 and "watch" not in reader.names
-    with memory.connect() as database:  # ten minutes later
-        database.execute("UPDATE sources SET recorded_at = ? WHERE id = ?", ((datetime.now(timezone.utc) - AUTOMATIC_WAIT).isoformat(), watch))
+@pytest.mark.parametrize("waited, place", [(OTHERS_WAIT + timedelta(minutes=1), 2), (OTHERS_WAIT - timedelta(minutes=10), 9)])
+def test_an_automatic_turn_that_waited_long_is_read_although_chats_keep_coming(memory, waited, place):
+    capture(memory, "watch", waited=waited)
+    reader = Reader(memory, lambda name: len(reader.names) < 9 and capture(memory, f"chat {len(reader.names)}"))
+    capture(memory, "chat 0")
     process_pending(memory, reader)
-    assert reader.names[5] == "watch" and memory.source_status(watch) == "done"
+    assert len(reader.names) == 10 and reader.names.index("watch") == place
 
 
 def test_a_turn_that_becomes_overdue_during_a_round_is_read_in_that_round(memory, monkeypatch):
@@ -141,7 +137,7 @@ def test_a_turn_that_becomes_overdue_during_a_round_is_read_in_that_round(memory
 
     def later(name):
         if name == "chat 1":  # as if time had passed
-            monkeypatch.setattr("archivum_v2.api.AUTOMATIC_WAIT", timedelta(minutes=80))
+            monkeypatch.setattr("archivum_v2.reading_order.OTHERS_WAIT", timedelta(minutes=80))
 
     reader = Reader(memory, later)
     process_pending(memory, reader)
@@ -150,37 +146,39 @@ def test_a_turn_that_becomes_overdue_during_a_round_is_read_in_that_round(memory
 
 def test_failing_and_long_texts_do_not_starve_an_overdue_automatic_turn(memory, monkeypatch):
     monkeypatch.setattr("archivum_v2.api.PIECE_CHARS", 60)
-    capture(memory, "failing", waited=AUTOMATIC_WAIT + timedelta(minutes=3))
-    capture(memory, "long", said("2026-03-04T09:00:00Z", "A long story about the tide app. " * 20), waited=AUTOMATIC_WAIT + timedelta(minutes=2))
-    watch = capture(memory, "watch", automatic(), waited=AUTOMATIC_WAIT + timedelta(minutes=1))
-    count = iter(range(1000))
+    capture(memory, "failing", waited=OTHERS_WAIT + timedelta(minutes=3))
+    capture(memory, "long", said("2026-03-04T09:00:00Z", "A long story about the tide app. " * 20), waited=OTHERS_WAIT + timedelta(minutes=2))
+    watch = capture(memory, "watch", automatic(), waited=OTHERS_WAIT + timedelta(minutes=1))
+    count, read = iter(range(1000)), []
 
     def model(text, candidates):
-        capture(memory, f"chat {next(count)}")  # another chat arrives with every request
+        if len(read) < 12:
+            capture(memory, f"chat {next(count)}")  # another chat arrives with every request
+        read.append(text)
         if text.endswith("failing"):
             raise ValueError("unreadable answer")
         return []
 
     process_pending(memory, model)
-    assert memory.source_status(watch) == "done"
+    assert memory.source_status(watch) == "done" and any("[Archductor watch]" in text for text in read[:4])
 
 
 def test_each_waiting_turn_is_recognised_only_once_a_round(memory, monkeypatch):
     for number in range(10):
         capture(memory, f"watch {number}", waited=timedelta(minutes=30 - number))
     seen = []
-    monkeypatch.setattr("archivum_v2.api.is_automatic", lambda text: seen.append(text) or is_automatic(text))
+    monkeypatch.setattr("archivum_v2.reading_order.is_automatic", lambda text: seen.append(text) or is_automatic(text))
     process_pending(memory, Reader(memory))
     assert len(seen) == 10 and memory.pending() == []
 
 
-def test_an_overdue_automatic_turn_takes_its_place_by_arrival(memory):
-    capture(memory, "chat 1", waited=AUTOMATIC_WAIT + timedelta(minutes=2))
-    capture(memory, "watch", waited=AUTOMATIC_WAIT + timedelta(minutes=1))
-    capture(memory, "chat 2", waited=AUTOMATIC_WAIT - timedelta(minutes=1))
+def test_an_overdue_automatic_turn_goes_after_two_chats_and_not_by_arrival(memory):
+    capture(memory, "watch", waited=OTHERS_WAIT + timedelta(minutes=3))
+    for number in range(3):
+        capture(memory, f"chat {number}", waited=OTHERS_WAIT + timedelta(minutes=2 - number))
     reader = Reader(memory)
     process_pending(memory, reader)
-    assert reader.names == ["chat 1", "watch", "chat 2"]
+    assert reader.names == ["chat 0", "chat 1", "watch", "chat 2"]
 
 
 def test_only_waiting_that_can_be_read_now_holds_automatic_turns_back(memory):
@@ -257,8 +255,8 @@ def read_late(memory, approve):
 @pytest.mark.parametrize("approve", [True, False])
 def test_an_older_turn_read_late_never_replaces_a_newer_fact(memory, approve):
     read_late(memory, approve)
-    assert {fact["text"] for fact in memory.recall()} == {NEW["text"], OLD["text"]}
-    assert not [fact for fact in memory.history() if fact["supersedes"]]
+    assert {fact["text"] for fact in memory.recall()} == ({NEW["text"]} if approve else {NEW["text"], OLD["text"]})
+    assert [fact["text"] for fact in memory.history() if fact["supersedes"]] == ([NEW["text"]] if approve else [])
 
 
 def test_an_older_turn_read_late_never_outranks_a_newer_fact(memory):
