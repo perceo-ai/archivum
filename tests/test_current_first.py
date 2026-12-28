@@ -5,7 +5,7 @@ import pytest
 from archivum_v2 import memory as memory_module
 from archivum_v2.api import brief_text, embed_pending
 from archivum_v2.memory import Memory
-from archivum_v2.search import words
+from archivum_v2.search import adds_a_name, words
 
 
 @pytest.fixture
@@ -146,10 +146,10 @@ def test_newer_facts_about_similar_things_do_not_push_the_answer_down(tmp_path, 
     assert sum(place == 1 for place in with_step) >= 4  # the others are lost to word matching, with or without this step
 
 
-def test_one_newer_look_alike_with_a_name_leaves_the_older_fact_directly_behind_it(memory):
+def test_one_newer_fact_about_a_named_relative_does_not_lead(memory):
     add(memory, "old", ("Zebrafin runs on host basalt", "project:zebrafin:host", "2026-01-10"))
     add(memory, "new", ("Zebrafin staging runs on host cedar", "project:zebrafin:staging-host", "2026-05-01"))
-    assert texts(memory.recall("Which host does Zebrafin run on?")) == ["Zebrafin staging runs on host cedar", "Zebrafin runs on host basalt"]
+    assert texts(memory.recall("Which host does Zebrafin run on?")) == ["Zebrafin runs on host basalt", "Zebrafin staging runs on host cedar"]
 
 
 def test_one_newer_fact_about_a_numbered_thing_does_not_lead(memory):
@@ -172,3 +172,23 @@ def test_a_new_version_leads_among_newer_facts_about_numbered_things(memory, num
     add(memory, "version", (version, f"service:{topic.split(':')[1]}:now", day))
     found = texts(memory.recall(question))
     assert found.index(version) < found.index(text)
+
+
+@pytest.mark.parametrize("new, another", [
+    ("The lamp staging API listens on port 9100", True),
+    ("The API of the lamp mirror listens on port 9100", True),
+    ("The lamp API listens on port 9100", False),
+    ("The lamp API now listens on port 9100, because the old one was taken", False),
+    ("The lamp API was moved and listens on port 9100", False),
+])
+def test_a_name_put_into_the_same_sentence_means_another_thing(new, another):
+    assert adds_a_name(new, "The lamp API listens on port 9000") is another
+
+
+def test_a_new_version_leads_among_named_relatives(memory):
+    add(memory, "a", ("The lamp API listens on port 9000", "project:lamp:port", "2026-03-10"))
+    for number, name in enumerate(("staging", "guest", "backup")):
+        add(memory, name, (f"The lamp {name} API listens on port 910{number}", f"project:lamp:{name}-port", "2026-05-10"))
+    add(memory, "z", ("The lamp API listens on port 9200 since the switch", "project:lamp:new-port", "2026-06-10"))
+    found = texts(memory.recall("Which port does the lamp API listen on?"))
+    assert found.index("The lamp API listens on port 9200 since the switch") < found.index("The lamp API listens on port 9000")

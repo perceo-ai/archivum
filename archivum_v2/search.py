@@ -5,6 +5,7 @@ import re
 import time
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from difflib import SequenceMatcher
 from itertools import permutations
 
 import httpx
@@ -117,6 +118,7 @@ def related(parts, texts, limit):
 
 
 COMMON = frozenset("the and for with from that this which what when where who how does did has have had was were are its now not currently right".split())
+CHANGE_WORDS = frozenset("a after also an and be been changed is it migrated move moved of or redone renewed replaced rewritten since still swapped switch switched the to updated upgraded".split())
 SAME_THING = 0.6  # share of the shorter fact's words that the other one repeats
 
 
@@ -130,7 +132,7 @@ def newer_look_alikes(facts, said):
     return found
 
 
-def names_another_thing(new, old, asked):
+def adds_a_number(new, old, asked):
     """Whether `new` adds a number that neither `old` nor the question has, as in "worker 3" or "PR 41".
 
     A number that takes the place of another one is a new value, such as a port or a version."""
@@ -139,16 +141,27 @@ def names_another_thing(new, old, asked):
     return numbers(new - old - asked) > numbers(old - new)
 
 
+def adds_a_name(new, old):
+    """Whether the text `new` puts words in front of or between those of `old`, as in "the staging API" for "the API".
+
+    A new value takes the place of the old one and an explanation follows at the end, so neither counts."""
+    before, after = [[word.strip(".-") for word in re.findall(r"[\w.-]+", text.lower())] for text in (old, new)]
+    return any(kind == "insert" and start < len(before) and set(after[first:last]) - COMMON - CHANGE_WORDS
+               for kind, start, _, first, last in SequenceMatcher(None, before, after, autojunk=False).get_opcodes())
+
+
 def prefer_newer(query, facts):
     """Move a newer fact ahead of an older one about the same thing, if it matches the question at least as well.
 
-    Only when it is the older one's single newer look-alike, not counting those that name another numbered
-    thing: several are a series of different things, not newer versions. Both stay, so a wrong guess here
-    only changes the order."""
+    Only when it is the older one's single newer look-alike, not counting those that name another thing:
+    several are a series of different things, not newer versions. Both stay, so a wrong guess here only
+    changes the order."""
+    texts = {fact["id"]: fact["text"] for fact in facts}
     asked, said = words(query) - COMMON, {fact["id"]: words(fact["text"]) - COMMON for fact in facts}
     newer, leads, ordered = newer_look_alikes(facts, said), {}, []
     for old, found in newer.items():
-        same = [new for new in found if asked & said[old] <= said[new] and not names_another_thing(said[new], said[old], asked)]
+        same = [new for new in found if asked & said[old] <= said[new]
+                and not adds_a_number(said[new], said[old], asked) and not adds_a_name(texts[new], texts[old])]
         leads[old] = same[0] if len(same) == 1 else None
     for fact in facts:
         place = next((index for index, other in enumerate(ordered) if leads[other["id"]] == fact["id"]), len(ordered))
