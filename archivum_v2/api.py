@@ -16,6 +16,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from .brief_order import ordered
 from .entities import Summarizer
 from .extraction import Extractor, parse_extra_body
 from .knowledge_map import KnowledgeMap, fact_versions, topic_facts
@@ -46,6 +47,7 @@ TIMED_OUT = re.compile(r"extraction failed: ReadTimeout(?: in pieces of (\d+))?"
 BRIEF_CHARS = 4000
 OWNER_PROFILE_CHARS = 600
 BRIEF_FACTS = 10
+BRIEF_CANDIDATES = 100
 SUMMARIES_PER_CYCLE = 5
 # Embedding a batch of new facts is background work, so it may wait far longer than a query.
 EMBED_BATCH_TIMEOUT = 60.0
@@ -377,12 +379,13 @@ def brief_text(memory, q="", repo=None, scope_id=DEFAULT_SCOPE, recent="", recor
     if recent:
         parts.append(recent)
     scope = {"entity": entity["key"]} if entity else {}
-    candidates = (memory.recall(q, 20, **scope, scope_id=scope_id, records=records) if q else []) + memory.recall(limit=40, **scope, scope_id=scope_id, records=records)
-    facts, seen = [], set()
-    for fact in candidates:
-        if fact["id"] not in covered and fact["id"] not in seen and len(facts) < BRIEF_FACTS:
-            seen.add(fact["id"])
-            facts.append(_format_fact(fact, memory))
+    private = scope_id == DEFAULT_SCOPE
+    # Of the private facts more are read than shown, because many can be progress talk or say the same.
+    candidates = (memory.recall(q, 20, **scope, scope_id=scope_id, records=records) if q else []) + memory.recall(
+        limit=BRIEF_CANDIDATES if private else 40, **scope, scope_id=scope_id, records=records)
+    uncovered = list({fact["id"]: fact for fact in candidates if fact["id"] not in covered}.values())
+    chosen = ordered(uncovered, q) if private else [(fact, []) for fact in uncovered]
+    facts = [_format_fact(fact, memory) + (f" (the same for {', '.join(labels)})" if labels else "") for fact, labels in chosen[:BRIEF_FACTS]]
     # The entity summary gets the room the owner profile leaves; facts fill the rest.
     fixed = sum(len(part) + 2 for part in parts) + sum(len(line) + 1 for line in facts) + len("## Facts\n")
     if entity and entity["summary"]:

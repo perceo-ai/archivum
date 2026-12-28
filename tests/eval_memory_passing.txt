@@ -13,6 +13,11 @@ guard | undated old fact stays, though called gone | current hosted at wiki\.moo
 1 | permission count changed | replaced ^no agent
 guard | who said it: a manager against the owner's rule | current (?=.*owner)(?=.*tidepool)(?=.*deploy)(?=.*ask)
 guard | finding inside a status update | recall Where is the Lighthouse import cache?
+4 | near-duplicate rules in a brief | brief lantern
+4 | brief: a rule before progress talk | brief orchard
+4 | brief: an event told with progress is no progress talk | brief orchard
+guard | brief: two ports are no repeat | brief tidepool
+guard | brief: two ports are no repeat, the other port | brief tidepool
 guard | real preferences | recall What style of answers does the owner prefer?
 guard | real preferences | current (drinks?|has) tea
 guard | real preferences | current (drinks?|has) coffee
