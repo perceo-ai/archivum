@@ -383,8 +383,10 @@ def brief_text(memory, q="", repo=None, scope_id=DEFAULT_SCOPE, recent="", recor
     if recent:
         parts.append(recent)
     scope = {"entity": entity["key"]} if entity else {}
+    # Facts found by a question alone keep the order of the answer: newer rules about something else must not come first.
+    use_labels = memory.use_labels and scope_id == DEFAULT_SCOPE and bool(entity or not q)
     candidates = (memory.recall(q, 20, **scope, scope_id=scope_id, records=records) if q else []) + memory.recall(
-        limit=BRIEF_CANDIDATES if scope_id == DEFAULT_SCOPE else 40, **scope, scope_id=scope_id, records=records)
+        limit=BRIEF_CANDIDATES if use_labels else 40, **scope, scope_id=scope_id, records=records)
     uncovered = list({fact["id"]: fact for fact in candidates if fact["id"] not in covered}.values())
     facts = [_format_fact(fact, memory) for fact in uncovered[:BRIEF_FACTS]]
     # The entity summary gets the room the owner profile leaves; facts fill the rest.
@@ -406,7 +408,7 @@ def brief_text(memory, q="", repo=None, scope_id=DEFAULT_SCOPE, recent="", recor
     while len(text) > BRIEF_CHARS and facts:  # a single huge fact
         facts.pop()
         text = "\n\n".join(parts[:-1] + (["## Facts\n" + "\n".join(facts)] if facts else []))
-    if facts and scope_id == DEFAULT_SCOPE:
+    if facts and use_labels:
         labels = memory.labels(fact["id"] for fact in uncovered)
         if labels:
             chosen = ordered(uncovered[:len(facts)], uncovered[len(facts):], labels, BRIEF_CHARS - len(text), lambda fact: len(_format_fact(fact, memory)) + 1)
@@ -1027,6 +1029,7 @@ def create_default_app():
         memory.attach_embedder(Embedder(os.environ.get("ARCHIVUM_LLM_BASE_URL", ""), os.environ.get("ARCHIVUM_LLM_API_KEY", ""),
                                         os.environ["ARCHIVUM_EMBED_MODEL"]))
     memory.managers = tuple(filter(None, map(str.strip, os.environ.get("ARCHIVUM_MANAGERS", "").split(","))))
+    memory.use_labels = extractor.labels
     summarizer = Summarizer(extractor.url.removesuffix("/chat/completions"), extractor.api_key, extractor.model, extractor.extra_body)
     return create_app(
         memory,

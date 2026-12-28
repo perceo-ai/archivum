@@ -1,15 +1,17 @@
 """Conversations in which the owner and others speak: the model sees who wrote each message, and a rule, wish or
 decision counts as the owner's only with words of theirs that the code finds in one of their messages."""
 import re
-from bisect import bisect_right
 
+from .automatic import AROUND, BLOCKS
 from .replacing import STAMP
-from .speakers import AUTOMATED, OWNER, SUMMARY, SYSTEM, credit, is_will, speaker, speakers
-from .automatic import without_blocks
+from .speakers import AUTOMATED, OWNER, SENDER, SUMMARY, SYSTEM, credit, is_will, named as sender_name, speaker, speakers
+
+RECOVERED_START = "Archductor recovered this chat because the previous Codex native thread could not be resumed."
+NEW_MESSAGE = re.compile(r"^Current user message:[^\S\n]*$", re.MULTILINE)
 
 PROMPT = (
     "\nSeveral people or programs write in this source. Each message begins with who wrote it. Only a message that begins with \"owner:\" "
-    "holds the owner's words, but not what is quoted or pasted into it from others. A rule, wish, decision or approval belongs to who stated it: "
+    "holds the owner's words, up to \"not written by the owner:\" and not what is quoted or pasted into it from others. A rule, wish, decision or approval belongs to who stated it: "
     "name them in f, never the owner for someone else's. For each rule, wish, decision or approval of the owner add q: the few words "
     "of the owner that state it, copied exactly from a message that begins with \"owner:\". When the owner only agrees to a question or suggestion, "
     "q is their answer, such as \"yes\"."
@@ -25,26 +27,67 @@ def messages(text, managers=()):
             for message, border in zip(found, borders)]
 
 
+def not_typed(message):
+    """(start, end) of the parts of an owner's message that others wrote: system text, messages of other agents, notices,
+    and the older messages that Archductor repeats when it had to start a chat again."""
+    spans = [found.span() for found in AROUND.finditer(message)]
+    for tags in (SYSTEM, BLOCKS):
+        begun = None
+        for tag in tags.finditer(message):
+            name = tag[tag.lastindex]
+            if tag.lastindex < tags.groups:
+                begun = begun or (name, tag.start())
+            elif begun and begun[0] == name:
+                spans.append((begun[1], tag.end()))
+                begun = None
+    again = message.find(RECOVERED_START)
+    last = list(NEW_MESSAGE.finditer(message))
+    if again >= 0 and last:
+        spans.append((again, last[-1].end()))
+    joined = []
+    for start, end in sorted(spans):
+        if joined and start <= joined[-1][1]:
+            joined[-1][1] = max(end, joined[-1][1])
+        else:
+            joined.append([start, end])
+    return joined
+
+
+def typed(message):
+    """The owner's own words in a message of theirs."""
+    kept, at = [], 0
+    for start, end in not_typed(message):
+        kept.append(message[at:start])
+        at = end
+    return "\n".join([*kept, message[at:]])
+
+
 def is_mixed(text, end, managers=()):
-    """Whether text[:end] certainly holds words of the owner and of someone else, or system text inside the owner's message."""
+    """Whether text[:end] certainly holds words of the owner and of someone else, also inside the owner's message."""
     who = speakers(text, end, managers)
     return OWNER in who and (len(set(who)) > 1 or any(
-        writer == OWNER and without_blocks(SYSTEM, text[begin:border])[1] for start, begin, border, writer in messages(text, managers) if start < end))
+        writer == OWNER and not_typed(text[words:border]) for start, words, border, writer in messages(text, managers) if start < end))
 
 
 def named(text, start, end, managers=()):
-    """text[start:end] with the writer in front of each message. A piece that begins inside a message says whose it is."""
-    def head(writer):
-        return "assistant: " if writer is None else "owner: " if writer == OWNER else f"{writer} (not the owner): "
+    """text[start:end] with the writer in front of each message, and of each part of the owner's message that others wrote.
+    A piece that begins inside such a part says whose it is."""
+    segments = []  # (start, where its words begin, writer as shown)
+    for begin, words, border, writer in messages(text, managers):
+        head = "assistant: " if writer is None else "owner: " if writer == OWNER else f"{writer} (not the owner): "
+        segments.append((begin, words, text[begin:text.index("]", begin) + 2] + head))
+        for first, last in not_typed(text[words:border]) if writer == OWNER else ():
+            segments.append((words + first, words + first, "\nnot written by the owner: "))
+            if text[words + last:border].strip():
+                segments.append((words + last, words + last, "\nowner: "))
     parts, at = [], start
-    all_messages = messages(text, managers)
-    first = bisect_right([message[0] for message in all_messages], start) - 1
-    if first >= 0 and all_messages[first][0] < start:
-        parts.append(f"[goes on] {head(all_messages[first][3])}")
-    for begin, words, _, writer in all_messages:
+    before = [segment for segment in segments if segment[0] < start]
+    if before:
+        parts.append("[goes on] " + re.sub(r"^\[[^\]]*\] ", "", before[-1][2]).lstrip())
+        at = min(max(start, before[-1][1]), end)
+    for begin, words, head in segments:
         if start <= begin < end:
-            stamp = text[begin:text.index("]", begin) + 2]
-            parts += [text[at:begin], stamp, head(writer)]
+            parts += [text[at:begin], head]
             at = min(words, end)
     return "".join(parts) + text[at:end]
 
@@ -76,8 +119,9 @@ def checked(facts, text, end, managers=(), known=lambda text: False):
     if not isinstance(facts, list):
         return facts
     before = [(text[begin:border], writer) for start, begin, border, writer in messages(text, managers) if start < end and writer]
-    said = [plain(without_blocks(SYSTEM, words)[0]) for words, writer in before if writer == OWNER]
-    others = [writer for _, writer in before if writer not in (OWNER, AUTOMATED, SUMMARY)]
+    said = [plain(typed(words)) for words, writer in before if writer == OWNER]
+    others = [name for words, writer in before for name in (
+        [sender_name(found[1]) for found in SENDER.finditer(words)] if writer == OWNER else [writer]) if name not in (AUTOMATED, SUMMARY)]
     name = f"a conversation with {others[-1]}" if others else "a conversation with the owner's agent"
 
     def check(fact):

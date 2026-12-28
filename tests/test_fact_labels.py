@@ -11,7 +11,9 @@ from archivum_v2.memory import Memory
 
 @pytest.fixture
 def memory(tmp_path):
-    return Memory(tmp_path / "test.sqlite")
+    memory = Memory(tmp_path / "test.sqlite")
+    memory.use_labels = True
+    return memory
 
 
 def tell(memory, name, *facts):
@@ -82,6 +84,20 @@ def test_a_repeat_called_progress_keeps_the_better_label(memory):
     for name, label in (("a", "event"), ("b", "progress"), ("c", "rule")):
         tell(memory, name, ("Orchard went live.", label))
         assert set(memory.labels(fact["id"] for fact in memory.recall())) and set(memory.labels(fact["id"] for fact in memory.recall()).values()) == {"rule" if label == "rule" else "event"}
+
+
+def test_the_answer_to_a_question_stays_before_newer_rules(memory):
+    tell(memory, "old", ("The copper kettle backup server is basalt.", "state"), ("The copper kettle backup server has two disks.", "state"))
+    tell(memory, "new", *((f"The owner wants tea number {number}.", "rule") for number in range(12)))
+    found = [line for line in brief_text(memory, q="copper kettle backup server").splitlines() if line.startswith("- ")]
+    assert all("backup server" in line for line in found[:2]) and len(found) == 10
+
+
+def test_switched_off_the_brief_is_as_before(memory):
+    tell(memory, "old", ("The owner wants pushes batched.", "rule"))
+    tell(memory, "new", *((f"Orchard PR #{number} is waiting.", "progress") for number in range(12)))
+    memory.use_labels = False
+    assert lines(memory) == [f"Orchard PR #{number} is waiting." for number in range(11, 1, -1)]
 
 
 def test_labels_change_neither_recall_nor_history(memory, tmp_path):

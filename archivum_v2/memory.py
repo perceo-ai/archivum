@@ -112,6 +112,7 @@ class Memory:
         self.embedder, self.vectors = None, VectorIndex()
         self.company_provider_approved = False
         self.managers = ()  # names that open a message with "From <name>": such a message is not the owner's
+        self.use_labels = False  # whether briefs are ordered by the kind of each fact
         self.piece_limits = {}  # source id -> piece size, for texts that are partly read: a success clears the error that says it
         self._versions = itertools.count(1)  # next() is atomic, unlike += from several threads
         self._vector_version = 0
