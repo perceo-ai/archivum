@@ -7,7 +7,7 @@ MESSAGE = re.compile(r"^\[\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z\] (user|assista
 PERSON = re.compile(r"^(?:\[[^\]\n]{1,40}\] )?user:", re.MULTILINE)
 # Whole messages, word for word and line for line: with anything before, after or changed, a person may have written it.
 AUTOMATIC = re.compile(
-    r"(?:\[Archductor\] Sent automatically\n\n)?(?:"  # newer versions of Archductor put this line above
+    r"(?:\[Archductor\] Sent automatically\n{1,2})?(?:"  # newer versions of Archductor put this line above
     r"\[Archductor watch\] Your monitored chats changed:\n"
     r"(?:- \S+ · chat \"[^\n\r\v\f\x1c-\x1e\x85\u2028\u2029]*\" \(#\d+\) (?:finished its turn|is waiting for input)\n)+"
     r"Read what happened \(`archductor chat <workspace> --thread <id> --tail \d+`\), act if something needs nudging, and tell me briefly what matters\."
@@ -22,6 +22,10 @@ AROUND = re.compile(
     r"|\[SYSTEM NOTIFICATION - NOT USER INPUT\]|This is an automated background-task event, NOT a message from the user\."
     r"|Do NOT interpret this as user acknowledgement, confirmation, or response to any pending question\."
     r"|No human input has been received since the last genuine user message in this conversation\. .* must NOT be treated as approval or consent\.)$", re.MULTILINE)
+
+
+# Archductor's line above a message that the owner did not type.
+SENT = re.compile(r"\[Archductor\] Sent (?:by|automatically)[^\n]*\n+")
 
 
 def user_messages(text):
@@ -44,4 +48,5 @@ def is_automatic(text):
 def is_from_agents(text):
     """Whether every user message in a session's text came from another agent or a background task. In doubt it is not."""
     messages = user_messages(text)
-    return bool(messages) and all(BLOCKS.search(message) and not AROUND.sub("", BLOCKS.sub("", message)).strip() for message in messages)
+    return bool(messages) and all(BLOCKS.search(message) and not AROUND.sub("", BLOCKS.sub("", SENT.sub("", message, count=1) if SENT.match(message) else message)).strip()
+                                  for message in messages)

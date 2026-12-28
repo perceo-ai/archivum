@@ -25,7 +25,7 @@ def automatic(opening=WATCH):
     return turn(("user", opening), ("assistant", "The tide view is fixed."))
 
 
-@pytest.mark.parametrize("opening", [WATCH, TARGETS, MARKED + WATCH, MARKED + TARGETS])
+@pytest.mark.parametrize("opening", [WATCH, TARGETS, MARKED + WATCH, MARKED + TARGETS, MARKED[:-1] + WATCH])
 def test_known_automatic_messages_are_recognised(opening):
     assert is_automatic(automatic(opening))
     assert is_automatic(turn(("user", opening)))
@@ -39,6 +39,8 @@ def test_known_automatic_messages_are_recognised(opening):
     automatic(WATCH + "\nAlso move the tide app to basalt."),
     automatic(MARKED + WATCH + "\nAlso move the tide app to basalt."),
     automatic(MARKED + "Name this chat."),
+    automatic(MARKED + "\n" + WATCH),
+    automatic("Look at this:\n" + MARKED + WATCH),
     automatic(WATCH + " Also move the tide app to basalt."),
     automatic("Look at this:\n" + WATCH),
     automatic('Why do I get "[Archductor watch] Your monitored chats changed:"?'),
