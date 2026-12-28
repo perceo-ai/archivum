@@ -778,10 +778,12 @@ class Memory:
                 stated = None if may_be_past(row["text"], row["occurred_at"]) else self._stated_after(database, row["id"], source_id, said[1])
                 if not stated or happened_order(row["occurred_at"], fact.get("occurred_at")) == -1:
                     break  # not certainly later, so the place is unclear: keep both
-                _, replaced = self._first_copy(database, row["id"])
+                first, replaced = self._first_copy(database, row["id"])
                 if not replaced or self._said_later(database, {"id": replaced}, source_id, source["text"], source["processed"], end) is True:
                     yield row, stated
                     break
+                if database.execute("SELECT 1 FROM facts f JOIN sources s ON s.id = f.source_id WHERE f.id = ? AND s.agent = 'owner'", (first,)).fetchone():
+                    break  # the owner corrected what comes next: it was wrong, so it says nothing about other facts
                 row = database.execute("SELECT * FROM facts WHERE id = ? AND kind NOT IN ('problem', 'fix')", (replaced,)).fetchone()
 
     def outdated(self, source_id, facts, end=None, limit=3):
