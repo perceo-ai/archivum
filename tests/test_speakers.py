@@ -405,3 +405,20 @@ def test_a_correction_by_the_owner_is_shown_as_stored(tmp_path):
     [fact] = memory.recall(limit=100)
     memory.correct(fact["id"], OWNERS_FORM)
     assert all(old == OWNERS_FORM for old, _ in ask(memory, 2, MANAGER, FREELY)) and OWNERS_FORM in shown(memory)
+
+
+NAMED = {**OWNERS, "text": OWNERS["text"].replace("The owner", "The owner Berlin")}
+
+
+def test_a_person_the_model_names_is_not_taken_for_the_sender():
+    """The manager may have called the owner by name, so the wish is not certainly the manager's."""
+    [fact] = credited([NAMED], turn(("user", MANAGER)))
+    assert fact["text"] == "According to Willow, t" + NAMED["text"][1:]
+    [fact] = credited([{**NAMED, "text": NAMED["text"].replace("Berlin", "Willow")}], turn(("user", MANAGER)))
+    assert fact["text"] == AS_WILLOWS
+
+
+def test_the_check_shows_a_stored_rule_that_names_another_person_in_its_own_words(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    store(memory, 1, MANAGER, NAMED)
+    assert [old for old, _ in ask(memory, 2, MANAGER, FREELY)] == [NAMED["text"]]

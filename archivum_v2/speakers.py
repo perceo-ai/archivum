@@ -124,7 +124,7 @@ def credit(fact, name, passed_on):
         subject = re.match(SUBJECT, text)
         if name in (AUTOMATED, SUMMARY):  # these want nothing themselves: a summary repeats it, or the agent wrote it in its answer
             text = f"According to {'an agent' if name == AUTOMATED else name}, t{text[1:]}"
-        elif subject["name"] == name or not passed_on:  # the model took the sender for the owner
+        elif subject["name"] == name or not subject["name"] and not passed_on:  # the model took the sender for the owner
             text = name[0].upper() + name[1:] + text[subject.end():]
         else:
             text = f"According to {name}, t{text[1:]}"
