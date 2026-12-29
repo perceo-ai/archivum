@@ -1,6 +1,10 @@
-"""A cleanup of older facts that one step takes back completely: "The owner was informed that X" becomes X.
+"""Two cleanups of older facts, each of which one step takes back completely:
 
-    python -m archivum_v2.cleanup plan DATABASE PLAN.json    writes what would change; works on a copy
+- informed: "The owner was informed that X" becomes X.
+- credit: "The owner wants X" becomes "Willow wants X" when only the manager Willow can have said so. Where a text mentions
+  the owner at all, the manager may have passed on the owner's decision, so the fact stays as it is.
+
+    python -m archivum_v2.cleanup plan DATABASE PLAN.json --kind informed    writes what would change; works on a copy
     python -m archivum_v2.cleanup try DATABASE PLAN.json     applies and undoes the plan on a copy and compares
     python -m archivum_v2.cleanup apply DATABASE PLAN.json
     python -m archivum_v2.cleanup undo DATABASE RUN
@@ -21,14 +25,42 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from .memory import CURRENT, DEFAULT_SCOPE, Memory, timestamp
-from .speakers import OWNER, is_will, speakers
+from .speakers import CHOICE, OWNER, RECOVERED, SUBJECT, is_will, replies, speakers
 
 INFORMED = re.compile(r"The owner was (?:informed|notified|told)(?: (?:on|as of) (?P<day>\d{4}-\d\d-\d\d))?(?: by [^,]{1,60}?)? that (?=\S)")
 ADVICE = re.compile(r"\b(?:should|must|ought|recommend\w*|suggest\w*|propos\w*|advis\w*)\b", re.IGNORECASE)  # without its beginning it would read as a rule
+OWNERS = re.compile(r"\b(?:owner|your user|the user)\b", re.IGNORECASE)
 ORDINARY = "f.scope_id = ? AND f.kind NOT IN ('problem', 'fix')"
 
 
-def plan(database, managers=()):
+def without_informed(fact, texts, who):
+    """X for "The owner was informed that X", or None when the fact has to stay as it is."""
+    informed = INFORMED.match(fact["text"])
+    if not informed or informed["day"] and not fact["occurred_at"]:  # else its only date would be lost
+        return None
+    new = fact["text"][informed.end():]
+    new = new[0].upper() + new[1:]
+    return None if is_will(new) or ADVICE.search(new) or len(new.split()) < 3 else new
+
+
+def credited_to_manager(fact, texts, who, managers):
+    """The wish credited to the only manager who can have stated it, or None. `texts` are all texts that did, `who` their speakers.
+
+    This rule was checked on real examples as it is. A wider one needs a new check."""
+    names = {name for speaking in who for name in speaking}
+    if not is_will(fact["text"]) or len(names) != 1 or not names <= set(managers):
+        return None  # also with an automatic message, another agent or a summary
+    if any(OWNERS.search(text) or RECOVERED.search(text) or any(CHOICE.search(reply) for reply in replies(text)) for text in texts):
+        return None
+    [name] = names
+    subject = re.match(SUBJECT, fact["text"])
+    if subject["name"] not in (None, name):  # "The owner Berlin wants ...": another person's wish
+        return None
+    new = name[0].upper() + name[1:] + fact["text"][subject.end():]
+    return None if re.search(r"\bowner\b", new, re.IGNORECASE) else new
+
+
+def plan(database, managers=(), kind="informed"):
     """[{id, old, new, sources}] for the current facts, newest first."""
     # A text that is still being read could say the new words later on, and an undo could not tell.
     texts = {row["id"]: row["text"] for row in database.execute("SELECT id, text FROM sources WHERE scope_id = ? AND status = 'done'", (DEFAULT_SCOPE,))}
@@ -39,15 +71,13 @@ def plan(database, managers=()):
     stored = {row[0].lower() for row in database.execute("SELECT text FROM facts")}
     changes = []
     for fact in database.execute(f"SELECT f.* FROM facts f WHERE {ORDINARY} AND {CURRENT} ORDER BY f.recorded_at DESC, f.id", (DEFAULT_SCOPE,)).fetchall():
-        informed, sources = INFORMED.match(fact["text"]), stated[fact["text"].lower()]
-        if not informed or informed["day"] and not fact["occurred_at"]:  # else its only date would be lost
-            continue
+        sources = stated[fact["text"].lower()]
         # A note, an unclear text or a correction has no certain speaker and counts as the owner's.
         if not sources or any(not who.get(source_id) or OWNER in who[source_id] for source_id in sources):
             continue
-        new = fact["text"][informed.end():]
-        new = new[0].upper() + new[1:]
-        if is_will(new) or ADVICE.search(new) or len(new.split()) < 3 or new.lower() in stored:  # the last: two facts would become one
+        behind = [texts[source_id] for source_id in sources], [who[source_id] for source_id in sources]
+        new = without_informed(fact, *behind) if kind == "informed" else credited_to_manager(fact, *behind, managers)
+        if not new or new.lower() in stored:  # else two facts would become one
             continue
         stored.add(new.lower())
         changes.append({"id": fact["id"], "old": fact["text"], "new": new, "sources": sorted(sources)})
@@ -181,14 +211,17 @@ def main(arguments=None):
     parser.add_argument("action", choices=("plan", "try", "apply", "undo", "runs"))
     parser.add_argument("database", type=Path)
     parser.add_argument("what", nargs="?", help="the plan's file, or the run to undo")
+    parser.add_argument("--kind", choices=("informed", "credit"), help="with plan: which cleanup")
     args = parser.parse_args(arguments)
     if not args.database.is_file():
         parser.error("no such database")
     if args.action != "runs" and not args.what:
         parser.error("name the plan's file or the run")
+    if (args.action == "plan") != bool(args.kind):
+        parser.error("plan needs --kind, and nothing else takes it")
     if args.action == "plan":
         with copied(args.database) as memory, memory.connect() as database:
-            changes = plan(database, tuple(filter(None, map(str.strip, os.environ.get("ARCHIVUM_MANAGERS", "").split(",")))))
+            changes = plan(database, tuple(filter(None, map(str.strip, os.environ.get("ARCHIVUM_MANAGERS", "").split(",")))), args.kind)
         with os.fdopen(os.open(args.what, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as file:
             json.dump(changes, file, ensure_ascii=False)
         print(f"{len(changes)} facts would change")
