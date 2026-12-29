@@ -751,22 +751,25 @@ class Memory:
         with self.connect() as database:
             return any(not who or OWNER in who for who in self._who(database, fact_id))
 
-    def _may_replace(self, database, source_id, source, fact, topic, old, end):
-        """Whether a private fact from this piece is certainly later than `old`, a current fact it wants to replace.
+    def _may_replace(self, *arguments):
+        return not self._stopped_by(*arguments)
+
+    def _stopped_by(self, database, source_id, source, fact, topic, old, end):
+        """None when a private fact from this piece is certainly later than `old`, a current fact it wants to replace, else what speaks against it.
 
         Never when the owner restored `old` before: the model would likely make the same mistake again. Its text is
         compared, because restating a fact with a newer date gives it a new row."""
         if database.execute("SELECT 1 FROM restored_facts r JOIN facts f ON f.id = r.fact_id WHERE f.scope_id = ? AND f.text = ? COLLATE NOCASE",
                             (old["scope_id"], old["text"])).fetchone():
-            return False
+            return "restored"
         if may_be_past(fact["text"], fact.get("occurred_at")):
-            return False
+            return "past or undated"
         if not may_replace_by_speaker(old["text"], self._who(database, old["id"]), fact["text"].strip(), [speakers(source["text"], end, self.managers)]):
-            return False
+            return "speaker"
         same_topic = bool(topic) and topic == normalize_topic(old["topic"])
         happened = happened_order(fact.get("occurred_at"), old["occurred_at"])
         said = self._said_later(database, old, source_id, source["text"], source["processed"], end)
-        return is_later(happened, said, same_topic)
+        return None if is_later(happened, said, same_topic) else "older" if happened == -1 or said is False else "time unclear"
 
     @staticmethod
     def _current(database, fact_id, scope_id, project_id):
@@ -774,18 +777,21 @@ class Memory:
                                 (scope_id, project_id, fact_id)).fetchone()
 
     def replaceable(self, source_id, facts, end=None):
-        """(index, old fact) for each proposed replacement in a private source's facts that its times allow."""
+        """(index, old fact) for each proposed replacement in a private source's facts that its times allow. The others get noted what stopped them."""
         found = []
         with self.connect() as database:
             source = database.execute("SELECT text, scope_id, project_id, processed FROM sources WHERE id = ?", (source_id,)).fetchone()
             for index, fact in enumerate(facts if source else []):
                 if not isinstance(fact, dict) or not isinstance(fact.get("text"), str) or not isinstance(fact.get("supersedes"), str):
                     continue
-                old = self._current(database, fact["supersedes"], source["scope_id"], source["project_id"])
+                old, stopped = self._current(database, fact["supersedes"], source["scope_id"], source["project_id"]), "gone or the same"
                 if old and old["kind"] not in ("problem", "fix") and old["text"].lower() != redact(fact["text"].strip()).lower():
                     topic = self._redirect(database, normalize_topic(fact.get("topic")), source["scope_id"])
-                    if self._may_replace(database, source_id, source, fact, topic, old, end):
-                        found.append((index, dict(old)))
+                    stopped = self._stopped_by(database, source_id, source, fact, topic, old, end)
+                if stopped:
+                    fact["stopped"] = stopped
+                else:
+                    found.append((index, dict(old)))
         return found
 
     @staticmethod
@@ -861,6 +867,8 @@ class Memory:
                 topic = self._redirect(database, normalize_topic(fact["topic"]), DEFAULT_SCOPE) if isinstance(fact.get("topic"), str) else None
                 updated = next((other["text"] for other in known if topic and other["id"] == fact.get("supersedes") and normalize_topic(other["topic"]) == topic), "")
                 if from_known(fact["text"], said, [other["text"] for other in known], is_rare, updated):
+                    if fact.get("supersedes"):
+                        fact["stopped"] = "put together"
                     fact.update(supersedes=None, put_together=True)
 
     def outdated(self, source_id, facts, end=None, limit=3):

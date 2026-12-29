@@ -5,6 +5,7 @@ import logging
 import os
 import re
 import time
+from collections import Counter
 from contextlib import asynccontextmanager, contextmanager, suppress
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -18,7 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .automatic import to_read
 from .entities import Summarizer
-from .extraction import Extractor, parse_extra_body
+from .extraction import LOSES, Extractor, parse_extra_body
 from .knowledge_map import KnowledgeMap, fact_versions, topic_facts
 from .memory import DEFAULT_SCOPE, DEFAULT_USER, Memory, NotYourClaim, SourceConflict, canonical_repo, is_record
 from .oauth import agent_name, consent_page, create_remote_mcp
@@ -26,7 +27,7 @@ from .reading_order import MAX_FAILURES, ReadingOrder, waiting_counts
 from .records import Records
 from .replacing import CHECKS_PER_PIECE, CHECKS_PER_REQUEST, STAMP, moment
 from .search import Embedder
-from .speakers import credited
+from .speakers import OWNER, credited, speakers
 from .transcripts import Transcripts, parse_audiences
 from .turns import TurnTickets
 from .vault import RECALL_PAGES, SYNC_PURPOSE, audience, parse_audiences as parse_vault_audiences, search as search_pages
@@ -219,6 +220,9 @@ def process_pending(memory, extractor, company_provider_approved=False):
             memory.apply(source["id"], facts, processed=end, scope_id=scope_id, reasons=reasons, replaced_by=replaced_by)
             if end >= len(text):
                 memory.piece_limits.pop(source["id"], None)
+            if scope_id == DEFAULT_SCOPE:
+                who = speakers(text, end, memory.managers)
+                log_proposals("owner" if not who or OWNER in who else "others", facts)
         except Exception as error:
             problem = f"extraction failed: {type(error).__name__}"
             if isinstance(error, httpx.ReadTimeout):
@@ -229,6 +233,13 @@ def process_pending(memory, extractor, company_provider_approved=False):
             memory.failure(source["id"], problem,
                            back_off=not isinstance(error, httpx.ConnectError))
         waiting = [source for source in readable() if source["id"] not in failed]  # also what has arrived since
+
+
+def log_proposals(who, facts):
+    """How many facts the model wanted to replace, and how many each check stopped. Numbers only, never what a text says."""
+    stopped, accepted = Counter(fact["stopped"] for fact in facts if fact.get("stopped")), sum(bool(fact.get("supersedes")) for fact in facts)
+    log.info("replacements proposed (%s): facts %d, proposed %d, accepted %d%s", who, len(facts), accepted + sum(stopped.values()), accepted,
+             "".join(f", {check} {number}" for check, number in sorted(stopped.items())))
 
 
 def confirm_replacements(memory, extractor, source_id, facts, end):
@@ -243,6 +254,7 @@ def confirm_replacements(memory, extractor, source_id, facts, end):
     asked = [(index, old, False) for index, old in memory.replaceable(source_id, facts, end)]
     asked = (asked + [(index, newer, True) for index, newer in memory.outdated(source_id, facts, end)])[:CHECKS_PER_PIECE]
     reasons, replaced_by = [None] * len(facts), {}
+    stopped = {index: "no answer" for index, _, read_late in asked if not read_late}
     for start in range(0, len(asked), CHECKS_PER_REQUEST):
         group, pairs, answers = asked[start:start + CHECKS_PER_REQUEST], [], []
         for index, stored, read_late in group:
@@ -255,6 +267,8 @@ def confirm_replacements(memory, extractor, source_id, facts, end):
             for (index, stored, read_late), reason in zip(group, answers):
                 if not read_late:
                     reasons[index] = reason
+                    if reason == "":
+                        stopped[index] = "second question" if reason is LOSES else "first question"
                 elif reason:
                     replaced_by.setdefault(index, (stored["id"], reason))
         except Exception as error:  # the new facts matter more than what they replace: store them, keep the old
@@ -264,8 +278,10 @@ def confirm_replacements(memory, extractor, source_id, facts, end):
             memory.count_check(len(pairs), sum(map(bool, answers)), time.monotonic() - started, failure)
         except Exception as error:  # only a measurement: never repeat an extraction for it
             log.warning("replacement check not recorded: %s", type(error).__name__)
-    for fact, reason in zip(facts, reasons):
+    for index, (fact, reason) in enumerate(zip(facts, reasons)):
         if isinstance(fact, dict) and not reason:
+            if fact.get("supersedes") and not fact.get("stopped"):
+                fact["stopped"] = stopped.get(index, "too many")
             fact["supersedes"] = None
     return reasons, replaced_by
 

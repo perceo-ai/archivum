@@ -12,6 +12,7 @@ from .search import words
 from .topics import normalize_topic
 
 log = logging.getLogger("archivum")
+LOSES = type("Loses", (str,), {})()  # a "" as well, but from the second question, so that the two can be counted apart
 
 
 PROMPT = (
@@ -178,6 +179,8 @@ class Extractor:
             old = labels.get(item["s"]) if isinstance(item.get("s"), str) else None
             if old and shares_a_telling_word(fact, old):
                 fact["supersedes"] = old["id"]
+            elif item.get("s"):
+                fact["stopped"] = "no such fact"
             facts.append(fact)
         return facts
 
@@ -192,7 +195,7 @@ class Extractor:
         if again:
             for index, lost in zip(again, self.lost([pairs[index] for index in again])):
                 if lost != []:
-                    reasons[index] = "" if lost else None
+                    reasons[index] = LOSES if lost else None
         return reasons
 
     def approved(self, pairs):
