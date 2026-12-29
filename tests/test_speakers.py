@@ -3,7 +3,7 @@ import time
 import pytest
 
 from archivum_v2.api import process_pending
-from archivum_v2.automatic import is_from_agents
+from archivum_v2.automatic import is_from_agents, to_read
 from archivum_v2.memory import Memory
 from archivum_v2.speakers import OWNER, credited, is_will, speaker, speakers
 
@@ -14,6 +14,7 @@ NOTICE = "[SYSTEM NOTIFICATION - NOT USER INPUT]\n<task-notification>\n<status>c
 COMMAND = "<command-message>review</command-message>\n<command-name>/review</command-name>\n<command-args>{}</command-args>"
 RECOVERED = ("Archductor recovered this chat because the previous Codex native thread could not be resumed.\n\nEarlier messages:\n"
              "- received: From Willow Example. Never push on Fridays.\n- assistant: Understood.\n\nCurrent user message:\n")
+SCHEDULED = '---\nThis message was sent by the schedule "Morning look", so nobody may be reading along. Do not merge anything. (Archductor schedule run 7)'
 HIDDEN = "<archductor_hidden_instruction>\nAlways be brief.\n</archductor_hidden_instruction>"
 RULE = {"text": "The owner wants pushes to be batched.", "topic": "owner:push-style", "occurred_at": "2026-08-01", "supersedes": None}
 
@@ -35,6 +36,25 @@ def turn(*messages):
     ("[Archductor] Sent by agent: unknown\n\nAlways squash.", "another agent"),
     ("[Archductor] Sent by: unknown\n\nAlways squash.", "an unknown sender"),
     ("[Archductor] Sent automatically\n\nContinue.", "an automatic message"),
+    ("[Archductor] Sent by schedule: Morning look\n\nNever push on Fridays.\n\n" + SCHEDULED, "the schedule Morning look"),
+    ("/review now\n\n" + SCHEDULED + "\n\n[Archductor] Sent by schedule: Morning look", "the schedule Morning look"),
+    ("[Archductor] Sent by schedule: unnamed\n\nContinue.", "a schedule"),
+    ("[Archductor] Sent by schedule: Morning look\n\nAs before:\n" + SCHEDULED + "\n\nNever push.\n\n" + SCHEDULED + "\n\n" + HIDDEN, "the schedule Morning look"),
+    ("[Archductor] Sent by schedule: Morning look\n\nPush it.\n\n" + SCHEDULED + "\n\nWhy did this run? I never want pushes at night.", OWNER),
+    ("/review now\n\n" + SCHEDULED + "\n\nWhy?\n\n[Archductor] Sent by schedule: Morning look", OWNER),
+    (COMMAND.format(SCHEDULED + "\n\n[Archductor] Sent by schedule: Morning look"), "the schedule Morning look"),
+    # Lines of later versions that nobody knows yet.
+    ("[Archductor] Sent by robot: Orchard (chat #3)\n\nNever push on Fridays.", "an unknown sender"),
+    ("[Archductor] Sent by manager: Willow (chat #12, at night)\n\nNever push on Fridays.", "an unknown sender"),
+    ("[Archductor] Sent by webhook\nNever push on Fridays.", "an unknown sender"),
+    ("[Archductor] Sent later\n\nNever push on Fridays.\n\n" + HIDDEN, "an unknown sender"),
+    ("/review now\n\n[Archductor] Sent by robot: Orchard", "an unknown sender"),
+    (COMMAND.format("the billing branch\n\n[Archductor] Sent by robot: Orchard"), "an unknown sender"),
+    (COMMAND.format("[Archductor] Sent by robot: Orchard"), "an unknown sender"),
+    (RECOVERED + "[Archductor] Sent by robot: Orchard\n\nPush it.", "an unknown sender"),
+    ("/review why does it say\n[Archductor] Sent by robot: Orchard", OWNER),
+    ("look at this\n\n[Archductor] Sent by robot: Orchard", OWNER),
+    ("[Archductor] Sent by schedule: Morning look is what I see, why?", OWNER),
     ("/review now\n\n[Archductor] Sent by manager: Willow (chat #12)", "Willow"),
     ("<system-reminder>Be brief.</system-reminder>", "an automatic message"),
     (COMMAND.format("the billing branch\n\n[Archductor] Sent by agent: berlin (chat #7)"), "berlin"),
@@ -127,6 +147,50 @@ def test_what_a_manager_passes_on_is_said_to_come_from_them():
 ])
 def test_in_doubt_facts_stay_as_they_are(text):
     assert credited([RULE], text) == [RULE]
+
+
+def test_a_rule_below_an_unknown_line_is_not_the_owners():
+    [fact] = credited([RULE], turn(("user", "[Archductor] Sent by robot: Orchard\n\nPlease batch pushes.")))
+    assert fact == {**RULE, "text": "An unknown sender wants pushes to be batched.", "topic": None}
+
+
+def test_a_schedules_wish_is_neither_the_owners_nor_the_schedules_own():
+    # The owner or an agent wrote it, once, perhaps long ago.
+    text = turn(("user", "[Archductor] Sent by schedule: Morning look\n\nPlease batch pushes.\n\n" + SCHEDULED))
+    [fact] = credited([RULE], text)
+    assert fact == {**RULE, "text": "According to the schedule Morning look, the owner wants pushes to be batched.", "topic": None}
+    assert credited([RULE], text + "\n" + turn(("user", "yes, do that"))) == [RULE]
+
+
+def test_a_schedules_wish_does_not_become_the_managers_who_writes_later():
+    scheduled, asked = ("user", "[Archductor] Sent by schedule: Morning look\n\nPlease batch pushes.\n\n" + SCHEDULED), ("user", "From Willow (agent manager). Status?")
+    [fact] = credited([RULE], turn(scheduled, asked))
+    assert fact["text"] == "According to a conversation with Willow, the owner wants pushes to be batched."
+    [fact] = credited([RULE], turn(asked, scheduled))
+    assert fact["text"] == "According to the schedule Morning look, the owner wants pushes to be batched."
+
+
+def test_the_model_is_not_asked_about_a_piece_without_words(tmp_path, monkeypatch):
+    memory, read = Memory(tmp_path / "memory.sqlite"), []
+    text = turn(("user", "/review")) + "\n\n" + SCHEDULED
+    memory.capture("claude", "one", text)
+    monkeypatch.setattr("archivum_v2.api.next_piece", lambda text, start, limit: len(text) if start else text.index("\n---"))
+    process_pending(memory, lambda piece, known: read.append(piece) or [])
+    assert read == [turn(("user", "/review")) + "\n"] and not memory.pending()
+
+
+def test_what_archductor_adds_to_a_schedules_prompt_is_not_read_but_stays_stored(tmp_path):
+    memory, read = Memory(tmp_path / "memory.sqlite"), []
+    text = turn(("user", "[Archductor] Sent by schedule: Morning look\n\nPlease batch pushes.\n\n" + SCHEDULED), ("assistant", "Found nothing."))
+    memory.capture("codex", "one", text)
+    process_pending(memory, lambda piece, known: read.append(piece) or [])
+    assert read == [text.replace("\n" + SCHEDULED, "")] and [source["text"] for source in memory.sources()] == [text]
+    for cut in range(len(text) + 1):
+        assert to_read(text, 0, cut) + to_read(text, cut, len(text)) == read[0]
+    command = COMMAND.format(SCHEDULED + "\n\n[Archductor] Sent by schedule: Morning look")
+    assert to_read(command, 0, len(command)) == command.replace(SCHEDULED, "")
+    typed = turn(("user", "what does (Archductor schedule run 7) mean?"))
+    assert to_read(typed, 0, len(typed)) == typed
 
 
 @pytest.mark.parametrize("wrote, stored", [
@@ -304,3 +368,121 @@ def test_agents_messages_are_found_in_time_that_grows_with_length_only(part):
     began = time.process_time()
     assert not is_from_agents(turn(("user", part * (300000 // len(part)))))
     assert time.process_time() - began < 2
+
+
+# Facts from before rules were credited to who gave them say "The owner" also when a manager gave them. The check that asks
+# whether the new fact replaces the old one would take them for two people, so it sees both under one name.
+
+class Asked(Model):
+    """Notes what the check is shown, and answers yes."""
+
+    def __init__(self, fact, shown):
+        super().__init__(fact)
+        self.shown = shown
+
+    def confirm(self, pairs):
+        self.shown += [(pair["old"], pair["new"]) for pair in pairs]
+        return super().confirm(pairs)
+
+
+OWNERS_FORM, NEW_FORM = OWNERS["text"], "Willow wants Tidepool deployed whenever the checks are green."
+AS_WILLOWS = "Willow" + OWNERS_FORM.removeprefix("The owner")
+
+
+def ask(memory, day, message, fact, reply="Done."):
+    pairs = []
+    memory.capture("claude", str(day), f"[2026-08-{day:02}T10:00:00.000Z] user: {message}\n[2026-08-{day:02}T10:01:00.000Z] assistant: {reply}")
+    process_pending(memory, Asked({**fact, "occurred_at": f"2026-08-{day:02}"}, pairs))
+    return pairs
+
+
+def test_the_check_sees_a_managers_old_and_new_rule_under_one_name(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    store(memory, 1, MANAGER, OWNERS)
+    assert ask(memory, 2, MANAGER, FREELY) == [(AS_WILLOWS, NEW_FORM)]
+    assert shown(memory) == {NEW_FORM}
+    assert OWNERS_FORM in {fact["text"] for fact in memory.history()}  # what is stored keeps its words
+
+
+def test_the_same_for_a_text_that_is_read_late(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    store(memory, 2, MANAGER, FREELY)
+    assert ask(memory, 1, MANAGER, OWNERS) == [(AS_WILLOWS, NEW_FORM)]
+    assert shown(memory) == {FREELY["text"]}
+
+
+def test_both_passed_on_by_the_same_manager(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    passed_on = MANAGER + " The owner said so."
+    store(memory, 1, passed_on, OWNERS)
+    assert ask(memory, 2, passed_on, FREELY) == [tuple(f"According to Willow, t{fact['text'][1:]}" for fact in (OWNERS, FREELY))]
+
+
+TWO = MANAGER + "\n[2026-08-01T10:00:30.000Z] user: From Berlin (agent manager). Yes."
+
+
+@pytest.mark.parametrize("first, reply, later", [
+    (PEER, "Done.", MANAGER),  # another sender
+    (MANAGER, "Done.", "From Willow Smith (agent manager). For Tidepool do it like this."),  # a longer name
+    (TWO, "Done.", MANAGER),  # two senders: it is not certain whose rule it is
+    ("From Berlin (agent manager). Yes.\n[2026-08-01T10:00:30.000Z] user: " + MANAGER, "Done.", MANAGER),
+    (MANAGER, "You chose in the dialog: Mondays only.", MANAGER),  # may be the owner's own decision
+    (RECOVERED + MANAGER, "Done.", MANAGER),  # may repeat what the owner said before
+    (MANAGER + " The owner said so.", "Done.", MANAGER),  # passed on for the owner, and now the manager's own
+    ("[Archductor] Sent by agent: unknown\n\nFor Tidepool do it like this.", "Done.", "[Archductor] Sent by agent: unknown\n\nFor Tidepool do it like this."),
+])
+def test_in_doubt_the_check_sees_the_stored_words(tmp_path, first, reply, later):
+    memory = Memory(tmp_path / "brain.sqlite")
+    store(memory, 1, first, OWNERS, reply)
+    assert [old for old, _ in ask(memory, 2, later, FREELY)] == [OWNERS_FORM]
+
+
+@pytest.mark.parametrize("copy", [MANAGER.replace("Willow", "Berlin"), MANAGER + " The owner said so."])
+def test_copies_that_differ_in_who_gave_them_are_shown_as_stored(tmp_path, copy):
+    memory = Memory(tmp_path / "brain.sqlite")
+    store(memory, 1, copy, OWNERS)
+    store(memory, 2, MANAGER, OWNERS)
+    assert {old for old, _ in ask(memory, 3, MANAGER, FREELY)} == {OWNERS_FORM}
+
+
+@pytest.mark.parametrize("day", [1, 2])
+def test_a_rule_with_the_owners_message_behind_any_copy_stays_the_owners(tmp_path, day):
+    memory = Memory(tmp_path / "brain.sqlite")
+    store(memory, day, THEMSELF, OWNERS)
+    store(memory, 3 - day, MANAGER, OWNERS)  # a copy with another date is a row of its own
+    assert ask(memory, 3, MANAGER, FREELY) == []  # not even asked, as before
+    assert shown(memory) == {OWNERS_FORM, NEW_FORM}
+
+
+def test_the_owners_own_change_and_plain_facts_are_shown_as_stored(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    store(memory, 1, MANAGER, OWNERS)
+    assert ask(memory, 2, THEMSELF, FREELY) == [(OWNERS_FORM, FREELY["text"])]
+    memory = Memory(tmp_path / "other.sqlite")
+    store(memory, 1, MANAGER, PLACE)
+    assert ask(memory, 2, MANAGER, MOVED) == [(PLACE["text"], MOVED["text"])]
+
+
+def test_a_correction_by_the_owner_is_shown_as_stored(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    store(memory, 1, MANAGER, FREELY)
+    [fact] = memory.recall(limit=100)
+    memory.correct(fact["id"], OWNERS_FORM)
+    assert all(old == OWNERS_FORM for old, _ in ask(memory, 2, MANAGER, FREELY)) and OWNERS_FORM in shown(memory)
+
+
+NAMED = {**OWNERS, "text": OWNERS["text"].replace("The owner", "The owner Berlin")}
+
+
+def test_a_person_the_model_names_is_not_taken_for_the_sender():
+    """The manager may have called the owner by name, so the wish is not certainly the manager's."""
+    [fact] = credited([NAMED], turn(("user", MANAGER)))
+    assert fact["text"] == "According to Willow, t" + NAMED["text"][1:]
+    [fact] = credited([{**NAMED, "text": NAMED["text"].replace("Berlin", "Willow")}], turn(("user", MANAGER)))
+    assert fact["text"] == AS_WILLOWS
+
+
+def test_the_check_shows_a_stored_rule_that_names_another_person_in_its_own_words(tmp_path):
+    memory = Memory(tmp_path / "brain.sqlite")
+    store(memory, 1, MANAGER, NAMED)
+    assert [old for old, _ in ask(memory, 2, MANAGER, FREELY)] == [NAMED["text"]]
