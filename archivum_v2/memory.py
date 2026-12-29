@@ -1186,11 +1186,13 @@ class Memory:
         self.embedder = embedder
 
     def facts_without_vectors(self, model, limit, scope_id=DEFAULT_SCOPE):
+        """What a cleanup reworded first, because it was in the index before, then what was stored last."""
         scope_id = require_scope(scope_id)
         with self.connect() as database:
             rows = database.execute(
                 f"SELECT id, text, topic FROM facts f WHERE f.scope_id = ? AND {CURRENT} AND NOT EXISTS "
-                "(SELECT 1 FROM fact_vectors v WHERE v.fact_id = f.id AND v.model = ?) ORDER BY f.recorded_at LIMIT ?",
+                "(SELECT 1 FROM fact_vectors v WHERE v.fact_id = f.id AND v.model = ?) "
+                "ORDER BY EXISTS (SELECT 1 FROM reworded_facts r WHERE r.fact_id = f.id) DESC, f.rowid DESC LIMIT ?",
                 (scope_id, model, limit),
             )
             return [dict(row) for row in rows]

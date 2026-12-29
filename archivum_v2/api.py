@@ -52,6 +52,8 @@ SUMMARIES_PER_CYCLE = 5
 EMBED_BATCH_TIMEOUT = 60.0
 # Per worker cycle, so a backfill of thousands of facts never holds up extraction for long.
 EMBED_BATCHES_PER_CYCLE = 8
+# While texts are read, one batch after each such stretch of reading: about 1,600 facts an hour, for a seventh of the time.
+EMBED_EVERY = timedelta(minutes=1)
 log = logging.getLogger("archivum")
 
 
@@ -179,7 +181,7 @@ def piece_limit(source):
     return max(MIN_PIECE_CHARS, int(timed_out[1] or PIECE_CHARS) // 2) if timed_out else PIECE_CHARS
 
 
-def process_pending(memory, extractor, company_provider_approved=False):
+def process_pending(memory, extractor, company_provider_approved=False, embed_batch=None):
     def readable():
         # Approval covers company text only, never another person's private scope.
         scopes = {DEFAULT_SCOPE, "company"} if company_provider_approved else {DEFAULT_SCOPE}
@@ -187,6 +189,7 @@ def process_pending(memory, extractor, company_provider_approved=False):
 
     answered, failed, order = False, set(), ReadingOrder()
     began, waiting = time.monotonic(), readable()
+    embedded = began
     if memory.piece_limits:  # forget the sizes kept for texts that were deleted
         left = {source["id"] for source in memory.pending()}
         memory.piece_limits = {source_id: limit for source_id, limit in memory.piece_limits.items() if source_id in left}
@@ -228,6 +231,13 @@ def process_pending(memory, extractor, company_provider_approved=False):
             failed.add(source["id"])  # tried again in the next round at the earliest
             memory.failure(source["id"], problem,
                            back_off=not isinstance(error, httpx.ConnectError))
+        if embed_batch and time.monotonic() - embedded >= EMBED_EVERY.total_seconds():
+            try:
+                embed_batch()
+            except Exception as error:  # not again before the round ends: reading matters more
+                log.warning("embedding between texts failed: %s", type(error).__name__)
+                embed_batch = None
+            embedded = time.monotonic()
         waiting = [source for source in readable() if source["id"] not in failed]  # also what has arrived since
 
 
@@ -314,10 +324,13 @@ def worker_cycle(memory, extractor, summarizer=None, company_provider_approved=F
 
     Never raises: the worker loop must outlive any one failing step, or extraction stops.
     """
-    steps = [("extraction", lambda: process_pending(memory, extractor, company_provider_approved=company_provider_approved))]
+    def embed(batches):
+        embed_pending(memory, memory.embedder, max_batches=batches, company_provider_approved=company_provider_approved)
+
+    steps = [("extraction", lambda: process_pending(memory, extractor, company_provider_approved=company_provider_approved,
+                                                    embed_batch=(lambda: embed(1)) if memory.embedder else None))]
     if memory.embedder:  # failures are retried next cycle; recall stays keyword for unembedded facts
-        steps.append(("embedding", lambda: embed_pending(memory, memory.embedder, max_batches=EMBED_BATCHES_PER_CYCLE,
-                                                        company_provider_approved=company_provider_approved)))
+        steps.append(("embedding", lambda: embed(EMBED_BATCHES_PER_CYCLE)))
     if summarizer:
         steps.append(("summaries", lambda: summarize_dirty(memory, summarizer)))
     for name, step in steps:
