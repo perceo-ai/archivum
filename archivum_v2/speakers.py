@@ -139,6 +139,30 @@ def is_instruction(text, who):
         text.lower().startswith(name.lower() + " ") and is_will("The owner" + text[len(name):]) for name in who)
 
 
+def under_one_name(stored, other, texts, managers=()):
+    """The words of the fact `stored` for a comparison with the fact `other`: credited to its sender, when `other` is.
+
+    Facts from before rules were credited say "The owner" also when a manager gave them, and would look like another person's.
+    `texts` are all texts that stated `stored`. In any doubt about who gave it, its own words stay."""
+    senders, worded = set(), set()
+    for text in texts:
+        who = set(speakers(text, managers=managers)) - {AUTOMATED}
+        if not who:
+            return stored
+        senders |= who
+        worded.add(credited([{"text": stored}], text, managers=managers)[0]["text"])
+    if len(senders) != 1 or len(worded) != 1 or senders & {OWNER, SUMMARY, UNKNOWN, UNNAMED, "a manager"}:
+        return stored
+    [name], [words] = senders, worded
+
+    def form(text):
+        if text.startswith(f"According to {name}, the owner"):
+            return "passed on"
+        rule = "The owner" + text[len(name):]
+        return "own" if text.lower().startswith(name.lower() + " ") and is_will(rule) and not re.match(SUBJECT, rule)["name"] else None
+    return words if form(words) and form(words) == form(other) else stored
+
+
 def may_replace_by_speaker(old, old_sources, new, new_sources):
     """Whether the fact `new` may replace `old`, by who spoke in the texts that stated each: lists as from speakers().
 
