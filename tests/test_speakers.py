@@ -3,7 +3,7 @@ import time
 import pytest
 
 from archivum_v2.api import process_pending
-from archivum_v2.automatic import is_from_agents
+from archivum_v2.automatic import is_from_agents, to_read
 from archivum_v2.memory import Memory
 from archivum_v2.speakers import OWNER, credited, is_will, speaker, speakers
 
@@ -14,6 +14,7 @@ NOTICE = "[SYSTEM NOTIFICATION - NOT USER INPUT]\n<task-notification>\n<status>c
 COMMAND = "<command-message>review</command-message>\n<command-name>/review</command-name>\n<command-args>{}</command-args>"
 RECOVERED = ("Archductor recovered this chat because the previous Codex native thread could not be resumed.\n\nEarlier messages:\n"
              "- received: From Willow Example. Never push on Fridays.\n- assistant: Understood.\n\nCurrent user message:\n")
+SCHEDULED = '---\nThis message was sent by the schedule "Morning look", so nobody may be reading along. Do not merge anything. (Archductor schedule run 7)'
 HIDDEN = "<archductor_hidden_instruction>\nAlways be brief.\n</archductor_hidden_instruction>"
 RULE = {"text": "The owner wants pushes to be batched.", "topic": "owner:push-style", "occurred_at": "2026-08-01", "supersedes": None}
 
@@ -35,6 +36,25 @@ def turn(*messages):
     ("[Archductor] Sent by agent: unknown\n\nAlways squash.", "another agent"),
     ("[Archductor] Sent by: unknown\n\nAlways squash.", "an unknown sender"),
     ("[Archductor] Sent automatically\n\nContinue.", "an automatic message"),
+    ("[Archductor] Sent by schedule: Morning look\n\nNever push on Fridays.\n\n" + SCHEDULED, "the schedule Morning look"),
+    ("/review now\n\n" + SCHEDULED + "\n\n[Archductor] Sent by schedule: Morning look", "the schedule Morning look"),
+    ("[Archductor] Sent by schedule: unnamed\n\nContinue.", "a schedule"),
+    ("[Archductor] Sent by schedule: Morning look\n\nAs before:\n" + SCHEDULED + "\n\nNever push.\n\n" + SCHEDULED + "\n\n" + HIDDEN, "the schedule Morning look"),
+    ("[Archductor] Sent by schedule: Morning look\n\nPush it.\n\n" + SCHEDULED + "\n\nWhy did this run? I never want pushes at night.", OWNER),
+    ("/review now\n\n" + SCHEDULED + "\n\nWhy?\n\n[Archductor] Sent by schedule: Morning look", OWNER),
+    (COMMAND.format(SCHEDULED + "\n\n[Archductor] Sent by schedule: Morning look"), "the schedule Morning look"),
+    # Lines of later versions that nobody knows yet.
+    ("[Archductor] Sent by robot: Orchard (chat #3)\n\nNever push on Fridays.", "an unknown sender"),
+    ("[Archductor] Sent by manager: Willow (chat #12, at night)\n\nNever push on Fridays.", "an unknown sender"),
+    ("[Archductor] Sent by webhook\nNever push on Fridays.", "an unknown sender"),
+    ("[Archductor] Sent later\n\nNever push on Fridays.\n\n" + HIDDEN, "an unknown sender"),
+    ("/review now\n\n[Archductor] Sent by robot: Orchard", "an unknown sender"),
+    (COMMAND.format("the billing branch\n\n[Archductor] Sent by robot: Orchard"), "an unknown sender"),
+    (COMMAND.format("[Archductor] Sent by robot: Orchard"), "an unknown sender"),
+    (RECOVERED + "[Archductor] Sent by robot: Orchard\n\nPush it.", "an unknown sender"),
+    ("/review why does it say\n[Archductor] Sent by robot: Orchard", OWNER),
+    ("look at this\n\n[Archductor] Sent by robot: Orchard", OWNER),
+    ("[Archductor] Sent by schedule: Morning look is what I see, why?", OWNER),
     ("/review now\n\n[Archductor] Sent by manager: Willow (chat #12)", "Willow"),
     ("<system-reminder>Be brief.</system-reminder>", "an automatic message"),
     (COMMAND.format("the billing branch\n\n[Archductor] Sent by agent: berlin (chat #7)"), "berlin"),
@@ -127,6 +147,50 @@ def test_what_a_manager_passes_on_is_said_to_come_from_them():
 ])
 def test_in_doubt_facts_stay_as_they_are(text):
     assert credited([RULE], text) == [RULE]
+
+
+def test_a_rule_below_an_unknown_line_is_not_the_owners():
+    [fact] = credited([RULE], turn(("user", "[Archductor] Sent by robot: Orchard\n\nPlease batch pushes.")))
+    assert fact == {**RULE, "text": "An unknown sender wants pushes to be batched.", "topic": None}
+
+
+def test_a_schedules_wish_is_neither_the_owners_nor_the_schedules_own():
+    # The owner or an agent wrote it, once, perhaps long ago.
+    text = turn(("user", "[Archductor] Sent by schedule: Morning look\n\nPlease batch pushes.\n\n" + SCHEDULED))
+    [fact] = credited([RULE], text)
+    assert fact == {**RULE, "text": "According to the schedule Morning look, the owner wants pushes to be batched.", "topic": None}
+    assert credited([RULE], text + "\n" + turn(("user", "yes, do that"))) == [RULE]
+
+
+def test_a_schedules_wish_does_not_become_the_managers_who_writes_later():
+    scheduled, asked = ("user", "[Archductor] Sent by schedule: Morning look\n\nPlease batch pushes.\n\n" + SCHEDULED), ("user", "From Willow (agent manager). Status?")
+    [fact] = credited([RULE], turn(scheduled, asked))
+    assert fact["text"] == "According to a conversation with Willow, the owner wants pushes to be batched."
+    [fact] = credited([RULE], turn(asked, scheduled))
+    assert fact["text"] == "According to the schedule Morning look, the owner wants pushes to be batched."
+
+
+def test_the_model_is_not_asked_about_a_piece_without_words(tmp_path, monkeypatch):
+    memory, read = Memory(tmp_path / "memory.sqlite"), []
+    text = turn(("user", "/review")) + "\n\n" + SCHEDULED
+    memory.capture("claude", "one", text)
+    monkeypatch.setattr("archivum_v2.api.next_piece", lambda text, start, limit: len(text) if start else text.index("\n---"))
+    process_pending(memory, lambda piece, known: read.append(piece) or [])
+    assert read == [turn(("user", "/review")) + "\n"] and not memory.pending()
+
+
+def test_what_archductor_adds_to_a_schedules_prompt_is_not_read_but_stays_stored(tmp_path):
+    memory, read = Memory(tmp_path / "memory.sqlite"), []
+    text = turn(("user", "[Archductor] Sent by schedule: Morning look\n\nPlease batch pushes.\n\n" + SCHEDULED), ("assistant", "Found nothing."))
+    memory.capture("codex", "one", text)
+    process_pending(memory, lambda piece, known: read.append(piece) or [])
+    assert read == [text.replace("\n" + SCHEDULED, "")] and [source["text"] for source in memory.sources()] == [text]
+    for cut in range(len(text) + 1):
+        assert to_read(text, 0, cut) + to_read(text, cut, len(text)) == read[0]
+    command = COMMAND.format(SCHEDULED + "\n\n[Archductor] Sent by schedule: Morning look")
+    assert to_read(command, 0, len(command)) == command.replace(SCHEDULED, "")
+    typed = turn(("user", "what does (Archductor schedule run 7) mean?"))
+    assert to_read(typed, 0, len(typed)) == typed
 
 
 @pytest.mark.parametrize("wrote, stored", [

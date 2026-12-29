@@ -16,6 +16,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from .automatic import to_read
 from .entities import Summarizer
 from .extraction import Extractor, parse_extra_body
 from .knowledge_map import KnowledgeMap, fact_versions, topic_facts
@@ -198,16 +199,18 @@ def process_pending(memory, extractor, company_provider_approved=False):
             # Progress is saved per piece, so a failure repeats only the piece that failed,
             # and later pieces can supersede facts from earlier ones.
             end = next_piece(text, start, limit)
-            piece = text[start:end]
             scope_id = source.get("scope_id", "private:owner")
+            piece = to_read(text, start, end) if scope_id == DEFAULT_SCOPE else text[start:end]
             active_extractor = (
                 extractor.with_context(source_context(source))
                 if scope_id != DEFAULT_SCOPE and hasattr(extractor, "with_context")
                 else extractor
             )
             candidates = memory.candidates(piece, scope_id=scope_id)
-            facts = active_extractor(piece, candidates)
-            answered = True
+            facts = []
+            if piece.strip():  # else it held only what the model does not get
+                facts = active_extractor(piece, candidates)
+                answered = True
             if scope_id == DEFAULT_SCOPE:
                 memory.mark_put_together(facts, text[:end], candidates)  # before a sender's name is added
                 known = {fact["text"].lower(): fact["id"] for fact in candidates}

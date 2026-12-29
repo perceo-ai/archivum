@@ -31,6 +31,18 @@ AROUND = re.compile(
 # Archductor's line above a message that the owner did not type.
 SENT = re.compile(r"\[Archductor\] Sent (?:by|automatically)[^\n]*\n+")
 
+# What Archductor adds below the prompt of a schedule. Its "Do not merge anything" is nobody's rule.
+SCHEDULED = re.compile(r'(?:\n|(?<=<command-args>))---\nThis message was sent by the schedule "[^\n]*\(Archductor schedule run \d+\)$', re.MULTILINE)
+
+
+def to_read(text, start, end):
+    """text[start:end] as the model gets it: without what Archductor adds to a schedule's prompt, also where a piece ends inside it."""
+    kept = []
+    for note in SCHEDULED.finditer(text):
+        kept.append(text[start:min(max(note.start(), start), end)])
+        start = min(max(note.end(), start), end)
+    return "".join(kept) + text[start:end]
+
 
 def without_blocks(tags, text):
     """The text without its blocks, and whether there was one. `tags` finds each beginning and, as its last group, each end.
