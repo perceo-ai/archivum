@@ -191,6 +191,7 @@ class Memory:
             # replacements: why a fact replaced another; undoing deletes the row. replacement_sources: the session that
             # led to it; a table of its own, because earlier versions write rows of four values to `replacements`.
             # restored_facts: what the owner made current again. replacement_checks: how long the model took to answer, without any content.
+            # reworded_facts: what a cleanup changed, with the old text and the sources at that time, so that it can be undone.
             # put_together: facts that the model filled up from known ones; they hide no other fact.
             # `IF NOT EXISTS` and no new schema version: the previous release ignores these tables, so it can still open the file.
             database.executescript("""
@@ -204,6 +205,10 @@ class Memory:
                 );
                 CREATE TABLE IF NOT EXISTS restored_facts (
                     fact_id TEXT PRIMARY KEY REFERENCES facts(id) ON DELETE CASCADE, restored_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS reworded_facts (
+                    fact_id TEXT NOT NULL REFERENCES facts(id) ON DELETE CASCADE, run TEXT NOT NULL, old_text TEXT NOT NULL, new_text TEXT NOT NULL,
+                    sources TEXT NOT NULL, reworded_at TEXT NOT NULL, PRIMARY KEY (fact_id, run)
                 );
                 CREATE TABLE IF NOT EXISTS put_together (
                     fact_id TEXT NOT NULL REFERENCES facts(id) ON DELETE CASCADE,
@@ -1154,7 +1159,8 @@ class Memory:
         with self.connect() as database:
             rows = database.execute(
                 "SELECT f.*, s.agent, s.external_id, (SELECT GROUP_CONCAT(source_id) FROM fact_sources WHERE scope_id = f.scope_id AND fact_id = f.id) AS source_ids, "
-                "(SELECT reason FROM replacements WHERE fact_id = f.id) AS replaced_because "
+                "(SELECT reason FROM replacements WHERE fact_id = f.id) AS replaced_because, "
+                "(SELECT old_text FROM reworded_facts WHERE fact_id = f.id ORDER BY rowid LIMIT 1) AS text_before "
                 "FROM facts f JOIN sources s ON s.id = f.source_id WHERE f.scope_id = ? ORDER BY f.recorded_at DESC",
                 (scope_id,),
             )

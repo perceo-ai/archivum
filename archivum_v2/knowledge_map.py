@@ -100,7 +100,8 @@ class KnowledgeMap:
                 "SELECT COUNT(*), TOTAL(rowid), MAX(recorded_at) FROM facts",
                 "SELECT COUNT(*), TOTAL(s.rowid), MAX(s.recorded_at) FROM fact_sources f JOIN sources s ON s.id = f.source_id",
                 "SELECT COUNT(*), TOTAL(LENGTH(aliases)) FROM entities",
-                "SELECT COUNT(*), MAX(created_at) FROM entity_redirects")]
+                "SELECT COUNT(*), MAX(created_at) FROM entity_redirects",
+                "SELECT COUNT(*), TOTAL(rowid) FROM reworded_facts")]
             if version == self.version:
                 return
             entities = [{**dict(row), "aliases": json.loads(row["aliases"])} for row in database.execute("SELECT key, kind, name, aliases FROM entities")]
