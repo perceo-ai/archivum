@@ -25,7 +25,7 @@ from .memory import DEFAULT_SCOPE, DEFAULT_USER, Memory, NotYourClaim, SourceCon
 from .oauth import agent_name, consent_page, create_remote_mcp
 from .reading_order import MAX_FAILURES, ReadingOrder, waiting_counts
 from .records import Records
-from .replacing import CHECKS_PER_PIECE, CHECKS_PER_REQUEST, STAMP, moment
+from .replacing import CHECKS_PER_PIECE, CHECKS_PER_REQUEST, STAMP, moment, with_its_time
 from .search import Embedder
 from .speakers import OWNER, credited, speakers
 from .transcripts import Transcripts, parse_audiences
@@ -213,6 +213,7 @@ def process_pending(memory, extractor, company_provider_approved=False, embed_ba
             candidates = memory.candidates(piece, scope_id=scope_id)
             facts = []
             if piece.strip():  # else it held only what the model does not get
+                piece = with_its_time(text, start, piece) if scope_id == DEFAULT_SCOPE else piece
                 facts = active_extractor(piece, candidates)
                 answered = True
             if scope_id == DEFAULT_SCOPE:

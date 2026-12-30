@@ -227,7 +227,7 @@ def test_the_middle_of_a_long_message_keeps_its_sender(tmp_path):
         pieces.append(text)
         return [{**RULE, "text": f"The owner wants pushes to be batched, part {len(pieces)}."}]
     process_pending(memory, model)
-    assert len(pieces) > 2 and not pieces[1].startswith("[")
+    assert len(pieces) > 2 and "From Willow Example" not in pieces[1]
     assert {fact["text"] for fact in memory.recall(limit=100)} == {f"Willow Example wants pushes to be batched, part {n + 1}." for n in range(len(pieces))}
 
 

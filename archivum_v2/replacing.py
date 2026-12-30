@@ -77,6 +77,15 @@ def session_times(text, start=0, end=None):
     return (min(times), max(times)) if times else None
 
 
+def with_its_time(text, start, piece):
+    """A piece of `text` read from `start`, below the time and sender of the message it lies in when it states no time itself.
+
+    Without one, the model takes the day of reading for the day something was said."""
+    if session_times(piece):
+        return piece
+    return next((found[0] + piece for found in reversed(list(STAMP.finditer(text, 0, start))) if moment(found[1])), piece)
+
+
 def happened_order(new, old):
     """-1, 0 or 1 for two occurred_at values, or None when either is missing. Days are compared when one has no hour."""
     first, second = moment(new), moment(old)

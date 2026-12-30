@@ -377,7 +377,7 @@ def test_a_text_that_fails_halfway_keeps_what_was_linked(memory, monkeypatch):
     model = Model(OLD)
 
     def fails_after_the_first(text, candidates):
-        if not text.startswith("["):
+        if "moved it" not in text:
             raise ValueError("unreadable answer")
         return model(text, candidates)
 
