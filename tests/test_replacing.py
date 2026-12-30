@@ -591,3 +591,17 @@ def test_a_fact_is_replaced_only_when_the_second_answer_names_nothing(memory, mo
     assert current(memory) == left  # the new fact is stored in every case
     with memory.connect() as database:
         assert [tuple(row) for row in database.execute("SELECT approved, error FROM replacement_checks")] == [(approved, error)]
+
+
+def test_the_question_says_that_details_of_a_passed_state_are_not_lost():
+    allowed, kept = CHECK_PROMPT.split("Neither does what only described a state that has passed", 1)[1].split("does belong there", 1)
+    assert "how long it had waited" in allowed and "earlier or expected numbers" in allowed
+    for still_true in ("rule", "limit", "condition", "deadline", "permission"):
+        assert still_true in allowed.rsplit(".", 1)[1]
+    assert "still waiting or open" in kept
+
+
+def test_the_question_tells_a_number_left_from_a_number_done():
+    assert "how many are waiting, missing or left" in CHECK_PROMPT and "does not say how many are left" in CHECK_PROMPT
+    assert "of the very same things" in CHECK_PROMPT and "A number of other things replaces nothing" in CHECK_PROMPT
+    assert "waiting" not in LOST_PROMPT  # the second question stays as it was

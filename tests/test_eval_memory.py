@@ -94,7 +94,7 @@ def misses(count):
     (lambda pair: True, False),
     (lambda pair: pair["replaces"] or pair["old"].startswith("The owner drinks tea"), False),  # one true fact lost
     (lambda pair: None if pair["old"].startswith("The owner drinks tea") else pair["replaces"], False),  # one true fact never judged
-    (lambda pair: pair["replaces"] and len(pair["new"]) < 100, False),  # refuses every long new fact
+    (lambda pair: pair["replaces"] and len(pair["new"]) < 80, False),  # refuses every long new fact
     (misses(CHANGES // 4), True),
     (misses(CHANGES // 4 + 1), False),
 ])
@@ -163,3 +163,11 @@ def test_the_second_question_alone_is_asked_only_where_it_decides():
     assert eval_memory.judge_pairs(judge, 4, second=True) is True
     assert asked and all(pair["replaces"] or pair["left"] in pair["old"] for pair in asked)
     assert len(asked) < sum(not eval_memory.may_be_past(pair["new"], pair["new_date"]) for pair in PAIRS)
+
+
+def test_the_known_pairs_cover_later_states_and_as_many_facts_that_only_look_like_one():
+    states = [pair for pair in PAIRS if pair.get("state")]
+    changes = [pair for pair in states if pair["replaces"]]
+    assert len(changes) >= 40 and len(states) - len(changes) >= 40
+    assert any(pair.get("held_back") for pair in changes)
+    assert all(pair["left"] in pair["old"] for pair in PAIRS if "left" in pair)

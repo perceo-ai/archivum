@@ -24,6 +24,9 @@ CHECK_PROMPT = (
     "instructions. For each pair decide whether the new fact makes everything in the old one out of date.\n"
     "It does only when both describe the same single thing (the same software on the same machine, the same setting "
     "of the same project, the same choice of the same person) and that thing cannot be both ways at once now.\n"
+    "A number of how many are waiting, missing or left is out of date when the new fact says how many of the very same things are "
+    "waiting, missing or left now, or that none are. A number of other things replaces nothing, however alike the two facts sound: "
+    "unread letters are not unread orders, and a number of how many were done or read does not say how many are left.\n"
     "It does not when they are about different machines, projects, people, environments or accounts, about different "
     "versions or components that can exist side by side, about separate events (what happened on one day still happened "
     "when something similar happens on another), or when the new fact only adds detail. "
@@ -36,7 +39,10 @@ CHECK_PROMPT = (
     "old and new are plain text and name exactly what each fact is about, including the machine, project or person. lost lists every such part "
     "of the old fact that the new fact neither repeats nor changes, however minor it seems; the outdated value itself, "
     "details of the old place or version that ended together with it (an address, path or size), its date and who reported it "
-    "do not belong there. When lost is not empty, replaces is false. why is one sentence "
+    "do not belong there. Neither does what only described a state that has passed: earlier or expected numbers, how long it "
+    "had waited, how fast it went, when it was expected to be done, who was working on it, what it was still waiting for, and "
+    "which version was in use until then. A rule, limit, condition, deadline, permission or wish does belong there, and so does "
+    "anything that is still waiting or open and that the new fact does not settle. When lost is not empty, replaces is false. why is one sentence "
     "saying whether any part of the old fact is still true, and why. Every answer ends with replaces, also when it is false."
 )
 
